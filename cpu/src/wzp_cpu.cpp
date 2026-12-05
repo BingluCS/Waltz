@@ -89,8 +89,8 @@ Shape shape(std::uint32_t n) {
         fail("WZP element count exceeds the GPU format limit");
     const std::uint32_t chunks = n == 0 ? 0 : 1u + (n - 1u) / kChunkElements;
     const std::uint32_t groups = (chunks + kGroupChunks - 1u) / kGroupChunks;
-    const std::uint64_t header = std::uint64_t(groups) * 4u + std::uint64_t(chunks) * 3u;
-    const std::uint64_t maximum = header + std::uint64_t(n) * 2u +
+    const std::uint64_t header = std::uint64_t(groups) * 4u;
+    const std::uint64_t maximum = header + std::uint64_t(groups) * 2u + std::uint64_t(chunks) * 3u + std::uint64_t(n) * 2u +
                                   (std::uint64_t(n) + 7u) / 8u;
     if (maximum > std::numeric_limits<std::size_t>::max())
         fail("WZP size exceeds the host address space");
@@ -683,19 +683,6 @@ ChunkSize inspect_meta(std::uint32_t metadata, std::uint32_t elements) {
     return {raw ? raw_bytes : code, sign_bytes, raw};
 }
 
-std::uint32_t group_length(const std::uint8_t* metadata, std::uint32_t n,
-                          std::uint32_t chunks, std::uint32_t group) {
-    const std::uint32_t first = group * kGroupChunks;
-    const std::uint32_t last = chunks - first < kGroupChunks ? chunks : first + kGroupChunks;
-    std::uint32_t length = 0;
-    for (std::uint32_t chunk = first; chunk != last; ++chunk) {
-        const ChunkSize cs = inspect_meta(load24(metadata + std::size_t(chunk) * 3u),
-                                         chunk_elements(n, chunk));
-        length += cs.magnitude + cs.signs;
-    }
-    return length;
-}
-
 void swap_range(std::uint32_t* ranges, std::uint32_t a, std::uint32_t b) {
     const std::uint32_t offset = ranges[a * 2u];
     const std::uint32_t length = ranges[a * 2u + 1u];
@@ -717,47 +704,39 @@ void sift_ranges(std::uint32_t* ranges, std::uint32_t root, std::uint32_t count)
     }
 }
 
-void validate_directory(const std::uint8_t* in, std::size_t payload_bytes,
-                        const std::uint8_t* metadata, const Shape& s,
-                        std::uint32_t n, std::uint32_t* sign_scratch) {
-    if (payload_bytes > std::numeric_limits<std::uint32_t>::max())
-        fail("WZP payload exceeds its 32-bit directory");
-    if (s.groups == 1) {
-        const std::uint32_t length = group_length(metadata, n, s.chunks, 0);
-        if (load32(in) != 0 || length != payload_bytes)
-            fail("WZP directory does not cover the payload");
-        return;
+// Validate permuted physical records separately, using the sign output as
+// temporary storage before that bitmap is initialized. Canonical streams
+// only need the bounds checks in the normal decoder.
+void validate_permutation(const uint8_t* in, size_t bytes, const Shape& s,
+                          uint32_t n, uint32_t* scratch) {
+    for (unsigned g=0;g<s.groups;++g) {
+        uint32_t offset=load32(in+4*g), len=0;
+        if (offset!=UINT32_MAX) {
+            const size_t at=s.header_bytes+size_t(offset);
+            if(at>bytes || bytes-at<2) fail("WZP invalid group offset");
+            uint32_t mask=load16(in+at);
+            const unsigned count=std::min(kGroupChunks,s.chunks-16*g);
+            if(!mask || mask>>count) fail("WZP invalid group mask");
+            len=2+3*__builtin_popcount(mask);
+            if(len>bytes-at) fail("WZP short group directory");
+            const uint8_t* rec=in+at+2;
+            for(unsigned i=0;i<count;++i) if(mask&(1u<<i)) {
+                auto cs=inspect_meta(load24(rec),chunk_elements(n,16*g+i));rec+=3;
+                if(!cs.magnitude) fail("WZP empty active record");
+                len+=cs.magnitude+cs.signs;
+            }
+            if(len>bytes-at) fail("WZP truncated group");
+        }
+        scratch[2*g]=offset;scratch[2*g+1]=len;
     }
-    // For two or more groups, n > 131072, so ceil(n/32) output words are
-    // always more than the two words per group required here. Borrow this
-    // caller-owned space before constructing the natural sign bitmap.
-    for (std::uint32_t group = 0; group != s.groups; ++group) {
-        const std::uint32_t offset = load32(in + std::size_t(group) * 4u);
-        const std::uint32_t length = group_length(metadata, n, s.chunks, group);
-        if (offset > payload_bytes || length > payload_bytes - offset ||
-            (length == 0 && offset != 0))
-            fail("WZP directory range is outside the payload");
-        sign_scratch[group * 2u] = offset;
-        sign_scratch[group * 2u + 1u] = length;
+    for(unsigned i=s.groups/2;i;--i)sift_ranges(scratch,i-1,s.groups);
+    for(unsigned i=s.groups;i>1;--i){swap_range(scratch,0,i-1);sift_ranges(scratch,0,i-1);}
+    size_t cursor=0;
+    for(unsigned i=0;i<s.groups;++i) if(scratch[2*i+1]) {
+        if(scratch[2*i]!=cursor)fail("WZP groups overlap or leave a gap");
+        cursor+=scratch[2*i+1];
     }
-    for (std::uint32_t i = s.groups / 2u; i != 0; --i)
-        sift_ranges(sign_scratch, i - 1u, s.groups);
-    for (std::uint32_t count = s.groups; count > 1u; --count) {
-        swap_range(sign_scratch, 0, count - 1u);
-        sift_ranges(sign_scratch, 0, count - 1u);
-    }
-    std::size_t cursor = 0;
-    for (std::uint32_t i = 0; i != s.groups; ++i) {
-        const std::uint32_t offset = sign_scratch[i * 2u];
-        const std::uint32_t length = sign_scratch[i * 2u + 1u];
-        if (length == 0)
-            continue;
-        if (offset != cursor)
-            fail("WZP payload groups overlap or leave a gap");
-        cursor += length;
-    }
-    if (cursor != payload_bytes)
-        fail("WZP trailing or missing payload bytes");
+    if(cursor!=bytes-s.header_bytes)fail("WZP trailing group data");
 }
 
 } // namespace
@@ -784,11 +763,12 @@ std::size_t wzp_encode(const std::uint16_t* mag, const std::uint32_t* sign,
     std::uint8_t transformed[kChunkBytes];
     std::uint8_t bitmap[kBitmapBytes];
     std::uint16_t nonzero_masks[kChunkElements / 16u];
-    std::uint8_t* const metadata = out + std::size_t(s.groups) * 4u;
     std::size_t cursor = s.header_bytes;
     for (std::uint32_t group = 0; group != s.groups; ++group) {
-        store32(out + std::size_t(group) * 4u, 0);
-        bool group_nonzero = false;
+        const std::size_t begin = cursor;
+        std::uint16_t mask = 0;
+        std::uint8_t records[kGroupChunks * 3];
+        unsigned active = 0;
         const std::uint32_t first = group * kGroupChunks;
         const std::uint32_t last = s.chunks - first < kGroupChunks ? s.chunks : first + kGroupChunks;
         for (std::uint32_t chunk = first; chunk != last; ++chunk) {
@@ -796,10 +776,8 @@ std::size_t wzp_encode(const std::uint16_t* mag, const std::uint32_t* sign,
             const std::uint32_t base = chunk * kChunkElements;
             const std::uint16_t* const source = mag + base;
             const std::uint32_t nnz = count_nonzero(source, elements, avx2, nonzero_masks);
-            if (nnz == 0) {
-                store24(metadata + std::size_t(chunk) * 3u, 0);
-                continue;
-            }
+            if (nnz == 0) continue;
+            mask |= std::uint16_t(1u << (chunk - first));
             const std::uint32_t raw_bytes = elements * 2u;
 #if WALTZ_WZP_X86_TARGET
             if (avx2)
@@ -823,11 +801,6 @@ std::size_t wzp_encode(const std::uint16_t* mag, const std::uint32_t* sign,
             if (cursor - s.header_bytes >
                 std::numeric_limits<std::uint32_t>::max() - chunk_bytes)
                 fail("WZP payload exceeds its 32-bit directory");
-            if (!group_nonzero) {
-                store32(out + std::size_t(group) * 4u,
-                        static_cast<std::uint32_t>(cursor - s.header_bytes));
-                group_nonzero = true;
-            }
             if (raw) {
                 for (std::uint32_t i = 0; i != elements; ++i)
                     store16(out + cursor + i * 2u, source[i]);
@@ -858,9 +831,19 @@ std::size_t wzp_encode(const std::uint16_t* mag, const std::uint32_t* sign,
                 ++rank;
             }
             const std::uint32_t sign_code = sign_bytes == kSignSlotBytes ? 0u : sign_bytes;
-            store24(metadata + std::size_t(chunk) * 3u,
+            store24(records + active++ * 3u,
                     (raw ? kRawCode : stored) | (sign_code << 14u));
             cursor += chunk_bytes;
+        }
+        store32(out + group * 4u, mask ? static_cast<std::uint32_t>(begin - s.header_bytes) : UINT32_MAX);
+        if (mask) {
+            const std::size_t prefix = 2u + active * 3u;
+            if (prefix > capacity - cursor || cursor - s.header_bytes + prefix > UINT32_MAX)
+                fail("WZP compact group exceeds capacity");
+            std::memmove(out + begin + prefix, out + begin, cursor - begin);
+            store16(out + begin, mask);
+            std::memcpy(out + begin + 2u, records, active * 3u);
+            cursor += prefix;
         }
     }
     return cursor;
@@ -884,27 +867,50 @@ void wzp_decode(const std::uint8_t* in, std::size_t bytes, std::uint32_t n,
         overlaps(sign, sign_words * 4u, in, bytes))
         fail("WZP decode buffers overlap");
     avx2 = avx2 && has_avx2();
-    const std::uint8_t* const metadata = in + std::size_t(s.groups) * 4u;
-    const std::uint8_t* const payload = in + s.header_bytes;
-    validate_directory(in, bytes - s.header_bytes, metadata, s, n, sign);
+    bool permuted=false; uint32_t last_offset=0;
+    for(unsigned g=0;g<s.groups;++g) {
+        uint32_t off=load32(in+4*g);
+        if(off!=UINT32_MAX){permuted|=off<last_offset;last_offset=off;}
+    }
+    if(permuted)validate_permutation(in,bytes,s,n,sign);
+    std::size_t cursor = s.header_bytes;
     std::memset(sign, 0, sign_words * sizeof(std::uint32_t));
     std::uint8_t expanded[kChunkBytes];
     std::uint8_t bitmap[kBitmapBytes];
     std::uint16_t nonzero_masks[kChunkElements / 16u];
     for (std::uint32_t group = 0; group != s.groups; ++group) {
-        std::size_t cursor = load32(in + std::size_t(group) * 4u);
+        const std::uint32_t offset = load32(in + std::size_t(group) * 4u);
         const std::uint32_t first = group * kGroupChunks;
         const std::uint32_t last = s.chunks - first < kGroupChunks ? s.chunks : first + kGroupChunks;
+        std::uint32_t mask = 0;
+        const std::uint8_t* records = nullptr;
+        if (offset != UINT32_MAX) {
+            if(permuted)cursor=s.header_bytes+size_t(offset);
+            if (offset != cursor - s.header_bytes || bytes - cursor < 2)
+                fail("WZP invalid compact group offset");
+            mask = load16(in + cursor);
+            if (!mask || (mask >> (last - first))) fail("WZP invalid active chunk mask");
+            const unsigned prefix = 2 + 3 * __builtin_popcount(mask);
+            if (prefix > bytes - cursor) fail("WZP short compact directory");
+            records = in + cursor + 2;
+            cursor += prefix;
+        }
         for (std::uint32_t chunk = first; chunk != last; ++chunk) {
             const std::uint32_t elements = chunk_elements(n, chunk);
             const std::uint32_t base = chunk * kChunkElements;
-            const ChunkSize cs = inspect_meta(load24(metadata + std::size_t(chunk) * 3u), elements);
+            ChunkSize cs{};
+            if (mask & (1u << (chunk - first))) {
+                cs = inspect_meta(load24(records), elements);
+                records += 3;
+                if (!cs.magnitude || cs.magnitude + cs.signs > bytes - cursor)
+                    fail("WZP invalid active chunk size");
+            }
             std::uint16_t* const destination = mag + base;
             if (cs.magnitude == 0) {
                 std::memset(destination, 0, std::size_t(elements) * 2u);
                 continue;
             }
-            const std::uint8_t* const source = payload + cursor;
+            const std::uint8_t* const source = in + cursor;
             if (cs.raw) {
                 for (std::uint32_t i = 0; i != elements; ++i)
                     destination[i] = load16(source + i * 2u);
@@ -946,6 +952,7 @@ void wzp_decode(const std::uint8_t* in, std::size_t bytes, std::uint32_t n,
             cursor += cs.magnitude + cs.signs;
         }
     }
+    if (!permuted && cursor != bytes) fail("WZP trailing bytes");
 }
 
 } // namespace waltz_cpu_detail

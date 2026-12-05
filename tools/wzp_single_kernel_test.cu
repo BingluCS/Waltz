@@ -15,26 +15,30 @@ static void check(cudaError_t error) {
     }
 }
 
-// Check exact exclusive prefixes, not only monotonicity: empty groups retain
-// offset 0, and a correct decoder could still accept an unordered directory.
-static bool ordered_wire(const std::vector<unsigned char>& wire, uint32_t n) {
-    const uint32_t chunks = (n + 8191u) / 8192u, groups = (chunks + 15u) / 16u;
-    size_t cursor = 0, prefix = groups * 4u + chunks * 3u;
-    if (wire.size() < prefix) return false;
-    for (uint32_t g = 0; g < groups; ++g) {
-        uint32_t offset;
-        std::memcpy(&offset, &wire[g * 4u], 4);
-        size_t start = cursor;
-        for (uint32_t c = g * 16; c < std::min(chunks, (g + 1) * 16u); ++c) {
-            const auto* p = wire.data() + groups * 4u + c * 3u;
-            const uint32_t m = p[0] | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
-            const uint32_t mag = m & 0x3fffu, sign = m >> 14;
-            if (mag) cursor += (mag == 0x3fffu ? 2u * std::min(n - c * 8192u, 8192u) : mag)
-                                + (sign ? sign : 1024u);
+// Validate the exact sentinel, mask, active records, and every physical offset.
+static bool ordered_wire(const std::vector<unsigned char>& wire,uint32_t n) {
+    const unsigned chunks=(n+8191)/8192, groups=(chunks+15)/16;
+    size_t pos=groups*4;
+    if(wire.size()<pos)return false;
+    for(unsigned g=0;g<groups;++g) {
+        uint32_t off;std::memcpy(&off,wire.data()+4*g,4);
+        if(off==UINT32_MAX)continue;
+        if(off!=pos-groups*4 || wire.size()-pos<2)return false;
+        unsigned mask=wire[pos]|(uint32_t(wire[pos+1])<<8);
+        const unsigned count=std::min(16u,chunks-16*g);
+        if(!mask || mask>>count)return false;
+        const auto* record=wire.data()+pos+2;
+        pos+=2+3*__builtin_popcount(mask);
+        if(pos>wire.size())return false;
+        for(unsigned j=0;j<count;++j) if(mask&(1u<<j)) {
+            unsigned m=record[0]|(unsigned(record[1])<<8)|(unsigned(record[2])<<16);
+            record+=3; unsigned mag=m&0x3fff,sign=m>>14;
+            if(!mag)return false;
+            pos+=(mag==0x3fff?2u*std::min(8192u,n-(16*g+j)*8192):mag)+(sign?sign:1024u);
+            if(pos>wire.size())return false;
         }
-        if (offset != (cursor == start ? 0 : start)) return false;
     }
-    return prefix + cursor == wire.size();
+    return pos==wire.size();
 }
 
 int main(int argc, char**) {

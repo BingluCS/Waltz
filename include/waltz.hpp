@@ -45,19 +45,16 @@ size_t d_WALTZ_decompress(
 
 // The caller resolves REL to conf.absErrorBound before entering this API.
 // Transform mode follows SPERR's dimension-only rule; no data sampling is performed.
-// Default output uses all-level lifting and ordered native repairs, matching
-// CPU/HIP without a second compression API or post-encode verification decode.
-// CUDA-only compact repairs are opt-in (WALTZ_SMALL_PWE_SCALE=16 or 64).
+// CUDA and CPU emit the compact WZP directory and ordered, lossless-precision repairs.
 template <typename T>
 size_t d_compress(
     const WALTZ::Config& config, T* d_oridata, char* d_cmpData, const char* cmpPath, void* stream) {
 
-    Config conf(config);
-    if (conf.ndims != 3)
-        throw std::invalid_argument("compression currently only supports 3D data.");
-    const size_t cmpDataLen = d_WALTZ_compress<T, 3>(d_oridata, d_cmpData, conf, cmpPath, stream);
-
-    return cmpDataLen;
+    if (config.ndims == 2)
+        return d_WALTZ_compress<T, 2>(d_oridata, d_cmpData, config, cmpPath, stream);
+    if (config.ndims == 3)
+        return d_WALTZ_compress<T, 3>(d_oridata, d_cmpData, config, cmpPath, stream);
+    throw std::invalid_argument("Waltz requires a 2D or 3D shape");
 }
 
 // Decompress a blob produced by d_compress (device->device).  d_decData must hold
@@ -70,14 +67,11 @@ size_t d_compress(
 template <typename T>
 size_t d_decompress(
     const WALTZ::Config& config, char* d_cmpData, T* d_decData, const char* decPath, void* stream) {
-    Config conf(config);
-    size_t decLen = 0;
-    if (conf.ndims == 3) {
-        decLen = d_WALTZ_decompress<T, 3>(d_cmpData, d_decData, conf, decPath, stream);
-    } else {
-        throw std::invalid_argument("decompression currently only supports 3D data.");
-    }
-    return decLen;
+    if (config.ndims == 2)
+        return d_WALTZ_decompress<T, 2>(d_cmpData, d_decData, config, decPath, stream);
+    if (config.ndims == 3)
+        return d_WALTZ_decompress<T, 3>(d_cmpData, d_decData, config, decPath, stream);
+    throw std::invalid_argument("Waltz requires a 2D or 3D shape");
 }
 
 } // namespace WALTZ

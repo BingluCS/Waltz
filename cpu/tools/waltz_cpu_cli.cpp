@@ -13,7 +13,7 @@ namespace {
 
 void usage(FILE* stream, const char* program) {
     std::fprintf(stream,
-        "Usage: %s c|d f32|f64 nx ny nz bound input output [scalar|avx2|auto]\n"
+        "Usage: %s c|d f32|f64 {-2 nx ny | nx ny nz} bound input output [scalar|avx2|auto]\n"
         "  c: compress raw samples to a canonical little-endian Waltz archive\n"
         "  d: decompress a Waltz archive to raw samples\n"
         "  nx, ny, nz: positive dimensions, with X varying fastest\n"
@@ -183,8 +183,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Type must be 'f32' or 'f64'.\n");
         return 2;
     }
-    if (!parse_dimension(argv[3], &config.nx) || !parse_dimension(argv[4], &config.ny) ||
-        !parse_dimension(argv[5], &config.nz)) {
+    const bool plane = std::strcmp(argv[3], "-2") == 0;
+    config.nz = 1;
+    if (!parse_dimension(argv[plane ? 4 : 3], &config.nx) ||
+        !parse_dimension(argv[plane ? 5 : 4], &config.ny) ||
+        (!plane && !parse_dimension(argv[5], &config.nz))) {
         std::fprintf(stderr, "Dimensions must be positive uint32 decimal integers.\n");
         return 2;
     }

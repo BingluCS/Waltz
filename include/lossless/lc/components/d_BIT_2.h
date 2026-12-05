@@ -114,6 +114,19 @@ static __device__ inline bool d_BIT_2(int& csize, byte in[CS], byte out[CS], byt
     return true;
 }
 
+// Swap the low byte of each A halfword with the high byte of B.
+static __device__ __forceinline__ void exchange_inverse_bytes(
+    unsigned long long& a, unsigned long long& b) {
+    const unsigned al = unsigned(a), ah = unsigned(a >> 32);
+    const unsigned bl = unsigned(b), bh = unsigned(b >> 32);
+    const unsigned ar0 = __byte_perm(al, bl, 0x3715);
+    const unsigned ar1 = __byte_perm(ah, bh, 0x3715);
+    const unsigned br0 = __byte_perm(al, bl, 0x2604);
+    const unsigned br1 = __byte_perm(ah, bh, 0x2604);
+    a = (static_cast<unsigned long long>(ar1) << 32) | ar0;
+    b = (static_cast<unsigned long long>(br1) << 32) | br0;
+}
+
 static __device__ inline void d_iBIT_2(int& csize, byte in[CS], byte out[CS], byte temp[CS]) {
     const int extra = csize % (16 * 16 / 8);
     const int size = (csize - extra) / 2;
@@ -142,15 +155,18 @@ static __device__ inline void d_iBIT_2(int& csize, byte in[CS], byte out[CS], by
                                 ((unsigned long long)in_s[ibase + 15 * istride] << 48);
         unsigned long long t;
 
-        swp(a0, a2, 8, 0x00FF00FF00FF00FFULL);
-        swp(a1, a3, 8, 0x00FF00FF00FF00FFULL);
-        swp(a0, a1, 4, 0x0F0F0F0F0F0F0F0FULL);
-        swp(a2, a3, 4, 0x0F0F0F0F0F0F0F0FULL);
+        // Empty 16-value tiles reconstruct to zero without a bit permutation.
+        if (a0 | a1 | a2 | a3) {
+            exchange_inverse_bytes(a0, a2);
+            exchange_inverse_bytes(a1, a3);
+            swp(a0, a1, 4, 0x0F0F0F0F0F0F0F0FULL);
+            swp(a2, a3, 4, 0x0F0F0F0F0F0F0F0FULL);
 
-        a0 = d_BIT_2_swap_17(d_BIT_2_swap_34(a0));
-        a1 = d_BIT_2_swap_17(d_BIT_2_swap_34(a1));
-        a2 = d_BIT_2_swap_17(d_BIT_2_swap_34(a2));
-        a3 = d_BIT_2_swap_17(d_BIT_2_swap_34(a3));
+            a0 = d_BIT_2_swap_17(d_BIT_2_swap_34(a0));
+            a1 = d_BIT_2_swap_17(d_BIT_2_swap_34(a1));
+            a2 = d_BIT_2_swap_17(d_BIT_2_swap_34(a2));
+            a3 = d_BIT_2_swap_17(d_BIT_2_swap_34(a3));
+        }
 
         const int wi = pos / 4;
         *reinterpret_cast<ulonglong2*>(out_l + wi) = make_ulonglong2(a0, a1);

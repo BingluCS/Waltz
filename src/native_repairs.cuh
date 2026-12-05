@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -33,30 +34,84 @@ template<class T> struct Emit {
         const T ref = original[i], err = value - ref;
         const T mag = fabs(err);
         if (mag < native_bound) return;
-        const bool patch = mag > native_bound;
-        const T corrected = patch ? value - err : value;
-        if (!isfinite(err) || !within(double(corrected), double(ref), bound)) {
+        // A native-width tie can still exceed the caller's double bound.
+        // Store the usual signed residual in that case, after checking the
+        // exact sample the decoder obtains by subtracting it.
+        if (mag == native_bound && within(double(value), double(ref), bound)) return;
+        if (!isfinite(err) || !within(double(value - err), double(ref), bound)) {
             atomicOr(invalid, 1U);
             return;
         }
-        if (patch) {
-            const unsigned slot = atomicAdd(count, 1U);
-            if (slot < capacity) { indices[slot] = uint32_t(i); errors[slot] = err; }
-        }
+        const unsigned slot = atomicAdd(count, 1U);
+        if (slot < capacity) { indices[slot] = uint32_t(i); errors[slot] = err; }
     }
 };
+
+// Sort slot indices so the same CTA kernel serves all repair value types.
+static __global__ void sort_tile(const uint32_t* keys, const void* values, uint32_t count,
+                                 uint32_t* out_keys, void* out_values, unsigned value_bytes,
+                                 int end_bit) {
+    constexpr int threads = 128, per_thread = 8;
+    using Sort = cub::BlockRadixSort<uint32_t, threads, per_thread, uint32_t>;
+    __shared__ typename Sort::TempStorage storage;
+    uint32_t local[per_thread], slots[per_thread];
+    #pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        const unsigned i = threadIdx.x * per_thread + j;
+        slots[j] = i;
+        local[j] = i < count ? keys[i] : UINT32_MAX;
+    }
+    // Padding follows all real slots, including ties in the active key bits.
+    Sort(storage).SortBlockedToStriped(local, slots, 0, end_bit);
+    #pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        const unsigned out = j * threads + threadIdx.x;
+        if (out < count) {
+            out_keys[out] = local[j];
+            const auto* from = static_cast<const unsigned char*>(values) + size_t(slots[j]) * value_bytes;
+            auto* to = static_cast<unsigned char*>(out_values) + size_t(out) * value_bytes;
+            if (value_bytes == 8) memcpy(to, from, 8); else memcpy(to, from, 4);
+        }
+    }
+}
+
+// For a single warp every unique point index can rank itself directly.
+template<class T> __global__ void sort_warp(const uint32_t* keys, const T* values,
+    uint32_t count, uint32_t* out_keys, T* out_values) {
+    const unsigned lane = threadIdx.x;
+    const uint32_t key = lane < count ? keys[lane] : UINT32_MAX;
+    unsigned rank = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t other = __shfl_sync(0xffffffffU, key, i);
+        rank += other < key || (other == key && i < lane);
+    }
+    if (lane < count) {
+        out_keys[rank] = key;
+        out_values[rank] = values[lane];
+    }
+}
 
 // Sort only the atomic side records, directly into their final archive spans.
 // WZP already writes in logical order by group lookback.
 template<class T, class Workspace> cudaError_t write_pairs(
-    const uint32_t* keys, const T* vals, uint32_t count, unsigned char* key_dst,
+    const uint32_t* keys, const T* vals, uint32_t count, uint32_t element_count, unsigned char* key_dst,
     unsigned char* val_dst, Workspace& workspace, cudaStream_t stream) {
     auto* out_keys = reinterpret_cast<uint32_t*>(key_dst);
     auto* out_vals = reinterpret_cast<T*>(val_dst);
+    // Indices lie in [0, element_count). The caller only sorts two or more records.
+    const int end_bit = element_count > 1 ? 32 - __builtin_clz(element_count - 1U) : 1;
+    if (count <= 32) {
+        sort_warp<<<1, 32, 0, stream>>>(keys, vals, count, out_keys, out_vals);
+        return cudaGetLastError();
+    }
+    if (count <= 1024) {
+        sort_tile<<<1, 128, 0, stream>>>(keys, vals, count, out_keys, out_vals, sizeof(T), end_bit);
+        return cudaGetLastError();
+    }
     size_t bytes = 0;
     auto run = [&](void* scratch) {
         return cub::DeviceRadixSort::SortPairs(scratch, bytes, keys, out_keys,
-                                               vals, out_vals, count, 0, 32, stream);
+                                               vals, out_vals, count, 0, end_bit, stream);
     };
     auto e = run(nullptr);
     return e == cudaSuccess ? run(workspace.reserve(bytes)) : e;

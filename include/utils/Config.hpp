@@ -146,7 +146,11 @@ class Config {
         ndims = 0;
         num = 1;
 
+        uint64_t leading[3]{};
+        size_t supplied = 0;
         for (auto it = begin; it != end; ++it) {
+            if (supplied < 3) leading[supplied] = static_cast<uint64_t>(*it);
+            ++supplied;
             const uint64_t dim = static_cast<uint64_t>(*it);
             if (dim <= 1) {
                 continue;
@@ -161,7 +165,15 @@ class Config {
             num *= dim;
         }
 
-        if (ndims == 0) {
+        // Preserve the declared rank and orientation of supported planes and volumes.
+        if (supplied == 2 || supplied == 3) {
+            ndims = static_cast<uint8_t>(supplied);
+            for (size_t axis = 0; axis < supplied; ++axis) {
+                if (!leading[axis])
+                    throw std::invalid_argument("Waltz dimensions must be positive");
+                setDim(axis, leading[axis]);
+            }
+        } else if (ndims == 0) {
             ndims = 1;
             dimx = 1;
             num = 1;

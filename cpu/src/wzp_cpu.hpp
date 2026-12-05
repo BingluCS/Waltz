@@ -6,7 +6,7 @@
 namespace waltz_cpu_detail {
 
 // Standalone, little-endian implementation of the current Waltz GPU WZP
-// bitstream (8192 magnitudes/chunk, 16 chunks/group, 24-bit metadata).
+// bitstream (8192 magnitudes/chunk, 16 chunks/group, LE16 occupancy mask and active LE24 records).
 // Runtime functions use fixed-size stack scratch and no heap allocations.
 // Invalid arguments, insufficient capacity, and malformed archives throw
 // std::runtime_error. Input/output buffers must not overlap. Output buffers

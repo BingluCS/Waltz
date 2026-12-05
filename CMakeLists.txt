@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 project(
     Waltz
     VERSION 0.1.0
-    DESCRIPTION "GPU lossy compression for 3D scientific floating-point fields"
+    DESCRIPTION "GPU lossy compression for 2D and 3D scientific floating-point fields"
     LANGUAGES CXX CUDA)
 
 include(GNUInstallDirs)
@@ -41,6 +41,7 @@ target_compile_options(
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
 target_include_directories(
     waltz_shared
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/lossless/lc
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -80,10 +81,11 @@ if(WALTZ_BUILD_TESTS)
     waltz_cuda_regression(small_pwe_unit tests/small_pwe.cu)
     waltz_cuda_regression(pwe_roundtrip tests/pwe_roundtrip.cu)
     waltz_cuda_regression(halo3d_roundtrip tests/halo3d_roundtrip.cu)
+    waltz_cuda_regression(halo3d_address tests/halo3d_address.cu)
     waltz_cuda_regression(all_halo_transform tests/all_halo_transform.cu)
     set_tests_properties(
         wzp_roundtrip wzp_fused_decode small_pwe_unit pwe_roundtrip
-        halo3d_roundtrip all_halo_transform
+        halo3d_roundtrip halo3d_address all_halo_transform
         PROPERTIES LABELS GPU RUN_SERIAL TRUE)
 endif()
 

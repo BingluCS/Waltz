@@ -10,8 +10,8 @@
 
 inline void usage() {
     std::printf("Usage:\n"
-                "  Compress:   waltz [-f|-d] -i input -z compressed -3 nx ny nz -M REL|ABS bound [-o output]\n"
-                "  Decompress: waltz [-f|-d] -z compressed -o output -3 nx ny nz\n"
+                "  Compress:   waltz [-f|-d] -i input -z compressed {-2 nx ny | -3 nx ny nz} -M REL|ABS bound [-o output]\n"
+                "  Decompress: waltz [-f|-d] -z compressed -o output {-2 nx ny | -3 nx ny nz}\n"
                 "              (-i compressed -o output also works without -M)\n"
                 "\nOptions:\n"
                 "  -h                  Print this help and exit.\n"
@@ -19,17 +19,17 @@ inline void usage() {
                 "  -i input            Raw input when compressing; compressed input when decoding without -M.\n"
                 "  -z compressed       Compressed output when compressing; compressed input when decoding.\n"
                 "  -o output           Write reconstruction; with compression, also verify against the input.\n"
-                "  -3 nx ny nz         Original dimensions; required for both compression and decompression.\n"
+                "  -2 nx ny            Native 2D plane, X varies fastest.\n"
+                "  -3 nx ny nz         Original 3D volume, X varies fastest.\n"
                 "  -M REL|ABS bound    Compress with REL * (max - min), or an absolute error bound.\n"
                 "  Supply the original dimensions and matching data type on decode.\n"
-                "  PWE repairs default to int8 at bound/64 with native residual fallback.\n"
-                "  WALTZ_SMALL_PWE_SCALE=0: native repairs; 16/64 enable compact repairs.\n"
-                "  Eligible FP32 short-Z planes fuse the Z levels by default; scale 0 keeps portable-profile lifting.\n"
+                "  Portable PWE uses 128-point packed blocks when they reduce archive size.\n"
                 "  The decoder expects the current 32-byte archive header.\n"
                 "\nTiming:\n"
                 "  WALTZ_WARMUP=1: run each requested API once before the measured call.\n"
                 "  WALTZ_REPORT_CE2E=1: print API wall time (excluding REL scan, file I/O and external transfers).\n"
                 "\nExamples:\n"
+                "  waltz -f -i plane.f32 -z plane.waltz -2 129 97 -M REL 1e-3\n"
                 "  waltz -f -i field.f32 -z field.waltz -3 512 512 512 -M REL 1e-3\n"
                 "  waltz -f -z field.waltz -o field.out.f32 -3 512 512 512\n");
 }
@@ -132,6 +132,7 @@ int main(int argc, char* argv[]) try {
     char* errBound = nullptr;
 
     size_t r4 = 0;
+    unsigned rank = 0;
     size_t r3 = 0;
     size_t r2 = 0;
     size_t r1 = 0;
@@ -201,12 +202,14 @@ int main(int argc, char* argv[]) try {
             inPath = argv[i];
             break;
         case '1':
+            rank = 1;
             if (++i == argc || sscanf(argv[i], "%zu", &r1) != 1) {
                 usage();
                 return EXIT_FAILURE;
             }
             break;
         case '2':
+            rank = 2;
             if (++i == argc || sscanf(argv[i], "%zu", &r1) != 1 || ++i == argc ||
                 sscanf(argv[i], "%zu", &r2) != 1) {
                 usage();
@@ -214,6 +217,7 @@ int main(int argc, char* argv[]) try {
             }
             break;
         case '3':
+            rank = 3;
             if (++i == argc || sscanf(argv[i], "%zu", &r1) != 1 || ++i == argc ||
                 sscanf(argv[i], "%zu", &r2) != 1 || ++i == argc || sscanf(argv[i], "%zu", &r3) != 1) {
                 usage();
@@ -221,6 +225,7 @@ int main(int argc, char* argv[]) try {
             }
             break;
         case '4':
+            rank = 4;
             if (++i == argc || sscanf(argv[i], "%zu", &r1) != 1 || ++i == argc ||
                 sscanf(argv[i], "%zu", &r2) != 1 || ++i == argc ||
                 sscanf(argv[i], "%zu", &r3) != 1 || ++i == argc || sscanf(argv[i], "%zu", &r4) != 1) {
@@ -277,18 +282,9 @@ int main(int argc, char* argv[]) try {
         cmpPath = inPath;
 
     WALTZ::Config conf;
-    if (r2 == 0) {
-        conf = WALTZ::Config(r1);
-    } else if (r3 == 0) {
-        conf = WALTZ::Config(r1, r2);
-    } else if (r4 == 0) {
-        conf = WALTZ::Config(r1, r2, r3);
-    } else {
-        conf = WALTZ::Config(r1, r2, r3, r4);
-    }
-
-    if (conf.ndims != 3)
-        throw std::invalid_argument("Specify the original 3D dimensions with -3 nx ny nz");
+    if ((rank != 2 && rank != 3) || !r1 || !r2 || (rank == 3 && !r3))
+        throw std::invalid_argument("Specify positive original dimensions with -2 nx ny or -3 nx ny nz");
+    conf = rank == 2 ? WALTZ::Config(r1, r2) : WALTZ::Config(r1, r2, r3);
 
     if (errBoundMode != nullptr) {
 

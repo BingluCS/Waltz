@@ -1,6 +1,8 @@
 #include "waltz_cpu.h"
 #include "waltz.hpp"
 #include "utils/Blob.hpp"
+#include "../src/packed_pwe.hpp"
+#include <vector>
 
 #include <cuda_runtime.h>
 #include <chrono>
@@ -10,8 +12,21 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <dlfcn.h>
 #include <limits.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#ifndef WALTZ_SOURCE_ROOT
+#define WALTZ_SOURCE_ROOT "/home/lb/compressor/Waltz"
+#endif
+#ifndef WALTZ_PRODUCTION_LIBRARY
+#define WALTZ_PRODUCTION_LIBRARY "/home/lb/compressor/Waltz/build/libwaltz.so"
+#endif
+
+// This executable must only be run while holding an exclusive GPU lease. It
+// links the existing production shared object; it never builds GPU codec code.
 namespace {
 unsigned checks = 0, failures = 0, cases = 0;
 bool legacy_profile = false;
@@ -52,6 +67,63 @@ struct Workspace {
     ~Workspace() { waltz_cpu_destroy(data); }
 };
 
+// Hash the actual loaded file, not just a pathname supplied to the linker. Use
+// argv rather than a shell so spaces/metacharacters in a path remain harmless.
+bool sha256_file(const char* path, char result[65]) {
+    int fd[2];
+    if (pipe(fd)) return false;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        if (dup2(fd[1], STDOUT_FILENO) < 0) _exit(127);
+        close(fd[1]);
+        execlp("sha256sum", "sha256sum", "--", path, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(fd[1]);
+    if (pid < 0) { close(fd[0]); return false; }
+    size_t kept = 0;
+    char block[512];
+    ssize_t got;
+    while ((got = read(fd[0], block, sizeof(block))) > 0) {
+        for (ssize_t i = 0; i < got && kept < 64; ++i) result[kept++] = block[i];
+    }
+    close(fd[0]);
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || kept != 64) return false;
+    result[64] = 0;
+    for (unsigned i = 0; i < 64; ++i)
+        if (!((result[i] >= '0' && result[i] <= '9') || (result[i] >= 'a' && result[i] <= 'f'))) return false;
+    return true;
+}
+
+bool identities() {
+    Dl_info info{};
+    const auto symbol = &WALTZ::d_WALTZ_compress<float, 3>;
+    if (!dladdr(reinterpret_cast<const void*>(symbol), &info) || !info.dli_fname) {
+        std::fprintf(stderr, "cannot resolve loaded GPU library identity\n"); return false;
+    }
+    char actual[PATH_MAX], expected[PATH_MAX], hash[65];
+    if (!realpath(info.dli_fname, actual) || !realpath(WALTZ_PRODUCTION_LIBRARY, expected)) return false;
+    check(std::strcmp(actual, expected) == 0, "loaded exact production GPU shared object");
+    if (std::strcmp(actual, expected) != 0) {
+        std::fprintf(stderr, "loaded=%s expected=%s\n", actual, expected); return false;
+    }
+    if (!sha256_file(actual, hash)) return false;
+    std::printf("IDENTITY loaded_library=%s sha256=%s\n", actual, hash);
+    const char* sources[] = {"src/waltz.cu", "include/utils/Blob.hpp", "include/transformers/all_halo.cuh",
+                              "include/transformers/halo3d.cuh", "src/packed_pwe.cuh", "include/utils/PackedPwe.hpp", "cpu/src/packed_pwe.hpp",
+                              "cpu/src/wzp_cpu.cpp", "src/lossless/wzp.cu", "src/native_repairs.cuh"};
+    for (const char* source : sources) {
+        char path[PATH_MAX];
+        std::snprintf(path, sizeof(path), "%s/%s", WALTZ_SOURCE_ROOT, source);
+        if (!sha256_file(path, hash)) return false;
+        std::printf("IDENTITY current_source=%s sha256=%s\n", source, hash);
+    }
+    std::printf("IDENTITY note=current-source hashes describe the audited files, not proven build provenance of the preexisting library\n");
+    return true;
+}
+
 template <typename T>
 void fill(T* values, const waltz_cpu_config& c, unsigned pattern) {
     uint32_t rng = 0x39a4b1d7;
@@ -64,6 +136,7 @@ void fill(T* values, const waltz_cpu_config& c, unsigned pattern) {
                 if (pattern == 0) value = 0;
                 else if (pattern == 1) value = 1.25;
                 else if (pattern == 3) value = double(rng & 0xffffffU) / double(1U << 23) - 1;
+                else if (pattern == 5) value = i == 0 ? 1 : 0;
                 else if (pattern == 4) value = ((x + y + z) & 1) ? -4 : 4;
                 else value = std::sin(0.17 * x) + std::cos(0.21 * y) - 0.03 * z +
                              ((x + 3 * y + 7 * z) % 19 == 0 ? 0.125 : 0);
@@ -99,7 +172,11 @@ bool same_bits(const T* cpu, const T* gpu, size_t n, const char* label, const Ho
         WALTZ::WaltzBlobHeader h{};
         std::memcpy(&h, wire->data, sizeof(h));
         const size_t at = (WALTZ::BlobSize + size_t(h.mag_comp_bytes) + 7) & ~size_t(7);
-        for (uint32_t j = 0; j < h.n_pwe; ++j) {
+        if(h.pwe_encoding()==WALTZ::PweEncoding::Packed) {
+            std::vector<uint32_t> indices(h.n_pwe);std::vector<T> values(h.n_pwe);
+            waltz_cpu_detail::unpack_repairs(wire->data+at,h.pwe_bytes,h.n_pwe,unsigned(n),indices.data(),values.data());
+            for(auto idx:indices)repaired[idx]=1;
+        } else for (uint32_t j = 0; j < h.n_pwe; ++j) {
             uint32_t index = 0;
             std::memcpy(&index, wire->data + at + size_t(j) * 4, 4);
             if (index < n) repaired[index] = 1;
@@ -157,22 +234,37 @@ void dump(const Host& archive, size_t bytes, uint32_t nx, uint32_t ny, uint32_t 
 }
 
 template <typename T>
-void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound) {
+void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound,
+              bool plane = false, const char* field = nullptr) {
     ++cases;
     const unsigned before = failures;
     const size_t n = size_t(nx) * ny * nz, bytes = n * sizeof(T);
     waltz_cpu_config cc{nx, ny, nz, sizeof(T) == 4 ? WALTZ_CPU_F32 : WALTZ_CPU_F64, bound, WALTZ_CPU_SCALAR};
-    WALTZ::Config gc;
-    // Config's variadic constructor drops singleton dimensions. Set the exact
-    // 3-D shape directly so tiny axes exercise the actual 3-D codec path.
-    gc.ndims = 3; gc.dimx = nx; gc.dimy = ny; gc.dimz = nz; gc.num = n;
-    gc.errorBoundMode = WALTZ::EB_ABS; gc.absErrorBound = bound;
+    WALTZ::Config gc = plane ? WALTZ::Config(nx, ny) : WALTZ::Config(nx, ny, nz);
+    gc.errorBoundMode = WALTZ::EB_ABS;
+    gc.absErrorBound = bound;
+    if (plane) {
+        check(gc.ndims == 2 && gc.dimx == nx && gc.dimy == ny && gc.dimz == 1 && gc.num == n,
+              "2D public configuration preserves both declared axes");
+    }
     const size_t cpu_capacity = waltz_cpu_max_compressed_bytes(&cc);
     const size_t gpu_capacity = WALTZ::compressed_buffer_capacity<T>(n);
     const size_t capacity = cpu_capacity > gpu_capacity ? cpu_capacity : gpu_capacity;
     Host input(bytes), saved(bytes), cpu_decoded(bytes), gpu_decoded(bytes), alternate(bytes), archive(capacity), cpu_archive(capacity);
     Device device_input(bytes), device_output(bytes), device_archive(capacity);
-    fill(reinterpret_cast<T*>(input.data), cc, pattern);
+    if (field) {
+        FILE* f = std::fopen(field, "rb");
+        if (!f) throw std::runtime_error("cannot open 2D input");
+        const bool read = std::fread(input.data, sizeof(T), n, f) == n && std::fgetc(f) == EOF;
+        std::fclose(f);
+        if (!read) throw std::runtime_error("2D input size mismatch");
+        const T* first = reinterpret_cast<T*>(input.data);
+        const auto extremes = std::minmax_element(first, first + n);
+        bound *= double(*extremes.second) - double(*extremes.first);
+        cc.absolute_error = gc.absErrorBound = bound;
+    } else {
+        fill(reinterpret_cast<T*>(input.data), cc, pattern);
+    }
     std::memcpy(saved.data, input.data, bytes);
     std::printf("CASE f%zu %ux%ux%u pattern=%u eb=%.17g\n", 8 * sizeof(T), nx, ny, nz, pattern, bound);
 
@@ -268,6 +360,23 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
 }
 
 template <typename T>
+void suite_2d(Workspace& w, bool full) {
+    const unsigned shapes[][2] = {{1,1}, {1,17}, {17,1}, {3,5}, {8,9}, {63,65},
+                                  {64,64}, {129,97}, {16,257}, {257,16}};
+    for (const auto& shape : shapes)
+        run_case<T>(w, shape[0], shape[1], 1, 2, 0.001, true);
+    // The exact unit impulse exceeds this bound but its FP32 residual
+    // equals the rounded threshold. Scalar, AVX2 and CUDA must repair it.
+    run_case<T>(w, 17, 19, 1, 5, std::nextafter(1.0, 0.0), true);
+    run_case<T>(w, 63, 65, 1, 0, 0.001, true);
+    run_case<T>(w, 129, 97, 1, 3, 0.0001, true);
+    if (full) {
+        run_case<T>(w, 1800, 3600, 1, 2, 0.001, true);
+        run_case<T>(w, 9, 524289, 1, 3, 0.001, true);
+    }
+}
+
+template <typename T>
 void suite(Workspace& w, bool full) {
     run_case<T>(w, 2, 3, 5, 2, 0.001);
     run_case<T>(w, 16, 16, 16, 2, 0.001);
@@ -295,15 +404,28 @@ void suite(Workspace& w, bool full) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     int device = 0;
-    bool full = false, custom = false, f64 = false;
+    bool plane = false;
+    const char* field = nullptr;
+    bool full = false, identity_only = false, custom = false, f64 = false;
     uint32_t nx = 16, ny = 16, nz = 16;
     unsigned pattern = 2;
     double bound = 0.001;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--device") && i + 1 < argc) device = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--full")) full = true;
+        else if (!std::strcmp(argv[i], "--2d")) plane = true;
+        else if (!std::strcmp(argv[i], "--field2d") && i + 5 < argc) {
+            plane = custom = true;
+            f64 = !std::strcmp(argv[++i], "f64");
+            nx = uint32_t(std::stoul(argv[++i]));
+            ny = uint32_t(std::stoul(argv[++i]));
+            nz = 1;
+            bound = std::stod(argv[++i]);
+            field = argv[++i];
+        }
         else if (!std::strcmp(argv[i], "--legacy")) legacy_profile = true;
         else if (!std::strcmp(argv[i], "--dump-prefix") && i + 1 < argc) dump_prefix = argv[++i];
+        else if (!std::strcmp(argv[i], "--identity-only")) identity_only = true;
         else if (!std::strcmp(argv[i], "--case") && i + 6 < argc) {
             custom = true; f64 = !std::strcmp(argv[++i], "f64");
             nx = uint32_t(std::strtoul(argv[++i], nullptr, 10));
@@ -311,27 +433,29 @@ int main(int argc, char** argv) {
             nz = uint32_t(std::strtoul(argv[++i], nullptr, 10));
             bound = std::strtod(argv[++i], nullptr); pattern = unsigned(std::strtoul(argv[++i], nullptr, 10));
         } else {
-            std::fprintf(stderr, "usage: %s [--device N] [--full] [--legacy] [--dump-prefix PATH] [--case f32|f64 NX NY NZ EB PATTERN]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--device N] [--2d] [--full] [--field2d f32|f64 NX NY REL PATH] [--legacy] [--identity-only] [--dump-prefix PATH] [--case f32|f64 NX NY NZ EB PATTERN]\n", argv[0]);
             return 2;
         }
     }
+    if (!identities()) { std::fprintf(stderr, "GPU/source identity check failed\n"); return 2; }
+    if (identity_only) return failures ? 1 : 0; // Does not call the CUDA API.
     if (!legacy_profile) {
         unsetenv("WALTZ_HALO3D");
-        unsetenv("WALTZ_SMALL_PWE_SCALE");
     }
-    if (!nx || !ny || !nz || !(bound > 0) || !std::isfinite(bound)) return 2;
+    if ((plane && custom && nz != 1) || !nx || !ny || !nz || !(bound > 0) || !std::isfinite(bound)) return 2;
     if (!cuda_ok(cudaSetDevice(device), "select exclusively leased GPU")) return 2;
     cudaDeviceProp prop{};
     if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "read leased GPU identity")) return 2;
     std::printf("DEVICE id=%d name=%s cc=%d.%d\n", device, prop.name, prop.major, prop.minor);
-    const char* modes[] = {"WALTZ_HALO3D", "WALTZ_SMALL_PWE_SCALE"};
+    const char* modes[] = {"WALTZ_HALO3D"};
     for (const char* name : modes) std::printf("ENV %s=%s\n", name, std::getenv(name) ? std::getenv(name) : "<default>");
     Workspace w;
     try {
         if (custom) {
-            if (f64) run_case<double>(w, nx, ny, nz, pattern, bound);
-            else run_case<float>(w, nx, ny, nz, pattern, bound);
-        } else { suite<float>(w, full); suite<double>(w, full); }
+            if (f64) run_case<double>(w, nx, ny, nz, pattern, bound, plane, field);
+            else run_case<float>(w, nx, ny, nz, pattern, bound, plane, field);
+        } else if (plane) { suite_2d<float>(w, full); suite_2d<double>(w, full); }
+        else { suite<float>(w, full); suite<double>(w, full); }
     } catch (const std::exception& error) {
         ++failures; std::fprintf(stderr, "GPU codec exception: %s\n", error.what());
     } catch (const char* error) {

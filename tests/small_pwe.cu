@@ -1,43 +1,50 @@
-#include "small_pwe.cuh"
-#include <vector>
-#include <iostream>
-#include <stdexcept>
-#include <cstring>
-#include <limits>
+#include "packed_pwe.cuh"
+#include "../cpu/src/packed_pwe.hpp"
 #include <algorithm>
-void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
-template<class T>T* gpu(size_t n){T* p;ck(cudaMalloc(&p,n*sizeof(T)));return p;}
-template<class T>void test(unsigned n,double scale){
-    const double eps=0.1,step=eps/scale;
-    std::vector<T> orig(n),base(n),err(n);std::vector<unsigned> idx(n);
-    for(unsigned i=0;i<n;++i){
-        // Mix ordinary residuals, code overflow, large offsets and tiny native
-        // ulps. Alternate sign; group boundaries and partial groups are varied.
-        orig[i]=i%7==0?T(1e12):i%7==1?T(-100):i%7==2?T(1e-20):T(1);
-        double delta=(i%5==0?100.0:i%5==1?0.10001:i%5==2?0.2:i%5==3?0.3:0.6)*(i%2?-1:1);
-        base[i]=T(orig[i]+T(delta));err[i]=T(base[i]-orig[i]);idx[i]=i;
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+namespace pw=WALTZ::packed_pwe;
+
+static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
+template<class T> struct Device {
+    T* p{};
+    explicit Device(size_t n){check(cudaMalloc(&p,n*sizeof(T)));}
+    ~Device(){cudaFree(p);}
+};
+template<class T> void test(unsigned n,unsigned pattern) {
+    const unsigned ng=pw::groups(n), volume=n*9+1;
+    const double step=1.875;
+    std::vector<unsigned> ix(n);std::vector<T> residual(n),ref(volume,T(10)),restored(volume);
+    for(unsigned i=0;i<n;++i) {
+        ix[i]=i*9+i%5;
+        T v=T((i%7+1)*step*(i%2?-1:1));
+        if(pattern==0 || (pattern==1 && i%11==0))v=T(v+T(.0071*(1+i%13)));
+        residual[i]=v;ref[ix[i]]-=v;
     }
-    auto* o=gpu<T>(n);auto* b=gpu<T>(n);auto* e=gpu<T>(n);auto* ix=gpu<unsigned>(n);
-    unsigned groups=(n+31)/32;size_t prefix=24+groups*8;
-    auto* archive=gpu<unsigned char>(prefix+n*sizeof(T)+16);auto* count=gpu<unsigned>(1);
-    ck(cudaMemcpy(o,orig.data(),n*sizeof(T),cudaMemcpyHostToDevice));ck(cudaMemcpy(b,base.data(),n*sizeof(T),cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(e,err.data(),n*sizeof(T),cudaMemcpyHostToDevice));ck(cudaMemcpy(ix,idx.data(),n*4,cudaMemcpyHostToDevice));ck(cudaMemset(count,0,4));
-    // The asynchronous pack must clamp a device count exceeding capacity too.
-    const unsigned recorded=n+31U;
-    auto* device_n=gpu<unsigned>(1);ck(cudaMemcpy(device_n,&recorded,4,cudaMemcpyHostToDevice));
-    WALTZ::pack_small_pwe_async<T><<<2,256>>>(o,ix,e,device_n,n,step,archive,count);
-    unsigned payload=0;ck(cudaMemcpy(&payload,count,4,cudaMemcpyDeviceToHost));
-    WALTZ::SmallPweHeader h;h.groups=groups;h.payload_bytes=payload;h.step=step;ck(cudaMemcpy(archive,&h,24,cudaMemcpyHostToDevice));
-    WALTZ::apply_small_pwe<T><<<(n+255)/256,256>>>(b,ix,archive,n,prefix+payload);ck(cudaDeviceSynchronize());
-    std::vector<T> out(n);std::vector<WALTZ::SmallPweGroup> desc(groups);
-    ck(cudaMemcpy(out.data(),b,n*sizeof(T),cudaMemcpyDeviceToHost));ck(cudaMemcpy(desc.data(),archive+24,groups*8,cudaMemcpyDeviceToHost));
-    unsigned small=0,raw=0;
-    for(unsigned i=0;i<n;++i){auto d=desc[i/32];bool native=(d.offset>>31)||((d.native_mask>>(i%32))&1U);
-        if(native){++raw;T expected=T(base[i]-err[i]);if(std::memcmp(&out[i],&expected,sizeof(T)))throw std::runtime_error("native mismatch");}
-        else{++small;if(fabsl((long double)out[i]-orig[i])>(long double)step)throw std::runtime_error("small repair exceeds safety budget");}
-    }
-    std::cout<<"PASS bytes="<<sizeof(T)<<" n="<<n<<" scale="<<scale<<" small="<<small<<" raw="<<raw<<"\n";
-    ck(cudaFree(o));ck(cudaFree(b));ck(cudaFree(e));ck(cudaFree(ix));ck(cudaFree(archive));ck(cudaFree(count));
-    ck(cudaFree(device_n));
+    const size_t length=waltz_cpu_detail::pack_repairs(ix.data(),residual.data(),n,step,nullptr);
+    std::vector<uint8_t> expected(length),wire(length);
+    waltz_cpu_detail::pack_repairs(ix.data(),residual.data(),n,step,expected.data());
+    Device<unsigned> keys(n),sizes(ng),offsets(ng+1);
+    Device<T> values(n),out(volume);Device<uint8_t> slots(ng*pw::slot_bytes<T>),archive(length);
+    check(cudaMemcpy(keys.p,ix.data(),4*n,cudaMemcpyHostToDevice));
+    check(cudaMemcpy(values.p,residual.data(),sizeof(T)*n,cudaMemcpyHostToDevice));
+    pw::encode_groups<T><<<ng,128>>>(keys.p,values.p,n,step,slots.p,sizes.p);
+    pw::directory<<<1,256>>>(sizes.p,offsets.p,ng);
+    unsigned bytes;check(cudaMemcpy(&bytes,offsets.p+ng,4,cudaMemcpyDeviceToHost));
+    if(bytes!=length)throw std::runtime_error("CPU/GPU PWE size mismatch");
+    pw::assemble<T><<<ng,128>>>(slots.p,offsets.p,step,archive.p);
+    check(cudaMemcpy(wire.data(),archive.p,length,cudaMemcpyDeviceToHost));
+    if(wire!=expected)throw std::runtime_error("CPU/GPU PWE wire mismatch");
+    std::fill(restored.begin(),restored.end(),T(10));
+    check(cudaMemcpy(out.p,restored.data(),volume*sizeof(T),cudaMemcpyHostToDevice));
+    pw::apply<T><<<ng,128>>>(out.p,archive.p,n,bytes,volume);
+    check(cudaMemcpy(restored.data(),out.p,volume*sizeof(T),cudaMemcpyDeviceToHost));
+    if(std::memcmp(ref.data(),restored.data(),volume*sizeof(T)))throw std::runtime_error("nonidentical PWE reconstruction");
 }
-int main(){try{for(unsigned n:{1,3,7,31,32,33,255,256,257,1025,131073})for(double scale:{16,64}){test<float>(n,scale);test<double>(n,scale);}}catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}
+int main()try {
+    unsigned cases=0;
+    for(unsigned n:{1,3,7,31,32,33,127,128,129,255,256,257,1025,131073})
+        for(unsigned p=0;p<3;++p){test<float>(n,p);test<double>(n,p);cases+=2;}
+    std::printf("PASS %u parallel PWE CPU/GPU wire and reconstruction checks\n",cases);
+} catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}

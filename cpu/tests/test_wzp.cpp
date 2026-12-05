@@ -127,7 +127,27 @@ std::vector<std::uint8_t> reference_encode(const std::vector<std::uint16_t>& mag
         }
     }
     archive.resize(cursor);
-    return archive;
+    std::vector<uint8_t> compact(groups*4);
+    for(unsigned g=0;g<groups;++g) {
+        const unsigned first=g*16,last=std::min(chunks,first+16);
+        uint16_t mask=0;uint32_t len=0;
+        for(unsigned c=first;c<last;++c) {
+            uint32_t m=get24(archive.data()+4*groups+3*c),v=m&0x3fff;
+            if(!v)continue;
+            mask|=1u<<(c-first);
+            len+=(v==0x3fff?2u*std::min(8192u,n-8192*c):v)+(m>>14?m>>14:1024u);
+        }
+        put32(compact.data()+4*g,mask?uint32_t(compact.size()-groups*4):UINT32_MAX);
+        if(!mask)continue;
+        compact.push_back(uint8_t(mask));compact.push_back(uint8_t(mask>>8));
+        for(unsigned c=first;c<last;++c)if(mask&(1u<<(c-first))) {
+            const uint8_t* p=archive.data()+4*groups+3*c;compact.insert(compact.end(),p,p+3);
+        }
+        const uint8_t* p=archive.data()+header+get32(archive.data()+4*g);
+        compact.insert(compact.end(),p,p+len);
+    }
+    return compact;
+
 }
 #endif
 
@@ -171,25 +191,16 @@ void malformed(const std::vector<std::uint8_t>& archive, std::uint32_t n) {
 std::vector<std::uint8_t> reverse_groups(const std::vector<std::uint8_t>& archive, std::uint32_t n) {
     const std::uint32_t chunks = (n + 8191u) / 8192u;
     const std::uint32_t groups = (chunks + 15u) / 16u;
-    const std::size_t header = groups * 4u + chunks * 3u;
-    std::vector<std::uint8_t> output = archive;
-    std::size_t cursor = 0;
-    for (std::uint32_t g = groups; g != 0; --g) {
-        const std::uint32_t group = g - 1u;
-        std::uint32_t bytes = 0;
-        for (std::uint32_t chunk = group * 16u; chunk != std::min(chunks, group * 16u + 16u); ++chunk) {
-            const std::uint32_t m = get24(archive.data() + groups * 4u + chunk * 3u);
-            const std::uint32_t code = m & 0x3fffu;
-            if (code == 0)
-                continue;
-            bytes += code == 0x3fffu ? std::min(8192u, n - chunk * 8192u) * 2u : code;
-            bytes += (m >> 14u) == 0 ? 1024u : m >> 14u;
-        }
-        put32(output.data() + group * 4u, bytes == 0 ? 0u : static_cast<std::uint32_t>(cursor));
-        if (bytes != 0)
-            std::memcpy(output.data() + header + cursor,
-                        archive.data() + header + get32(archive.data() + group * 4u), bytes);
-        cursor += bytes;
+    const std::size_t header = groups*4;
+    std::vector<std::uint8_t> output=archive;
+    size_t cursor=0,end=archive.size()-header;
+    for(unsigned g=groups;g--;) {
+        const unsigned off=get32(archive.data()+g*4);
+        if(off==UINT32_MAX)continue;
+        const size_t len=end-off;
+        put32(output.data()+g*4,static_cast<unsigned>(cursor));
+        std::memcpy(output.data()+header+cursor,archive.data()+header+off,len);
+        cursor+=len;end=off;
     }
     return output;
 }
@@ -250,8 +261,8 @@ void malformed_tests() {
     std::vector<std::uint16_t> mag(8192, 1);
     std::vector<std::uint32_t> sign(256, 0x55555555);
     const auto valid = encode(mag, sign);
-    require((get24(valid.data() + 4) & 0x3fffu) != 0x3fffu, "ones did not select compressed path");
-    require((get24(valid.data() + 4) >> 14u) == 0, "full sign slot did not use code zero");
+    require((get24(valid.data() + 6) & 0x3fffu) != 0x3fffu, "ones did not select compressed path");
+    require((get24(valid.data() + 6) >> 14u) == 0, "full sign slot did not use code zero");
     for (std::size_t cut = 0; cut != valid.size(); ++cut)
         malformed(std::vector<std::uint8_t>(valid.begin(), valid.begin() + cut), 8192);
     auto bad = valid;
@@ -261,30 +272,30 @@ void malformed_tests() {
     put32(bad.data(), 1);
     malformed(bad, 8192);
     bad = valid;
-    put24(bad.data() + 4, 1);
+    put24(bad.data() + 6, 1);
     malformed(bad, 8192);
     bad = valid;
-    put24(bad.data() + 4, 1u << 14u);
+    put24(bad.data() + 6, 1u << 14u);
     malformed(bad, 8192);
     bad = valid;
-    const std::uint32_t stored = get24(bad.data() + 4) & 0x3fffu;
-    std::memset(bad.data() + 7u + stored - 4u, 0xff, 4);
+    const std::uint32_t stored = get24(bad.data() + 6) & 0x3fffu;
+    std::memset(bad.data() + 9u + stored - 4u, 0xff, 4);
     malformed(bad, 8192);
     bad = valid;
-    bad[7] = 0;
+    bad[9] = 0;
     malformed(bad, 8192);
     mag.assign(1, 1);
     sign.assign(1, 1);
     const auto small = encode(mag, sign);
-    require((get24(small.data() + 4) & 0x3fffu) == 0x3fffu, "tiny chunk did not use raw fallback");
+    require((get24(small.data() + 6) & 0x3fffu) == 0x3fffu, "tiny chunk did not use raw fallback");
     bad = small;
     bad.back() = 0x80;
     malformed(bad, 1);
     bad = small;
-    bad[7] = bad[8] = 0;
+    bad[9] = bad[10] = 0;
     malformed(bad, 1);
     bad = small;
-    put24(bad.data() + 4, 0x3fffu);
+    put24(bad.data() + 6, 0x3fffu);
     malformed(bad, 1);
     std::vector<std::uint8_t> short_output(small.size() + 1u, 0x5a);
     bool capacity_threw = false;

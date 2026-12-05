@@ -190,13 +190,14 @@ inline cudaError_t set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iqua
 }
 
 
-template <typename T>
+template <typename T, bool ExplicitTarget = false>
 __device__ __forceinline__ bool dwt_quant_emit(
     T value, size_t s, uint32_t x, uint32_t y, uint32_t z, dim3 data_dims,
-    const DwtQuantParams<T>* __restrict__ p) {
+    const DwtQuantParams<T>* __restrict__ p, T* destination = nullptr) {
+    T* const reconstructed = ExplicitTarget ? destination : p->iquant;
     const long long rll = WALTZ::quantizer::llrint_real(value * p->inv_q);
     if (rll == 0) {
-        p->iquant[s] = T(0);
+        reconstructed[s] = T(0);
         return false;
     }
     const bool neg = rll < 0;
@@ -238,7 +239,7 @@ __device__ __forceinline__ bool dwt_quant_emit(
     p->qint_z[outpos] = static_cast<uint16_t>(mag > 65535 ? 65535 : mag);
     if (neg && mag != 0)
         atomicOr(p->sign_bm + (outpos >> 5U), 1U << (outpos & 31U));
-    p->iquant[s] = static_cast<T>(neg ? -mag : mag) * p->q;
+    reconstructed[s] = static_cast<T>(neg ? -mag : mag) * p->q;
     if (mag > 65535 && p->qout_cnt != nullptr) {
         const unsigned int slot = atomicAdd(p->qout_cnt, 1U);
         if (slot < p->qout_cap) {
@@ -253,11 +254,12 @@ __device__ __forceinline__ bool dwt_quant_emit(
 // The dimensions remain runtime values; only the absence of edge blocks is a
 // compile-time property of this kernel variant.  Irregular volumes continue to
 // use the generic emitter above.
-template <typename T>
+template <typename T, bool ExplicitTarget = false>
 __device__ __forceinline__ bool dwt_quant_emit_regular(T value, size_t s,
-    uint32_t x, uint32_t y, uint32_t z, const DwtQuantParams<T>* __restrict__ p) {
+    uint32_t x, uint32_t y, uint32_t z, const DwtQuantParams<T>* __restrict__ p, T* destination = nullptr) {
+    T* const reconstructed = ExplicitTarget ? destination : p->iquant;
     const long long rll=WALTZ::quantizer::llrint_real(value*p->inv_q);
-    if(rll==0){p->iquant[s]=T(0);return false;}
+    if(rll==0){reconstructed[s]=T(0);return false;}
     const bool neg=rll<0;
     const int32_t mag=WALTZ::quantizer::saturate_q<int32_t>(neg?-rll:rll);
     constexpr uint32_t BX = 16U, BY = 16U;
@@ -270,7 +272,7 @@ __device__ __forceinline__ bool dwt_quant_emit_regular(T value, size_t s,
     if (neg && mag != 0)
         atomicOr(p->sign_bm + (outpos >> 5U), 1U << (outpos & 31U));
     
-    p->iquant[s] = static_cast<T>(neg ? -mag : mag) * p->q;
+    reconstructed[s] = static_cast<T>(neg ? -mag : mag) * p->q;
     if (mag > 65535 && p->qout_cnt != nullptr) {
         const unsigned int slot = atomicAdd(p->qout_cnt, 1U);
         if (slot < p->qout_cap) {
@@ -296,9 +298,9 @@ __device__ __forceinline__ bool quantization(
         return dwt_quant_emit(value, s, x, y, z, data_dims, params);
 }
 
-template <bool RegularBlocks, typename T>
+template <bool RegularBlocks, typename T, bool ExplicitTarget = false>
 __device__ __forceinline__ bool quantization(
-    T value, size_t s, uint32_t x, uint32_t y, uint32_t z, dim3 data_dims) {
+    T value, size_t s, uint32_t x, uint32_t y, uint32_t z, dim3 data_dims,T* destination = nullptr) {
     const DwtQuantParams<T>* params;
     if constexpr (std::is_same_v<T, float>)
         params = &float_quant_params;
@@ -306,9 +308,9 @@ __device__ __forceinline__ bool quantization(
         params = &double_quant_params;
 
     if constexpr (RegularBlocks)
-        return dwt_quant_emit_regular(value, s, x, y, z, params);
+        return dwt_quant_emit_regular<T, ExplicitTarget>(value, s, x, y, z, params, destination);
     else
-        return dwt_quant_emit(value, s, x, y, z, data_dims, params);
+        return dwt_quant_emit<T, ExplicitTarget>(value, s, x, y, z, data_dims, params, destination);
 }
 
 template <int BX, int BY, QuantMode Quant = QuantMode::None, bool QuantBlocksRegular = false>

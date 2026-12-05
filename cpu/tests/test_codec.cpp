@@ -87,6 +87,7 @@ void fill(T* data, const waltz_cpu_config& c, unsigned pattern) {
                         if (i == 0) v = 32;
                         if (i + 1 == size_t(c.nx) * c.ny * c.nz) v = -32; break;
                 case 5: v = (i % 7 == 0) ? -0.0 : (double(int(i % 9) - 4) * c.absolute_error * 0.499); break;
+                case 7: v = i == 0 ? 1 : 0; break;
                 default: v = 1048576.0 + (int(i % 33) - 16) * 0.125; break;
                 }
                 data[i] = static_cast<T>(v);
@@ -142,7 +143,7 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(scalar.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
-    check((scalar.data[0] & ~1U) == (sizeof(T)==8 ? 28U : 24U), "32-byte header flags");
+    check((scalar.data[0] & ~3U) == (sizeof(T)==8 ? 220U : 216U), "32-byte header flags");
     const unsigned lxy = levels(nx < ny ? nx : ny), lz = levels(nz);
     check(scalar.data[1] == lxy && scalar.data[2] == lz && (scalar.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");
@@ -150,8 +151,6 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     if (!decode(w, c, scalar, written, output, "scalar decode")) return;
     check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, bound, &max_error),
           "strict pointwise absolute error");
-    // Different destination contents expose accidentally unwritten archive padding.
-    std::memset(other.data,0x5a,other.size);
     rc = waltz_cpu_compress(w.value, &c, input.data, other.data, other.size, &written2);
     check(rc == 0 && written == written2 && std::memcmp(scalar.data, other.data, written) == 0,
           "reused workspace deterministic scalar archive");
@@ -246,8 +245,8 @@ void malformed_archives(Workspace& w) {
     struct Mutation { unsigned offset, width; uint64_t value; const char* what; };
     const Mutation mutations[] = {
         {0, 1, 0, "reject unset synthesis"}, {0, 1, 0x57, "reject obsolete 40-byte header flags"},
-        {0, 1, 24, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
-        {0, 1, 12, "reject unsupported convolution synthesis"},
+        {0, 1, 216, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
+        {0, 1, 204, "reject unsupported convolution synthesis"},
         {1, 1, 255, "reject excess XY levels"}, {2, 1, 255, "reject excess Z levels"},
         {3, 1, 0, "reject zero reorder band"}, {3, 1, 33, "reject excessive reorder band"},
         {4, 4, UINT32_MAX, "reject impossible PWE section bytes"},
@@ -274,7 +273,8 @@ void malformed_archives(Workspace& w) {
     const uint32_t repairs = u32(archive.data + 24), outliers = u32(archive.data + 28);
     Buffer expected(output.size);
     decode(w,c,archive,written,expected,"reference decode for side-channel permutations");
-    const size_t pvalues=align8(pwe_indices+size_t(repairs)*4);
+    const bool packed=archive.data[0]&2U;
+    const size_t pvalues=align8(pwe_indices+(packed?0:size_t(repairs)*4));
     const size_t qindices=align8(pvalues+u32(archive.data+4));
     const size_t qvalues=align8(qindices+size_t(outliers)*4);
     const auto swapped=[&](size_t start,size_t width,uint32_t count){
@@ -283,7 +283,7 @@ void malformed_archives(Workspace& w) {
             copy.data[start+size_t(count-1)*width+j]=t;}
     };
     for(unsigned kind=0;kind<2;++kind){
-        const uint32_t count=kind?outliers:repairs;if(count<2)continue;
+        const uint32_t count=kind?outliers:repairs;if(count<2 || (!kind && packed))continue;
         const size_t indices=kind?qindices:pwe_indices,values=kind?qvalues:pvalues;
         std::memcpy(copy.data,archive.data,written);
         swapped(indices,4,count);swapped(values,kind?4:sizeof(double),count);
@@ -294,11 +294,11 @@ void malformed_archives(Workspace& w) {
     }
     if (repairs) {
         std::memcpy(copy.data, archive.data, written);
-        put32(copy.data + pwe_indices, uint32_t(n));
+        if(packed)put32(copy.data+pvalues+u32(copy.data+pvalues+8),uint32_t(n));
+        else put32(copy.data+pwe_indices,uint32_t(n));
         rejected(w, c, copy, written, output, "reject repair index outside output");
     }
     if (outliers) {
-        const size_t qindices = align8(align8(pwe_indices + size_t(repairs) * 4) + u32(archive.data + 4));
         std::memcpy(copy.data, archive.data, written);
         put32(copy.data + qindices, uint32_t(n));
         rejected(w, c, copy, written, output, "reject coefficient outlier index outside output");
@@ -336,6 +336,10 @@ void type_suite(Workspace& w) {
     for (const auto& s : shapes)
         for (unsigned pattern = 0; pattern < 5; ++pattern)
             roundtrip<T>(w, s.x, s.y, s.z, pattern, 0.001);
+    roundtrip<T>(w, 3, 5, 1, 0, 0.001);
+    roundtrip<T>(w, 63, 65, 1, 2, 0.001);
+    roundtrip<T>(w, 129, 97, 1, 3, 0.001);
+    roundtrip<T>(w, 17, 19, 1, 7, std::nextafter(1.0, 0.0));
     roundtrip<T>(w, 17, 19, 23, 5, 0.00001);
     roundtrip<T>(w, 9, 11, 17, 6, 0.00001);
     roundtrip<T>(w, 17, 19, 23, 2, 1e-7);

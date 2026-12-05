@@ -23,7 +23,6 @@ static const int TPB = 512;
 #include "components/d_RZE_1.h"
 #include "lossless/wzp.hpp"
 #include "utils/Config.hpp"
-#include "utils/Blob.hpp"
 
 namespace WALTZ::lossless {
 namespace {
@@ -96,15 +95,13 @@ __device__ __forceinline__ uint32_t decode_sign_bytes(uint32_t meta) {
 // In a 16x16x2 brick the recursive octants put the four interleaved XY bits in
 // rank bits [0,7] and the single Z bit in bit 8.
 __device__ __forceinline__ uint32_t rank_16x16x2(uint32_t natural) {
-    const uint32_t x = natural & 15U;
-    const uint32_t y = (natural >> 4U) & 15U;
-    uint32_t rank = 0;
-#pragma unroll
-    for (uint32_t bit = 0; bit < 4U; ++bit) {
-        rank |= ((x >> bit) & 1U) << (2U * bit);
-        rank |= ((y >> bit) & 1U) << (2U * bit + 1U);
-    }
-    return rank | ((natural >> 8U) << 8U);
+    // Interleave packed X/Y nibbles by swapping two-bit groups, then
+    // individual bits. The existing Z rank bit stays in position 8.
+    uint32_t v = natural;
+    const uint32_t pairs = (v ^ (v >> 2U)) & 0x0cU;
+    v ^= pairs | (pairs << 2U);
+    const uint32_t singles = (v ^ (v >> 1U)) & 0x22U;
+    return v ^ singles ^ (singles << 1U);
 }
 
 // Row-major local index -> recursive Morton rank for a complete 16x16xBz
@@ -262,7 +259,7 @@ void encode_kernel(const byte* __restrict__ input,
     uint32_t input_bytes, const uint32_t* __restrict__ sign_bitmap, byte* __restrict__ slots,
     byte* __restrict__ sign_slots, byte* __restrict__ meta,
     byte* __restrict__ cmpdata, unsigned int* __restrict__ group_done,
-    unsigned long long* __restrict__ group_carry, uint32_t* archive_payload) {
+    unsigned long long* __restrict__ group_carry) {
     const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0U);
     __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
     constexpr int counter_slot = STORAGE_BYTES / sizeof(long long) - 2 - WS;
@@ -279,7 +276,7 @@ void encode_kernel(const byte* __restrict__ input,
         __syncthreads();
         const uint32_t chunk = static_cast<uint32_t>(storage[counter_slot]);
         if (chunk >= chunks) {
-            if (!archive_payload && threadIdx.x == 0 && block_nnz != 0U)
+            if (threadIdx.x == 0 && block_nnz != 0U)
                 atomicAdd(&nnz_counter, block_nnz);
             return;
         }
@@ -408,8 +405,8 @@ void encode_kernel(const byte* __restrict__ input,
             __shared__ uint32_t group_offset;
             auto* const group_offsets = reinterpret_cast<uint32_t*>(cmpdata);
             byte* const metadata = meta;
-            const size_t metadata_bytes = static_cast<size_t>(chunks) * 3u;
-            byte* const payload = metadata + metadata_bytes;
+            __shared__ unsigned group_mask;
+            byte* const payload = cmpdata + sizeof(uint32_t) * ((chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS);
             const uint32_t group = chunk / GROUP_CHUNKS;
             const uint32_t first = group * GROUP_CHUNKS;
             const uint32_t group_count = min(GROUP_CHUNKS, chunks - first);
@@ -423,6 +420,7 @@ void encode_kernel(const byte* __restrict__ input,
                     bytes = decode_mag_bytes(m, min(static_cast<uint32_t>(CS),
                         input_bytes - (first + lane) * CS)) + decode_sign_bytes(m);
                 }
+                const uint32_t mask = __ballot_sync(0xffffffffU, bytes != 0);
                 uint32_t inclusive = bytes;
 #pragma unroll
                 for (uint32_t delta = 1; delta < GROUP_CHUNKS; delta <<= 1u) {
@@ -435,12 +433,12 @@ void encode_kernel(const byte* __restrict__ input,
                 if (lane < group_count)
                     group_prefix[lane + 1u] = inclusive;
                 if (lane + 1u == group_count) {
-                    group_offset = group_lookback(group_carry, group, inclusive);
-                    group_offsets[group] = inclusive ? group_offset : 0U;
-                    if (first + group_count == chunks) {
-                        if (archive_payload) *archive_payload = group_offset + inclusive;
-                        else payload_size = group_offset + inclusive;
-                    }
+                    group_mask = mask;
+                    const unsigned header = mask ? 2 + 3 * __popc(mask) : 0;
+                    group_offset = group_lookback(group_carry, group, inclusive + header);
+                    group_offsets[group] = mask ? group_offset : UINT32_MAX;
+                    if (first + group_count == chunks)
+                        payload_size = group_offset + inclusive + header;
                 }
             }
             __syncthreads();
@@ -454,7 +452,13 @@ void encode_kernel(const byte* __restrict__ input,
                 const uint32_t mag_bytes = decode_mag_bytes(m, min(static_cast<uint32_t>(CS),
                     input_bytes - chunk * CS));
                 const uint32_t sign_bytes = decode_sign_bytes(m);
-                byte* destination = payload + group_offset + group_prefix[local];
+                byte* rec = payload + group_offset;
+                if (local == 0 && lane < 2)
+                    rec[lane] = byte(group_mask >> (8 * lane));
+                const unsigned rank = __popc(group_mask & ((1u << local) - 1));
+                if (mag_bytes && lane < 3)
+                    rec[2 + rank * 3 + lane] = byte(m >> (8 * lane));
+                byte* destination = rec + 2 + 3 * __popc(group_mask) + group_prefix[local];
                 const byte* mag_source = slots + static_cast<size_t>(chunk) * CS;
                 for (uint32_t i = lane; i < mag_bytes; i += 32u)
                     destination[i] = mag_source[i];
@@ -473,7 +477,42 @@ void encode_kernel(const byte* __restrict__ input,
     }
 }
 
-template <int DirectLayout = 0, typename DirectT = float, bool Batch = false>
+enum class LowRouting { Linear, PerElement, PerBrick };
+
+template<class T> struct CoefficientTarget {
+    T* fine;
+    T* coarse;
+    dim3 n;
+    LowRouting route;
+    __device__ __forceinline__ size_t origin(uint32_t bi,uint32_t nx,uint32_t ny,uint32_t bz) const {
+        if (route != LowRouting::PerBrick) return full_brick_origin(bi,nx,ny,bz);
+        const uint32_t nbx=nx/16U,nby=ny/16U;
+        const uint32_t yz=bi/nbx,bx=bi-yz*nbx,iz=yz/nby,by=yz-iz*nby;
+        const size_t logical=bx*16U+size_t(by*16U)*nx+size_t(iz*bz)*nx*ny;
+        const bool low=bx<nbx/2U && by<nby/2U && iz<(n.z/bz)/2U;
+        return logical+(low?size_t(coarse-fine):0U);
+    }
+    __device__ __forceinline__ T& operator[](size_t pos) const {
+        if (route == LowRouting::PerElement) return *dyadic_coefficient(fine,coarse,n,static_cast<uint32_t>(pos));
+        return fine[pos];
+    }
+    __device__ __forceinline__ void clear_vector(size_t pos) const {
+        constexpr unsigned width=16/sizeof(T);
+        bool scalar = (reinterpret_cast<uintptr_t>(fine) & 15U) != 0;
+        if (route == LowRouting::PerElement) {
+            scalar |= (reinterpret_cast<uintptr_t>(coarse) & 15U) != 0 ||
+                      ((n.x | (n.x - n.x / 2U)) & (width - 1U)) != 0;
+        }
+        if (scalar) {
+            #pragma unroll
+            for (unsigned i = 0; i < width; ++i) (*this)[pos + i] = T(0);
+            return;
+        }
+        *reinterpret_cast<uint4*>(&(*this)[pos])=make_uint4(0,0,0,0);
+    }
+};
+
+template <int DirectLayout = 0, typename DirectT = float>
 __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     const byte* __restrict__ cmpdata,
     uint32_t chunks,
@@ -487,41 +526,31 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     uint32_t direct_nx = 0,
     uint32_t direct_ny = 0,
     uint32_t direct_nz = 0,
-    uint32_t direct_block_z = 0, const uint64_t* spans=nullptr, size_t stride=0) {
+    uint32_t direct_block_z = 0, DirectT* coarse=nullptr, LowRouting route=LowRouting::Linear, unsigned store_layout=1) {
+    CoefficientTarget<DirectT> target{direct_coeff,coarse,dim3(direct_nx,direct_ny,direct_nz),route};
     __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
     byte* const encoded = reinterpret_cast<byte*>(storage);
     byte* const expanded = encoded + CS;
     byte* const temp = expanded + CS;
     const uint32_t chunk = blockIdx.x;
-    if constexpr(Batch) {
-        const unsigned job=blockIdx.y;
-        direct_coeff+=job*stride;
-        if(!spans[2*job+1]) {
-            // The final fill kernel supplies the HDF5 fill value for holes.
-            for(unsigned i=chunk*ELEMS_PER_CHUNK+threadIdx.x;
-                i<min((chunk+1)*ELEMS_PER_CHUNK,output_bytes/2);i+=blockDim.x)
-                direct_coeff[i]=DirectT(0);
-            return;
-        }
-        const byte* archive=cmpdata+spans[2*job];
-        direct_q=DirectT(reinterpret_cast<const WaltzBlobHeader*>(archive)->q);
-        cmpdata=archive+BlobSize;
-    }
     if (chunk >= chunks)
         return;
 
     const auto* group_offsets = reinterpret_cast<const uint32_t*>(cmpdata);
-    const byte* metadata = reinterpret_cast<const byte*>(group_offsets + groups);
-    const size_t metadata_bytes = static_cast<size_t>(chunks) * 3u;
-    const byte* payload = metadata + metadata_bytes;
-    const uint32_t group = chunk / GROUP_CHUNKS;
-    const uint32_t local = chunk % GROUP_CHUNKS;
+    const uint32_t group = chunk / GROUP_CHUNKS, local = chunk % GROUP_CHUNKS;
+    const uint32_t off = group_offsets[group];
+    const byte* body = reinterpret_cast<const byte*>(group_offsets + groups);
+    const byte* rec = off == UINT32_MAX ? cmpdata : body + off;
+    const unsigned mask = off == UINT32_MAX ? 0 : uint32_t(rec[0]) | (uint32_t(rec[1]) << 8);
+    const byte* metadata = rec + 2;
+    const byte* payload = metadata + 3 * __popc(mask);
     const uint32_t base = chunk * CS;
     const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), output_bytes - base);
 
+    const unsigned active_before = __popc(mask & ((1u << local) - 1));
     uint32_t stored_bytes = 0, sign_bytes = 0;
     {
-        const uint32_t m = load_meta24(metadata, chunk);
+        const uint32_t m = (mask & (1u << local)) ? load_meta24(metadata, active_before) : 0;
         stored_bytes = decode_mag_bytes(m, raw_bytes);
         sign_bytes = decode_sign_bytes(m);
     }
@@ -534,24 +563,18 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     if (stored_bytes != 0U) {
         if (threadIdx.x < 32) {
             const uint32_t lane = threadIdx.x;
-            const uint32_t first = group * GROUP_CHUNKS;
-            const uint32_t group_count = min(GROUP_CHUNKS, chunks - first);
             uint32_t bytes = 0;
-            if (lane < group_count) {
-                const uint32_t prior_raw =
-                    min(static_cast<uint32_t>(CS), output_bytes - (first + lane) * CS);
-                const uint32_t m = load_meta24(metadata, first + lane);
-                bytes = decode_mag_bytes(m, prior_raw) + decode_sign_bytes(m);
+            if (lane < active_before) {
+                const uint32_t m = load_meta24(metadata, lane);
+                // All predecessors of this chunk are complete.
+                bytes = decode_mag_bytes(m, CS) + decode_sign_bytes(m);
             }
-            uint32_t inclusive = bytes;
-#pragma unroll
-            for (uint32_t delta = 1; delta < GROUP_CHUNKS; delta <<= 1u) {
-                const uint32_t prior = __shfl_up_sync(0xffffffffu, inclusive, delta);
-                if (lane >= delta)
-                    inclusive += prior;
-            }
-            if (lane == local)
-                *shared_begin = group_offsets[group] + inclusive - bytes;
+#if __CUDA_ARCH__ >= 800
+            bytes = __reduce_add_sync(0xffffffffU, bytes);
+#else
+            for (int d = 16; d; d >>= 1) bytes += __shfl_xor_sync(0xffffffffU, bytes, d);
+#endif
+            if (lane == 0) *shared_begin = bytes;
         }
         __syncthreads();
         chunk_begin = *shared_begin;
@@ -562,14 +585,14 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
         if constexpr (DirectLayout != 0) {
             const uint32_t elements = raw_bytes / sizeof(uint16_t);
             const uint32_t elem_base = base / sizeof(uint16_t);
-            if constexpr (DirectLayout == 2) {
+            if (store_layout == 2) {
                 constexpr uint32_t BN = 16U * 16U * 2U;
                 const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
                 const uint32_t first_bi = elem_base / BN;
                 const uint32_t bricks = elements / BN;
                 auto* const origins = reinterpret_cast<size_t*>(expanded);
                 if (threadIdx.x < bricks)
-                    origins[threadIdx.x] = full_brick_origin(
+                    origins[threadIdx.x] = target.origin(
                         first_bi + threadIdx.x, direct_nx, direct_ny, 2U);
                 __syncthreads();
                 // The layout contract guarantees complete 16x16x2 bricks.
@@ -583,8 +606,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         const size_t local = (natural & 15U) +
                             static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
                             static_cast<size_t>(natural >> 8U) * nxy;
-                        *reinterpret_cast<uint4*>(direct_coeff + origins[i / BN] + local) =
-                            make_uint4(0U, 0U, 0U, 0U);
+                        target.clear_vector(origins[i / BN] + local);
                     }
                 } else {
                     // The caller may pass a naturally aligned T subview, not
@@ -595,22 +617,22 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         const size_t local = (natural & 15U) +
                             static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
                             static_cast<size_t>(natural >> 8U) * nxy;
-                        direct_coeff[origins[i / BN] + local] = static_cast<DirectT>(0);
+                        target[origins[i / BN] + local] = static_cast<DirectT>(0);
                     }
                 }
-            } else if constexpr (DirectLayout == 3) {
+            } else if (store_layout == 3) {
                 const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
                 const uint32_t first_bi = elem_base >> 12U;
-                const size_t origin0 = full_brick_origin(first_bi, direct_nx, direct_ny, 16U);
-                const size_t origin1 = full_brick_origin(first_bi + 1U, direct_nx, direct_ny, 16U);
+                const size_t origin0 = target.origin(first_bi, direct_nx, direct_ny, 16U);
+                const size_t origin1 = target.origin(first_bi + 1U, direct_nx, direct_ny, 16U);
                 for (uint32_t i = threadIdx.x * 4U; i < elements; i += blockDim.x * 4U) {
                     const uint32_t natural = i & 4095U;
                     const uint32_t x = natural & 15U;
                     const uint32_t y = (natural >> 4U) & 15U;
                     const uint32_t z = natural >> 8U;
-                    *reinterpret_cast<float4*>(direct_coeff + (i < 4096U ? origin0 : origin1) +
+                    target.clear_vector((i < 4096U ? origin0 : origin1) +
                                  x + static_cast<size_t>(y) * direct_nx +
-                                 static_cast<size_t>(z) * nxy) = make_float4(0, 0, 0, 0);
+                                 static_cast<size_t>(z) * nxy);
                 }
             } else {
                 const bool full_layout = direct_nx % 16U == 0U && direct_ny % 16U == 0U &&
@@ -622,7 +644,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         const uint32_t first_bi = elem_base / block_n;
                         const uint32_t bricks = (elements + block_n - 1U) / block_n;
                         if (threadIdx.x < bricks)
-                            origins[threadIdx.x] = full_brick_origin(first_bi + threadIdx.x,
+                            origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
                                 direct_nx, direct_ny, direct_block_z);
                         __syncthreads();
                         constexpr uint32_t width = sizeof(uint4) / sizeof(DirectT);
@@ -633,7 +655,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                             const size_t offset = origins[bi - first_bi] +
                                 (natural & 15U) + static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
                                 static_cast<size_t>(natural >> 8U) * direct_nx * direct_ny;
-                            *reinterpret_cast<uint4*>(direct_coeff + offset) = make_uint4(0, 0, 0, 0);
+                            target.clear_vector(offset);
                         }
                         return;
                     }
@@ -641,7 +663,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         const uint32_t pos = elem_base + i;
                         const uint32_t bi = pos / block_n;
                         const uint32_t rank = pos - bi * block_n;
-                        direct_coeff[full_brick_origin(
+                        target[target.origin(
                             bi, direct_nx, direct_ny, direct_block_z) +
                             direct_offset[rank]] = static_cast<DirectT>(0);
                     }
@@ -653,11 +675,23 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                     for (uint32_t warp_i = threadIdx.x & ~31U; warp_i < elements;
                          warp_i += blockDim.x) {
                         const uint32_t valid = min(32U, elements - warp_i);
+                        const auto& run=runs[warp_i >> 5U];
+                        constexpr unsigned width=16/sizeof(DirectT);
+                        if((run.span&0x80000000U) && (run.span&0x7fffffffU)>=32 && valid==32 &&
+                           ((direct_nx|run.table_rank)&(width-1U))==0 &&
+                           (reinterpret_cast<uintptr_t>(direct_coeff+run.origin)&15U)==0) {
+                            if(lane<32U/width) {
+                                unsigned local=run.table_rank+lane*width;
+                                size_t at=run.origin+(local&15U)+size_t((local>>4U)&15U)*direct_nx+size_t(local>>8U)*direct_nx*direct_ny;
+                                target.clear_vector(at);
+                            }
+                            continue;
+                        }
                         const size_t destination = reordered_warp_index<true>(
                             runs[warp_i >> 5U], elem_base + warp_i,
                             valid, direct_nx, direct_ny, direct_nz, direct_block_z, direct_offset,
                             elem_base, elements);
-                        if (lane < valid) direct_coeff[destination] = static_cast<DirectT>(0);
+                        if (lane < valid) target[destination] = static_cast<DirectT>(0);
                     }
                 }
             }
@@ -715,32 +749,52 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
         const uint32_t lane = threadIdx.x & 31U;
         const uint32_t warp = threadIdx.x >> 5U;
         const uint32_t start = warp * (32U * ITEMS_PER_THREAD) + lane;
-        uint32_t local_nnz = 0;
-#pragma unroll
-        for (uint32_t j = 0; j < ITEMS_PER_THREAD; ++j) {
-            const uint32_t i = start + j * 32U;
-            local_nnz += static_cast<uint32_t>(i < elements && mag[i] != 0);
+        uint32_t nonzero = 0;
+#pragma unroll 4
+        for (uint32_t j = ITEMS_PER_THREAD; j--;) {
+            const unsigned i = start + j * 32u;
+            nonzero = (nonzero << 1) | unsigned(i < elements && mag[i] != 0);
         }
-        const uint32_t inclusive =
-            block_prefix_sum<uint32_t>(local_nnz, reinterpret_cast<uint32_t*>(temp));
-        uint32_t rank = __shfl_sync(0xffffffffU, inclusive - local_nnz, 0);
+        const uint32_t local_nnz = __popc(nonzero);
+        // Only the starting sign rank of each warp is needed by the decoder.
+        // Reuse expanded after magnitude unpack, separately from the sign bitmap.
+        auto* warp_counts = reinterpret_cast<uint32_t*>(expanded);
+#if __CUDA_ARCH__ >= 800
+        const uint32_t warp_nnz = __reduce_add_sync(0xffffffffU, local_nnz);
+#else
+        uint32_t warp_nnz = local_nnz;
+        for (int d = 16; d; d >>= 1) warp_nnz += __shfl_xor_sync(0xffffffffU, warp_nnz, d);
+#endif
+        if (lane == 0) warp_counts[warp] = warp_nnz;
         __syncthreads();
+        uint32_t rank = lane < warp ? warp_counts[lane] : 0U;
+#if __CUDA_ARCH__ >= 800
+        rank = __reduce_add_sync(0xffffffffU, rank);
+#else
+        for (int d = 16; d; d >>= 1) rank += __shfl_xor_sync(0xffffffffU, rank, d);
+#endif
         auto* const sign_words = reinterpret_cast<uint32_t*>(temp);
+        if (!__any_sync(0xffffffffU, nonzero)) {
+            if (lane < ITEMS_PER_THREAD) sign_words[warp * ITEMS_PER_THREAD + lane] = 0;
+        } else {
 #pragma unroll
-        for (uint32_t j = 0; j < ITEMS_PER_THREAD; ++j) {
-            const uint32_t i = start + j * 32U;
-            const bool nz = i < elements && mag[i] != 0;
-            const uint32_t nz_mask = __ballot_sync(0xffffffffU, nz);
-            const uint32_t pos = rank + __popc(nz_mask & ((1U << lane) - 1U));
-            const bool neg = nz && ((packed_sign[pos >> 3U] >> (pos & 7U)) & 1U) != 0U;
-            const uint32_t neg_mask = __ballot_sync(0xffffffffU, neg);
-            if (lane == 0U) sign_words[(start + j * 32U) >> 5U] = neg_mask;
-            rank += __popc(nz_mask);
+            for (uint32_t j = 0; j < ITEMS_PER_THREAD; ++j) {
+                const bool nz = (nonzero >> j) & 1U;
+                const uint32_t nz_mask = __ballot_sync(0xffffffffU, nz);
+                uint32_t neg_mask = 0;
+                if (nz_mask) {
+                    const uint32_t pos = rank + __popc(nz_mask & ((1U << lane) - 1U));
+                    const bool neg = nz && ((packed_sign[pos >> 3U] >> (pos & 7U)) & 1U) != 0;
+                    neg_mask = __ballot_sync(0xffffffffU, neg);
+                    rank += __popc(nz_mask);
+                }
+                if (lane == 0U) sign_words[warp * ITEMS_PER_THREAD + j] = neg_mask;
+            }
         }
         __syncthreads();
         if constexpr (DirectLayout != 0) {
             const uint32_t elem_base = base / sizeof(uint16_t);
-            if constexpr (DirectLayout == 2) {
+            if (store_layout == 2) {
                 // A 16x16x2 brick has exactly one thread per natural element.
                 // Invert the access direction so stores are row-major for every
                 // aligned volume, independent of its global dimensions.
@@ -768,9 +822,9 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                      i += blockDim.x, source_i += BN) {
                     const uint32_t source_word = negative_words[source_i >> 4U];
                     const bool negative = ((source_word >> (source_i & 15U)) & 1U) != 0U;
-                    const size_t destination = brick_origin + natural_offset;
+                    const size_t destination = (route == LowRouting::PerBrick ? target.origin((elem_base+i)/BN,direct_nx,direct_ny,2U) : brick_origin) + natural_offset;
                     const DirectT value = static_cast<DirectT>(mag[source_i]) * direct_q;
-                    direct_coeff[destination] = negative ? -value : value;
+                    target[destination] = negative ? -value : value;
                     if (++bx < nbx) {
                         brick_origin += 16U;
                     } else {
@@ -786,7 +840,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         }
                     }
                 }
-            } else if constexpr (DirectLayout == 3) {
+            } else if (store_layout == 3) {
                 // Decode/sign extraction naturally owns Morton-contiguous data.
                 // Re-index the shared-memory reads instead so each warp writes
                 // row-major XYZ coefficients.  This trades a few integer bit
@@ -795,8 +849,8 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                 auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
                 const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
                 const uint32_t first_bi = elem_base >> 12U;
-                const size_t origin0 = full_brick_origin(first_bi, direct_nx, direct_ny, 16U);
-                const size_t origin1 = full_brick_origin(first_bi + 1U, direct_nx, direct_ny, 16U);
+                const size_t origin0 = target.origin(first_bi, direct_nx, direct_ny, 16U);
+                const size_t origin1 = target.origin(first_bi + 1U, direct_nx, direct_ny, 16U);
                 for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
                     const uint32_t natural = i & 4095U;
                     const uint32_t source_rank =
@@ -811,7 +865,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                     const size_t destination =
                         (i < 4096U ? origin0 : origin1) + x +
                         static_cast<size_t>(y) * direct_nx + static_cast<size_t>(z) * nxy;
-                    direct_coeff[destination] = negative ? -value : value;
+                    target[destination] = negative ? -value : value;
                 }
             } else {
                 const bool full_layout = direct_nx % 16U == 0U && direct_ny % 16U == 0U &&
@@ -825,7 +879,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                     const uint32_t first_bi = elem_base / block_n;
                     const uint32_t bricks = (elem_base + elements - 1U) / block_n - first_bi + 1U;
                     if (threadIdx.x < bricks)
-                        origins[threadIdx.x] = full_brick_origin(first_bi + threadIdx.x,
+                        origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
                             direct_nx, direct_ny, direct_block_z);
                     __syncthreads();
                     for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
@@ -836,7 +890,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                         const bool negative = ((sign_word >> (i & 15U)) & 1U) != 0U;
                         const DirectT value = static_cast<DirectT>(mag[i]) * direct_q;
                         const size_t origin = origins[bi - first_bi];
-                        direct_coeff[origin + direct_offset[rank]] = negative ? -value : value;
+                        target[origin + direct_offset[rank]] = negative ? -value : value;
                     }
                 } else {
                     // Unpack signs locally, then redistribute stores so adjacent
@@ -856,7 +910,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
                             const uint32_t i = warp_i + lane;
                             const uint32_t sign_word = negative_words[i >> 4U];
                             const DirectT value = static_cast<DirectT>(mag[i]) * direct_q;
-                            direct_coeff[destination] =
+                            target[destination] =
                                 ((sign_word >> (i & 15U)) & 1U) ? -value : value;
                         }
                     }
@@ -876,11 +930,8 @@ void release() {
         int previous = 0;
         cudaGetDevice(&previous);
         cudaSetDevice(WZPConfig::device);
+        // slots owns the allocation. The four other device pointers are views.
         cudaFree(WZPConfig::slots);
-        cudaFree(WZPConfig::sign_slots);
-        cudaFree(WZPConfig::cmpdata);
-        cudaFree(WZPConfig::group_done);
-        cudaFree(WZPConfig::group_carry);
         if (WZPConfig::timing_begin)
             cudaEventDestroy(WZPConfig::timing_begin);
         if (WZPConfig::timing_end)
@@ -901,31 +952,41 @@ void release() {
 }
 
 void reserve(uint32_t n, cudaStream_t stream) {
-    const WALTZ::GPUConfig& gpu = WALTZ::gpu_config();
-    const int device = gpu.device;
-    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1u) / ELEMS_PER_CHUNK;
-    if (WZPConfig::device == device && WZPConfig::capacity_n >= n)
-        return;
+    int device = -1;
+    const auto device_status = cudaGetDevice(&device);
+    if (device_status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(device_status));
+    if (!n || (WZPConfig::device == device && WZPConfig::capacity_n >= n)) return;
     release();
     WZPConfig::device = device;
-    WZPConfig::capacity_n = n;
-    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
-    const size_t input_bytes = static_cast<size_t>(n) * sizeof(uint16_t);
-    cudaMalloc(&WZPConfig::slots, static_cast<size_t>(chunks) * CS);
-    cudaMalloc(&WZPConfig::sign_slots, static_cast<size_t>(chunks) * SIGN_SLOT_BYTES);
-    WZPConfig::blob_capacity = static_cast<size_t>(groups) * sizeof(uint32_t) +
-                      static_cast<size_t>(chunks) * 3u + input_bytes +
-                      (static_cast<size_t>(n) + 7u) / 8u;
-    cudaMalloc(&WZPConfig::cmpdata, WZPConfig::blob_capacity);
-    cudaMalloc(&WZPConfig::group_done, static_cast<size_t>(groups) * sizeof(uint32_t));
-    cudaMalloc(&WZPConfig::group_carry, static_cast<size_t>(groups) * sizeof(unsigned long long));
-    cudaMallocHost(&WZPConfig::host_results, 2 * sizeof(uint32_t));
-    cudaEventCreate(&WZPConfig::timing_begin);
-    cudaEventCreate(&WZPConfig::timing_end);
-
-    cudaMemsetAsync(WZPConfig::group_done, 0, static_cast<size_t>(groups) * sizeof(uint32_t), stream);
+    const size_t chunks = 1 + (size_t(n) - 1) / ELEMS_PER_CHUNK;
+    const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+    const auto aligned = [](size_t bytes) { return (bytes + 255U) & ~size_t(255U); };
+    const size_t signs_at = chunks * CS;
+    const size_t blob_at = signs_at + chunks * SIGN_SLOT_BYTES;
+    const size_t blob_bytes = groups * (sizeof(uint32_t)+2) + chunks * 3 + size_t(n) * 2 + (size_t(n) + 7) / 8;
+    const size_t done_at = blob_at + aligned(blob_bytes) + aligned(chunks*3);
+    const size_t carry_at = done_at + aligned(groups * sizeof(uint32_t));
+    const size_t total = carry_at + groups * sizeof(unsigned long long);
+    auto check = [](cudaError_t status) {
+        if (status != cudaSuccess) {
+            release();
+            throw std::runtime_error(cudaGetErrorString(status));
+        }
+    };
+    check(cudaMalloc(&WZPConfig::slots, total));
+    WZPConfig::sign_slots = WZPConfig::slots + signs_at;
+    WZPConfig::cmpdata = WZPConfig::slots + blob_at;
+    WZPConfig::blob_capacity = blob_bytes;
+    WZPConfig::group_done = reinterpret_cast<uint32_t*>(WZPConfig::slots + done_at);
+    WZPConfig::group_carry = reinterpret_cast<unsigned long long*>(WZPConfig::slots + carry_at);
+    check(cudaMallocHost(&WZPConfig::host_results, 2 * sizeof(uint32_t)));
+    check(cudaEventCreate(&WZPConfig::timing_begin));
+    check(cudaEventCreate(&WZPConfig::timing_end));
+    check(cudaMemsetAsync(WZPConfig::group_done, 0, groups * sizeof(uint32_t), stream));
     reset_counter_kernel<<<1, 1, 0, stream>>>();
-    cudaStreamSynchronize(stream);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    WZPConfig::capacity_n = n;
 }
 
 void decode_impl(const void* cmpdata,
@@ -987,7 +1048,9 @@ __global__ void build_xy_nonzero_kernel(const byte* cmpdata, uint32_t chunks, ui
         const uint32_t last = static_cast<uint32_t>(
             (begin + static_cast<size_t>(dx) * dy * dz - 1U) / ELEMS_PER_CHUNK);
         for (uint32_t chunk = first; chunk <= last; ++chunk) {
-            if (chunk >= chunks || (load_meta24(metadata, chunk) & 0x3fffU) != 0U)
+            uint32_t off=chunk<chunks?reinterpret_cast<const unsigned*>(cmpdata)[chunk/16]:0xffffffffU;
+            unsigned mask=off==0xffffffffU?0:metadata[off]+(unsigned(metadata[off+1])<<8);
+            if (chunk >= chunks || ((mask>>(chunk%16))&1))
                 nonzero |= (z0 < low_z ? 1U : 0U) | (z0 + dz > low_z ? 2U : 0U);
         }
     }
@@ -997,7 +1060,7 @@ __global__ void build_xy_nonzero_kernel(const byte* cmpdata, uint32_t chunks, ui
         flags[(y0 + lane) * nbx + tile_x] = (low_nonzero ? 1U : 0U) | (high_nonzero ? 2U : 0U);
 }
 
-template <typename DirectT>
+template <LowRouting Route = LowRouting::Linear, typename DirectT>
 void decode_reordered_impl(const void* cmpdata,
                            uint32_t n,
                            DirectT* output,
@@ -1007,7 +1070,7 @@ void decode_reordered_impl(const void* cmpdata,
                            uint32_t block_z,
                            double* ms,
                            cudaStream_t stream,
-                           uint32_t* xy_nonzero, uint32_t zero_columns) {
+                           uint32_t* xy_nonzero, uint32_t zero_columns,DirectT* coarse=nullptr) {
     reserve(n, stream);
     const uint32_t output_bytes = n * sizeof(uint16_t);
     const uint32_t chunks = (output_bytes + CS - 1u) / CS;
@@ -1025,7 +1088,7 @@ void decode_reordered_impl(const void* cmpdata,
                              dims.z % block_z == 0U;
     const bool natural_store = full_layout && block_z == 16U;
     if (aligned_bz2)
-        decode_kernel<2, DirectT><<<chunks, TPB, 0, stream>>>(static_cast<const byte*>(cmpdata),
+        decode_kernel<1,DirectT><<<chunks, TPB, 0, stream>>>(static_cast<const byte*>(cmpdata),
                                                            chunks,
                                                            groups,
                                                            output_bytes,
@@ -1037,21 +1100,21 @@ void decode_reordered_impl(const void* cmpdata,
                                                            dims.x,
                                                            dims.y,
                                                            dims.z,
-                                                           block_z);
+                                                           block_z,coarse,Route,2);
     else {
         bool launched = false;
         if constexpr (std::is_same_v<DirectT, float>) {
             if (natural_store) {
-                decode_kernel<3, DirectT><<<chunks, TPB, 0, stream>>>(
+                decode_kernel<1,DirectT><<<chunks, TPB, 0, stream>>>(
                     static_cast<const byte*>(cmpdata), chunks, groups, output_bytes, nullptr, nullptr,
-                    output, offset_table, q, dims.x, dims.y, dims.z, block_z);
+                    output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,3);
                 launched = true;
             }
         }
         if (!launched)
-            decode_kernel<1, DirectT><<<chunks, TPB, 0, stream>>>(
+            decode_kernel<1,DirectT><<<chunks, TPB, 0, stream>>>(
                 static_cast<const byte*>(cmpdata), chunks, groups, output_bytes, nullptr, nullptr,
-                output, offset_table, q, dims.x, dims.y, dims.z, block_z);
+                output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,1);
     }
     cudaEventRecord(WZPConfig::timing_end, stream);
     if (ms) {
@@ -1065,23 +1128,10 @@ void decode_reordered_impl(const void* cmpdata,
 
 } // namespace
 
-void wzp_decode_tiles(const byte* packed,const uint64_t* spans,unsigned jobs,
-    unsigned n,void* coeff,size_t stride,const uint32_t* ranks,dim3 dims,unsigned bz,
-    unsigned width,cudaStream_t stream) {
-    const unsigned chunks=(n+8191)/8192;
-    auto launch=[&](auto* p) {
-        using T=std::remove_pointer_t<decltype(p)>;
-        decode_kernel<1,T,true><<<dim3(chunks,jobs),TPB,0,stream>>>(
-            packed,chunks,(chunks+15)/16,n*2,nullptr,nullptr,p,ranks,T(0),
-            dims.x,dims.y,dims.z,bz,spans,stride);
-    };
-    if(width==4)launch(static_cast<float*>(coeff));else launch(static_cast<double*>(coeff));
-}
-
 size_t wzp_maxsize(uint32_t n) {
     const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1u) / ELEMS_PER_CHUNK;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
-    return static_cast<size_t>(groups) * sizeof(uint32_t) + static_cast<size_t>(chunks) * 3u +
+    return static_cast<size_t>(groups) * (sizeof(uint32_t) + 2u) + static_cast<size_t>(chunks) * 3u +
            static_cast<size_t>(n) * sizeof(uint16_t) + (static_cast<size_t>(n) + 7u) / 8u;
 }
 
@@ -1099,34 +1149,27 @@ size_t wzp_encode_with_sign(const uint16_t* input,
     return wzp_encode_with_sign_finish(nnz, ms);
 }
 
-size_t wzp_enqueue(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
-                   uint32_t* archive_payload, cudaStream_t stream) {
+void wzp_encode(const uint16_t* input, const uint32_t* sign_bitmap,
+                                 uint32_t n, cudaStream_t stream) {
     reserve(n, stream);
     const uint32_t input_bytes = n * sizeof(uint16_t);
     const uint32_t chunks = (input_bytes + CS - 1u) / CS;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
-    WZPConfig::signed_payload_offset = metadata_offset + static_cast<size_t>(chunks) * 3u;
+    WZPConfig::signed_payload_offset = metadata_offset;
     const byte* const raw = reinterpret_cast<const byte*>(input);
-    byte* const metadata = WZPConfig::cmpdata + metadata_offset;
+    byte* const metadata = WZPConfig::cmpdata + ((WZPConfig::blob_capacity+255u)&~size_t(255));
     cudaEventRecord(WZPConfig::timing_begin, stream);
     cudaMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), stream);
     encode_kernel<<<512, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
         WZPConfig::slots, WZPConfig::sign_slots, metadata, WZPConfig::cmpdata,
-        WZPConfig::group_done, WZPConfig::group_carry, archive_payload);
+        WZPConfig::group_done, WZPConfig::group_carry);
 
-    if (!archive_payload) {
-        cudaMemcpyFromSymbolAsync(WZPConfig::host_results, payload_size, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyFromSymbolAsync(WZPConfig::host_results + 1, nnz_counter, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream);
-    }
+    cudaMemcpyFromSymbolAsync(WZPConfig::host_results, payload_size, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyFromSymbolAsync(WZPConfig::host_results + 1, nnz_counter, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream);
     cudaEventRecord(WZPConfig::timing_end, stream);
     reset_counter_kernel<<<1, 1, 0, stream>>>();
     cudaGetLastError();
-    return WZPConfig::signed_payload_offset;
-}
-
-void wzp_encode(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,cudaStream_t stream) {
-    wzp_enqueue(input,sign_bitmap,n,nullptr,stream);
 }
 
 size_t wzp_encode_with_sign_finish(uint32_t* nnz, double* ms) {
@@ -1144,12 +1187,11 @@ const void* wzp_encoded_buf() {
     return WZPConfig::cmpdata;
 }
 
-double wzp_elapsed() {
+double wzp_decode_elapsed() {
     float ms = 0;
     cudaEventElapsedTime(&ms, WZPConfig::timing_begin, WZPConfig::timing_end);
     return ms;
 }
-double wzp_decode_elapsed() { return wzp_elapsed(); }
 
 void wzp_decode_with_sign(const void* cmpdata,
                           uint32_t n,
@@ -1185,5 +1227,22 @@ void wzp_decode_reordered_double(const void* cmpdata,
                                  uint32_t* xy_nonzero, uint32_t zero_columns) {
     decode_reordered_impl(cmpdata, n, output, offset_table, q, dims, block_z, ms, stream, xy_nonzero, zero_columns);
 }
+
+template<class T>
+void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
+                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, cudaStream_t stream) {
+    // Route once per brick when no brick straddles a face of the low octant.
+    const bool whole_bricks = dims.x % 32U == 0 && dims.y % 32U == 0 && dims.z % (2U * bz) == 0;
+    if (whole_bricks)
+        decode_reordered_impl<LowRouting::PerBrick>(archive, n, workspace, offsets, q, dims, bz,
+            nullptr, stream, nullptr, 0U, workspace + n);
+    else
+        decode_reordered_impl<LowRouting::PerElement>(archive, n, workspace, offsets, q, dims, bz,
+            nullptr, stream, nullptr, 0U, workspace + n);
+}
+template void wzp_decode_dyadic<float>(const void*, uint32_t, float*, const uint32_t*, float,
+                                      dim3, uint32_t, cudaStream_t);
+template void wzp_decode_dyadic<double>(const void*, uint32_t, double*, const uint32_t*, double,
+                                       dim3, uint32_t, cudaStream_t);
 
 } // namespace WALTZ::lossless

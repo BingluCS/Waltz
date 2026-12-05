@@ -362,7 +362,9 @@ WALTZ_CPU_AVX2 void axis_simd(T* data, T* scratch, Shape full, Shape active) {
 #define WALTZ_LINE_SCALAR 1
 #define WALTZ_LINE_TARGET
 #define whole_line whole_line_scalar
+#define compatibility_edges compatibility_edges_scalar
 #include "transform_nohalo.inc"
+#undef compatibility_edges
 #undef whole_line
 #undef WALTZ_LINE_TARGET
 #undef WALTZ_LINE_SCALAR
@@ -445,6 +447,10 @@ void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadi
             }
         }
     };
+    if (full.nz == 1) {
+        xy_levels();
+        return;
+    }
     const auto z_levels=[&]() {
         Shape sizes[5],active=full;
         for(unsigned l=0;l<lz;++l) { sizes[l]=active;active=shrink(active,false,true); }

@@ -8,6 +8,7 @@ extern "C" {
 typedef enum { WALTZ_CPU_F32=4, WALTZ_CPU_F64=8 } waltz_cpu_type;
 typedef enum { WALTZ_CPU_AUTO=0, WALTZ_CPU_SCALAR=1, WALTZ_CPU_AVX2=2 } waltz_cpu_backend;
 typedef struct {
+    /* X varies fastest. Set nz=1 for a native 2D plane, including singleton X/Y axes. */
     uint32_t nx, ny, nz;
     waltz_cpu_type type;
     double absolute_error;

@@ -1,5 +1,7 @@
 #pragma once
 #include "warp97.cuh"
+#include <cstdint>
+#include <type_traits>
 
 // Finest-level native-precision 3D codec kernels. Same normalization, sign,
 // symmetric extension and octant layout as Waltz. Not NVIDIA source.
@@ -73,16 +75,37 @@ template<int Z, class T, class Emit> __global__ void forward(const T* __restrict
     const int ix=int(blockIdx.x)*56+2*lane-4, iy=int(blockIdx.y)*8-4;
     const int z0=int(blockIdx.z)*Z-4;
     const int x0=mirror(ix,nx), x1=mirror(ix+1,nx);
-    const size_t plane=size_t(nx)*ny;
-    for(int k=warp;k<Z+8;k+=blockDim.x/32) {
-        const size_t zo=size_t(mirror(z0+k,nz))*plane;
+    const size_t plane = size_t(nx) * ny;
+    // Y and Z halo offsets are shared by all columns and warps in this CTA.
+    __shared__ size_t row_offset[16], plane_offset[Z + 8];
+    if (threadIdx.x < 16) row_offset[threadIdx.x] = size_t(mirror(iy + int(threadIdx.x), ny)) * nx;
+    if (threadIdx.x < Z + 8) plane_offset[threadIdx.x] = size_t(mirror(z0 + int(threadIdx.x), nz)) * plane;
+    __syncthreads();
+    const int first_x = int(blockIdx.x) * 56 - 4;
+    const bool adjacent = first_x >= 0 && first_x + 64 <= nx &&
+                          iy >= 0 && iy + 16 <= ny && z0 >= 0 && z0 + Z + 8 <= nz &&
+                          !(nx & 1) &&
+                          (reinterpret_cast<std::uintptr_t>(src) % (2 * sizeof(T)) == 0);
+    for (int k = warp; k < Z + 8; k += blockDim.x / 32) {
+        const size_t zo = plane_offset[k];
         T e0[8],o0[8],e1[8],o1[8];
-        #pragma unroll
-        for(int j=0;j<8;++j) {
-            const size_t a=zo+size_t(mirror(iy+2*j,ny))*nx;
-            const size_t b=zo+size_t(mirror(iy+2*j+1,ny))*nx;
-            e0[j]=src[a+x0]; e1[j]=src[a+x1];
-            o0[j]=src[b+x0]; o1[j]=src[b+x1];
+        if (adjacent) {
+            using Pair = std::conditional_t<std::is_same_v<T,float>,float2,double2>;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const Pair a = *reinterpret_cast<const Pair*>(src + zo + row_offset[2*j] + ix);
+                const Pair b = *reinterpret_cast<const Pair*>(src + zo + row_offset[2*j+1] + ix);
+                e0[j] = a.x; e1[j] = a.y;
+                o0[j] = b.x; o1[j] = b.y;
+            }
+        } else {
+            #pragma unroll
+            for(int j=0;j<8;++j) {
+                const size_t a = zo + row_offset[2*j];
+                const size_t b = zo + row_offset[2*j+1];
+                e0[j]=src[a+x0]; e1[j]=src[a+x1];
+                o0[j]=src[b+x0]; o1[j]=src[b+x1];
+            }
         }
         analysis_y(e0,o0); analysis_y(e1,o1);
         #pragma unroll
@@ -127,14 +150,30 @@ template<int Z, class T, class Emit, bool SingleFold=false> __global__ void inve
     const int xbase=int(blockIdx.x)*56-4, ybase=int(blockIdx.y)*8-4;
     const int z0=int(blockIdx.z)*Z-4;
     const size_t plane=size_t(nx)*ny;
-    for(int c=threadIdx.x;c<XY;c+=blockDim.x) {
-        const int x=inverse_coeff<SingleFold>(xbase+c%64,nx), y=inverse_coeff<SingleFold>(ybase+c/64,ny);
-        const size_t at=size_t(y)*nx+x;
+    // Reflected row and plane offsets are common to the entire X tile.
+    // Reuse the unconsumed first even Y row of each Z slice for addressing.
+    // Sixteen 64-bit offsets fit even in a 64-float row.
+    auto* rows = reinterpret_cast<size_t*>(sm);
+    auto plane_offset = [sm](unsigned i) -> size_t& {
+        return reinterpret_cast<size_t*>(sm + (1 + i / 16) * XY)[i % 16];
+    };
+    if (threadIdx.x < 16)
+        rows[threadIdx.x] = size_t(inverse_coeff<SingleFold>(ybase + int(threadIdx.x), ny)) * nx;
+    if (threadIdx.x < Z + 8)
+        plane_offset(threadIdx.x) = size_t(inverse_coeff<SingleFold>(z0 + int(threadIdx.x), nz)) * plane;
+    __syncthreads();
+    // Each warp reads a contiguous low-X or high-X row. Keep that layout
+    // in shared memory so the XY shuffles load both bands at unit stride.
+    // The first even Y coefficient cannot reach the four retained synthesis
+    // pairs. Its adjacent odd row still feeds the first inverse lifting step.
+    for(int c=threadIdx.x+64;c<XY;c+=blockDim.x) {
+        const int x=inverse_coeff<SingleFold>(xbase+2*(c%32)+(c%64)/32,nx);
+        const size_t at = rows[c/64] + x;
         T e[P],o[P];
         #pragma unroll
         for(int j=0;j<P;++j) {
-            e[j]=src[size_t(inverse_coeff<SingleFold>(z0+2*j,nz))*plane+at];
-            o[j]=src[size_t(inverse_coeff<SingleFold>(z0+2*j+1,nz))*plane+at];
+            e[j]=src[plane_offset(2*j) + at];
+            o[j]=src[plane_offset(2*j+1) + at];
         }
         sz(e,o);
         #pragma unroll
@@ -150,8 +189,9 @@ template<int Z, class T, class Emit, bool SingleFold=false> __global__ void inve
         T e0[8],o0[8],e1[8],o1[8];
         #pragma unroll
         for(int j=0;j<8;++j) {
-            const int at=k*XY+2*j*64+2*lane;
-            T el=sm[at],ol=sm[at+1],eh=sm[at+64],oh=sm[at+65];
+            const int at=k*XY+2*j*64+lane;
+            T el = j ? sm[at] : T(0), ol = j ? sm[at+32] : T(0);
+            T eh = sm[at+64], oh = sm[at+96];
             synthesis_x(el,ol); synthesis_x(eh,oh);
             e0[j]=el;e1[j]=ol;o0[j]=eh;o1[j]=oh;
         }

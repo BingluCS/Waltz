@@ -6,13 +6,10 @@
 
 namespace WALTZ::lossless {
 
-// Each row of the grid decodes one independent canonical archive.
-void wzp_decode_tiles(const unsigned char* packed,const uint64_t* spans,unsigned jobs,
-    unsigned n,void* coeff,size_t stride,const uint32_t* ranks,dim3 dims,unsigned bz,
-    unsigned width,cudaStream_t stream);
-
 // Waltz Zero-aware Parallel magnitude codec.  The archive is chunk independent:
-// zero chunks have no payload, while nonzero chunks use the fast bit-plane sparse
+// groups of 16 have a LE32 offset or UINT32_MAX for an empty group. Each active
+// group starts with a LE16 mask and one LE24 record per set bit.
+// Nonzero chunks use the fast bit-plane sparse
 // hierarchy.  All metadata and payload remain device resident.
 void wzp_prealloc(uint32_t n, cudaStream_t stream = 0);
 size_t wzp_maxsize(uint32_t n);
@@ -28,11 +25,6 @@ void wzp_encode(const uint16_t* input,
                                  uint32_t n,
                                  cudaStream_t stream = 0);
 size_t wzp_encode_with_sign_finish(uint32_t* nnz, double* ms);
-// Full codec: return fixed metadata bytes now and write the variable payload
-// size to a device counter for the caller's existing completion readback.
-size_t wzp_enqueue(const uint16_t* input,const uint32_t* sign_bitmap,uint32_t n,
-                   uint32_t* archive_payload,cudaStream_t stream);
-double wzp_elapsed(); // only after the operation's stream has completed
 const void* wzp_encoded_buf();
 // Requires completion of the decode stream, before reusing WZP's timing events.
 double wzp_decode_elapsed();
@@ -70,5 +62,19 @@ void wzp_decode_reordered_double(const void* cmpdata,
                                  cudaStream_t stream = 0,
                                  uint32_t* xy_nonzero = nullptr,
                                  uint32_t zero_columns = 0U);
+
+
+// Select the original coefficient workspace for the low octant. Keeping the
+// remaining details in the fine buffer permits out-of-place coarse synthesis.
+template<class T> __device__ __forceinline__ T* dyadic_coefficient(
+        T* fine,T* coarse,dim3 n,uint32_t pos) {
+    const uint32_t row=pos/n.x, z=row/n.y;
+    const bool low=pos-row*n.x<n.x-n.x/2 && row-z*n.y<n.y-n.y/2 && z<n.z-n.z/2;
+    return (low?coarse:fine)+pos;
+}
+// workspace contains two adjacent n-element arrays, for fine and coarse bands.
+template<class T>
+void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
+                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, cudaStream_t stream);
 
 } // namespace WALTZ::lossless

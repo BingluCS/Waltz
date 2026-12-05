@@ -205,12 +205,18 @@ static __device__ inline void d_iRZE(int& csize, byte in[CS], byte out[CS], byte
             rpos -= sum;
         }
         if constexpr (sizeof(T) == 1) {
-            int sum = 0;
-            for (int i = 0; i < TPB * 4; i += TPB) {
-                sum += __syncthreads_count((tid + i < range * 8) &&
-                                           ((bitmap[base + (tid + i) / 8] >> (tid % 8)) & 1));
-            }
-            rpos -= sum;
+            // The preceding barrier published all 256 bitmap bytes. Each warp
+            // obtains their population count without four further CTA barriers.
+            const auto* words = reinterpret_cast<const unsigned*>(bitmap + base);
+            const unsigned lane = tid & 31U;
+            unsigned count = __popc(words[lane]) + __popc(words[lane + 32]);
+#if __CUDA_ARCH__ >= 800
+            count = __reduce_add_sync(0xffffffffU, count);
+#else
+            for (int delta = 16; delta; delta >>= 1)
+                count += __shfl_xor_sync(0xffffffffU, count, delta);
+#endif
+            rpos -= int(count);
         }
         base = 0 / sizeof(T);
         range = 2048 / sizeof(T);

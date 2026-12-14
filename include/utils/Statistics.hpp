@@ -224,6 +224,11 @@ template <typename T> void statistic(const T* ori_data, const T* data, size_t nu
     }
     const double mse = l2_err / num_elements;
     const double range = max_value - min_value;
+    if (range == 0) {
+        std::printf("  Max_E  = %.15lf, idx = %zu\n", max_err, max_err_idx);
+        std::printf("  Max_RE, PSNR, NRMSE = N/A (constant input)\n");
+        return;
+    }
     const double psnr = 20 * std::log10(range) - 10 * std::log10(mse);
     const double nrmse = std::sqrt(mse) / range;
     std::printf("  Max_E  = %.15lf, idx = %zu\n", max_err, max_err_idx);

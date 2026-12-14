@@ -1,4 +1,5 @@
 #include "waltz_cpu.h"
+#include "../../include/utils/Blob.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -126,7 +127,10 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
             const auto end_compress = Clock::now();
             api_result(compressed, workspace, "compress");
             require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
-            require(archive.data[8] == unsigned(dyadic), "unexpected transform schedule");
+            WALTZ::WaltzBlobHeader header{};
+            std::memcpy(&header, archive.data, sizeof(header));
+            require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
+                    "unexpected transform schedule");
             const auto begin_decompress = Clock::now();
             const int decompressed = waltz_cpu_decompress(workspace.value, &config, archive.data,
                                                           archive_bytes, output.data, bytes);

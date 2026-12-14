@@ -168,7 +168,7 @@ bool same_bits(const T* cpu, const T* gpu, size_t n, const char* label, const Ho
     size_t repaired_mismatches = 0;
     auto* repaired = static_cast<unsigned char*>(wire ? std::calloc(n, 1) : nullptr);
     if (wire && !repaired) std::exit(2);
-    if (wire) {
+    if (wire && WALTZ::WaltzBlobHeader::valid_flags(wire->data[0])) {
         WALTZ::WaltzBlobHeader h{};
         std::memcpy(&h, wire->data, sizeof(h));
         const size_t at = (WALTZ::BlobSize + size_t(h.mag_comp_bytes) + 7) & ~size_t(7);
@@ -206,6 +206,10 @@ bool same_bits(const T* cpu, const T* gpu, size_t n, const char* label, const Ho
 }
 
 void header(const Host& archive, size_t written, const char* origin) {
+    if (written == WALTZ::BlobSize) {
+        std::printf("  ARCHIVE origin=%s bytes=%zu constant field\n", origin, written);
+        return;
+    }
     WALTZ::WaltzBlobHeader h{};
     if (written >= sizeof(h)) std::memcpy(&h, archive.data, sizeof(h));
     std::printf("  ARCHIVE origin=%s bytes=%zu synthesis=%u dyadic=%u levels=%u/%u bz=%u pwe_encoding=%u pwe_bytes=%u n_pwe=%u n_qo=%u q=%.17g\n",
@@ -276,6 +280,7 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     if (rc) std::fprintf(stderr, "CPU encode: %s\n", waltz_cpu_last_error(w.data));
     check(rc == 0 && written <= capacity, "CPU archive encode");
     if (rc || written > capacity) return;
+    if (bound == 0) check(written == WALTZ::BlobSize, "constant archive length");
     header(archive, written, "CPU");
     dump<T>(archive, written, nx, ny, nz, pattern, bound, "CPU");
     const size_t cpu_written = written;
@@ -285,6 +290,8 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     if (rc) std::fprintf(stderr, "CPU decode CPU stream: %s\n", waltz_cpu_last_error(w.data));
     check(rc == 0, "CPU decode CPU archive");
     if (rc) return;
+    if (bound == 0 && !field)
+        check(!std::memcmp(input.data, cpu_decoded.data, bytes), "constant sample bits");
     if (!cuda_ok(cudaMemcpy(device_archive.data, archive.data, written, cudaMemcpyHostToDevice), "upload CPU archive")) return;
     const size_t gpu_bytes = WALTZ::d_decompress<T>(gc, static_cast<char*>(device_archive.data),
                                                   static_cast<T*>(device_output.data), nullptr, nullptr);
@@ -368,6 +375,8 @@ void suite_2d(Workspace& w, bool full) {
     // The exact unit impulse exceeds this bound but its FP32 residual
     // equals the rounded threshold. Scalar, AVX2 and CUDA must repair it.
     run_case<T>(w, 17, 19, 1, 5, std::nextafter(1.0, 0.0), true);
+    run_case<T>(w, 63, 65, 1, 0, 0.0, true);
+    run_case<T>(w, 17, 19, 1, 1, 0.0, true);
     run_case<T>(w, 63, 65, 1, 0, 0.001, true);
     run_case<T>(w, 129, 97, 1, 3, 0.0001, true);
     if (full) {
@@ -383,6 +392,7 @@ void suite(Workspace& w, bool full) {
     run_case<T>(w, 17, 19, 23, 2, 0.001);
     run_case<T>(w, 48, 32, 9, 2, 0.001);
     run_case<T>(w, 9, 11, 65, 3, 0.001);
+    run_case<T>(w, 17, 19, 23, 1, 0.0);
     run_case<T>(w, 16, 16, 16, 0, 0.001);
     run_case<T>(w, 17, 19, 23, 1, 0.001);
     if (full) {

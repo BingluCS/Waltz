@@ -11,13 +11,15 @@ typedef struct {
     /* X varies fastest. Set nz=1 for a native 2D plane, including singleton X/Y axes. */
     uint32_t nx, ny, nz;
     waltz_cpu_type type;
+    /* For REL, pass rel * (max - min). Zero requires a finite constant field
+     * on encode and produces exactly 32 bytes. Decode ignores this member. */
     double absolute_error;
     waltz_cpu_backend backend;
 } waltz_cpu_config;
 typedef struct waltz_cpu_workspace waltz_cpu_workspace;
 /* Caller owns input/output/archive. Workspace is reusable but not concurrently
- * shareable. Input samples require natural type alignment. WLT2 does not store
- * dimensions: provide the same shape on decode. Codec functions return 0 on
+ * shareable. Input samples require natural type alignment. Provide the same
+ * shape on decode. Constant records also check the supplied dimensions. Codec functions return 0 on
  * success and -1 on failure; last_error contains the diagnostic. Compression
  * sets written=0 on failure but may have modified archive memory. Output of a
  * failed decode is unchanged. Encoders use the canonical portable profile;

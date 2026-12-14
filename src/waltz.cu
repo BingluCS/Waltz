@@ -10,6 +10,7 @@
 #include "utils/def.hpp"
 #include "packed_pwe.cuh"
 #include "native_repairs.cuh"
+#include "constant.cuh"
 #include <cfenv>
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <memory>
 #include <string>
 #include <type_traits>
 
@@ -386,9 +388,26 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
         throw std::invalid_argument("Waltz: invalid buffers or shape for WZP");
     const uintptr_t src_address=reinterpret_cast<uintptr_t>(d_oridata);
     const uintptr_t dst_address=reinterpret_cast<uintptr_t>(d_cmpData);
+    const size_t dst_capacity = real_error == 0 ? constant::size : compressed_buffer_capacity<T>(config.num);
     if (src_address<=dst_address ? dst_address-src_address<config.num*sizeof(T)
-                                 : src_address-dst_address<compressed_buffer_capacity<T>(config.num))
+                                 : src_address-dst_address<dst_capacity)
         throw std::invalid_argument("Waltz: input and output buffers overlap");
+    if (real_error == 0) {
+        static_assert(BlobSize == constant::size);
+        const auto st = reinterpret_cast<cudaStream_t>(stream);
+        // Separate scratch: do not invalidate the cached transform offsets.
+        static thread_local CompressionWorkspace constant_status;
+        auto* invalid = reinterpret_cast<unsigned*>(constant_status.reserve(sizeof(unsigned)));
+        check_pwe_cuda(cudaMemsetAsync(invalid, 0, sizeof(unsigned), st));
+        constant::encode<<<constant::blocks(datasize), 256, 0, st>>>(
+            d_oridata, reinterpret_cast<unsigned char*>(d_cmpData), datasize, data_dims, invalid);
+        check_pwe_cuda(cudaGetLastError());
+        unsigned bad;
+        check_pwe_cuda(cudaMemcpyAsync(&bad, invalid, sizeof(bad), cudaMemcpyDeviceToHost, st));
+        check_pwe_cuda(cudaStreamSynchronize(st));
+        if (bad) throw std::invalid_argument("Waltz: zero bound requires a finite constant field");
+        return constant::size;
+    }
     if (!(real_error>0) || !std::isfinite(quantity) || !(T(quantity)>0) ||
         !std::isfinite(T(quantity)) || !std::isfinite(T(1.0/quantity)) ||
         (ordered && std::fegetround()!=FE_TONEAREST))
@@ -633,18 +652,31 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
 
 template <typename T>
 static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config& config,
-                              const char* decPath, void* stream, bool plane) {
+                              void* stream, bool plane) {
+    if (!d_cmpData || !d_decData)
+        throw std::invalid_argument("Waltz: null decode buffer");
     const cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     WaltzBlobHeader hdr{};
     if (g_pipeline_host_header == nullptr)
-        cudaMallocHost(reinterpret_cast<void**>(&g_pipeline_host_header),
-                       sizeof(WaltzBlobHeader));
-    cudaMemcpyAsync(g_pipeline_host_header, d_cmpData, sizeof(hdr),
-                    cudaMemcpyDeviceToHost, cuda_stream);
-    cudaStreamSynchronize(cuda_stream);
+        check_pwe_cuda(cudaMallocHost(reinterpret_cast<void**>(&g_pipeline_host_header),
+                                   sizeof(WaltzBlobHeader)));
+    check_pwe_cuda(cudaMemcpyAsync(g_pipeline_host_header, d_cmpData, sizeof(hdr),
+                                    cudaMemcpyDeviceToHost, cuda_stream));
+    check_pwe_cuda(cudaStreamSynchronize(cuda_stream));
     hdr = *g_pipeline_host_header;
     const uint32_t N = config.num;
     dim3 dims(config.dimx, config.dimy, config.dimz);
+    if (constant::tagged(hdr.flags)) {
+        if (!dims.x || !dims.y || !dims.z || dims.x > UINT32_MAX/2U/dims.y/dims.z ||
+            config.num != dims.x*dims.y*dims.z)
+            throw std::invalid_argument("Waltz: invalid constant output or dimensions");
+        const T value = constant::unpack<T>(reinterpret_cast<const unsigned char*>(&hdr),
+                                              dims.x, dims.y, dims.z);
+        constant::fill<<<constant::blocks(N), 256, 0, cuda_stream>>>(d_decData, N, value);
+        check_pwe_cuda(cudaGetLastError());
+        check_pwe_cuda(cudaStreamSynchronize(cuda_stream));
+        return size_t(N)*sizeof(T);
+    }
     const bool fused_plane_z=(hdr.flags&WaltzBlobHeader::CudaFusedPlaneZ)!=0;
     hdr.flags &= ~WaltzBlobHeader::CudaFusedPlaneZ;
     if (!WaltzBlobHeader::valid_flags(hdr.flags) || hdr.element_bytes() != sizeof(T) ||
@@ -823,17 +855,7 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     const size_t orig = static_cast<size_t>(N) * sizeof(T);
     Waltz_print_decompression(orig, sections.bytes, {t_offset, t_wzp, t_uq, t_idwt, t_pw});
 
-    if (decPath != nullptr) { // optional host-side dump of the reconstruction
-        T* h = new T[N];
-        cudaMemcpy(h, d_decData, orig, cudaMemcpyDeviceToHost);
-        FILE* f = std::fopen(decPath, "wb");
-        if (f != nullptr) {
-            std::fwrite(h, sizeof(T), N, f);
-            std::fclose(f);
-        }
-        delete[] h;
-    }
-    return static_cast<size_t>(N) * sizeof(T);
+    return orig;
 }
 
 // GPU extrema scan used by callers to resolve REL before entering d_compress.
@@ -866,7 +888,13 @@ template <typename T, int NDIMS>
 size_t d_WALTZ_decompress(char* archive, T* output, const Config& config, const char* path, void* stream) {
     static_assert(NDIMS == 2 || NDIMS == 3);
     if constexpr (NDIMS == 2) check_plane<T>(config);
-    return decompress_impl(archive, output, config, path, stream, NDIMS == 2);
+    const size_t bytes = decompress_impl(archive, output, config, stream, NDIMS == 2);
+    if (path) { // Optional dump applies to constant and transformed fields alike.
+        std::unique_ptr<T[]> host(new T[config.num]);
+        check_pwe_cuda(cudaMemcpy(host.get(), output, bytes, cudaMemcpyDeviceToHost));
+        WALTZ::writefile(path, host.get(), config.num);
+    }
+    return bytes;
 }
 
 template size_t d_WALTZ_compress<float, 2>(float*, char*, const Config&, const char*, void*);

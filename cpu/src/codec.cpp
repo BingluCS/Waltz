@@ -5,6 +5,7 @@
 #include "morton_decode_avx2.hpp"
 #include "repair_avx2.hpp"
 #include "../../include/utils/Blob.hpp"
+#include "../../include/utils/Constant.hpp"
 #include "packed_pwe.hpp"
 #include <algorithm>
 #include <cfenv>
@@ -76,7 +77,7 @@ uint32_t validate(const waltz_cpu_config* c,bool encoding) {
     if(c->type!=WALTZ_CPU_F32&&c->type!=WALTZ_CPU_F64)fail("type must be FP32 or FP64");
     if(c->backend<WALTZ_CPU_AUTO||c->backend>WALTZ_CPU_AVX2)fail("invalid backend");
     if(c->backend==WALTZ_CPU_AVX2&&!waltz_cpu::transform_has_avx2())fail("AVX2/FMA not available");
-    if(encoding&&(!(c->absolute_error>0)||!std::isfinite(c->absolute_error)))fail("positive finite absolute error required");
+    if(encoding&&(c->absolute_error<0||!std::isfinite(c->absolute_error)))fail("nonnegative finite absolute error required");
     size_t n=mul(mul(c->nx,c->ny),c->nz);
     if(n>UINT32_MAX/unsigned(c->type))fail("volume exceeds WLT2 section limits");
     return uint32_t(n);
@@ -188,6 +189,16 @@ void sort_pairs(uint32_t* index,uint32_t* value,uint32_t count) {
     for(uint32_t end=count;end>1;--end){std::swap(index[0],index[end-1]);std::swap(value[0],value[end-1]);sift(0,end-1);}
 }
 template<class T> size_t encode(waltz_cpu_workspace& w,const waltz_cpu_config& c,const T* input,uint8_t* out,size_t cap,uint32_t n) {
+    if (c.absolute_error == 0) {
+        static_assert(BlobSize == constant::size);
+        if (cap < BlobSize) fail("archive capacity too small");
+        const T first = input[0];
+        if (!std::isfinite(first) ||
+            !std::all_of(input + 1, input + n, [first](T v) { return v == first; }))
+            fail("zero bound requires a finite constant field");
+        constant::pack(out, first, c.nx, c.ny, c.nz);
+        return BlobSize;
+    }
     Shape s{c.nx,c.ny,c.nz};auto b=buffers<T>(w,n,s);bool avx=use_avx(c);
     uint8_t lx=levels(std::min(c.nx,c.ny)),lz=levels(c.nz);bool dyadic=lx==lz;
     uint32_t bz=zband(s,lz,dyadic);double quantum=1.5*c.absolute_error;
@@ -310,6 +321,15 @@ void validate_indices(const uint8_t* indices,uint32_t count,uint32_t n,uint8_t* 
     }
 }
 template<class T> void decode(waltz_cpu_workspace& w,const waltz_cpu_config& c,const uint8_t* in,size_t size,T* out,uint32_t n) {
+    if (size >= BlobSize && constant::tagged(in[0])) {
+        if (size != BlobSize) fail("invalid constant archive length");
+        const T value = constant::unpack<T>(in, c.nx, c.ny, c.nz);
+        // The API permits unaligned byte buffers for decoded output.
+        auto* dst = reinterpret_cast<unsigned char*>(out);
+        for (uint32_t i = 0; i < n; ++i)
+            std::memcpy(dst + size_t(i)*sizeof(T), &value, sizeof(T));
+        return;
+    }
     if(size<BlobSize||!WaltzBlobHeader::valid_flags(in[0])||WaltzBlobHeader::width(in[0])!=sizeof(T))
         fail("invalid Waltz archive header");
     const auto synthesis=WaltzBlobHeader::synthesis_of(in[0]);
@@ -360,7 +380,7 @@ waltz_cpu_workspace* waltz_cpu_create(void) {return static_cast<waltz_cpu_worksp
 void waltz_cpu_destroy(waltz_cpu_workspace* w) {if(w){std::free(w->memory);std::free(w);}}
 const char* waltz_cpu_last_error(const waltz_cpu_workspace* w) {return w?w->error:"null workspace";}
 int waltz_cpu_has_avx2(void) {return waltz_cpu::transform_has_avx2()?1:0;}
-size_t waltz_cpu_max_compressed_bytes(const waltz_cpu_config* c) {try{uint32_t n=validate(c,true);size_t z=BlobSize;z=add(z,align(wzp_max_bytes(n)));z=add(z,align(mul(n,unsigned(c->type))));for(int i=0;i<3;++i)z=add(z,align(mul(n,4)));return z;}catch(...){return 0;}}
+size_t waltz_cpu_max_compressed_bytes(const waltz_cpu_config* c) {try{uint32_t n=validate(c,true);if(c->absolute_error==0)return BlobSize;size_t z=BlobSize;z=add(z,align(wzp_max_bytes(n)));z=add(z,align(mul(n,unsigned(c->type))));for(int i=0;i<3;++i)z=add(z,align(mul(n,4)));return z;}catch(...){return 0;}}
 int waltz_cpu_compress(waltz_cpu_workspace* w,const waltz_cpu_config* c,const void* input,void* archive,size_t cap,size_t* written) {
     if(written)*written=0;
     try{if(!w||!input||!archive||!written)fail("null argument");w->error[0]=0;uint32_t n=validate(c,true);if(reinterpret_cast<uintptr_t>(input)%unsigned(c->type))fail("input must have native type alignment");disjoint(input,size_t(n)*unsigned(c->type),archive,cap);FPGuard guard;

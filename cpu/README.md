@@ -10,7 +10,18 @@ cmake --build cpu/build -j4
 ctest --test-dir cpu/build --output-on-failure
 ```
 
-The CPU CLI accepts explicit absolute error bounds:
+The CPU CLI accepts an absolute tolerance or `REL:<fraction>`. For a
+finite constant array, REL resolves to zero. The encoder stores a single
+exact sample in a 32-byte record that CUDA and HIP can also read.
+For the C API pass the resolved tolerance (including zero) as
+`absolute_error`. Nonconstant data require a positive tolerance.
+
+```bash
+cpu/build/waltz_cpu_cli c f32 -2 3600 1800 REL:1e-3 constant.f32 constant.waltz auto
+cpu/build/waltz_cpu_cli d f32 -2 3600 1800 0 constant.waltz restored.f32 auto
+```
+
+For a 3D field with an absolute tolerance:
 
 ```bash
 cpu/build/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 field.waltz auto

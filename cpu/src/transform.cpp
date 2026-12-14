@@ -1,5 +1,6 @@
 #include "transform.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>

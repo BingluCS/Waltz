@@ -45,6 +45,7 @@ size_t d_WALTZ_decompress(
     char* d_cmpData, T* d_decData, const WALTZ::Config& config, const char* decPath, void* stream);
 
 // The caller resolves REL to conf.absErrorBound before entering this API.
+// Zero accepts only a finite constant field. The archive then needs 32 bytes.
 // Transform mode follows SPERR's dimension-only rule; no data sampling is performed.
 // CUDA and CPU emit the compact WZP directory and ordered, lossless-precision repairs.
 template <typename T>
@@ -60,9 +61,9 @@ size_t d_compress(
 
 // Decompress a blob produced by d_compress (device->device).  d_decData must hold
 // config.dimx*config.dimy*config.dimz elements of T. Config must contain the exact
-// original dimensions: the blob does not store dimensions or element count.
-// T must match the archived element size. Only the current 32-byte archive
-// header is supported, with either native or compact PWE. CUDA-only short
+// original dimensions. A constant record checks them against its header.
+// T must match the archived element size. Nonconstant archives use
+// either native or compact PWE after the 32-byte header. CUDA-only short
 // plane-Z archives explicitly select their inverse in the stored flags.
 // Returns the decompressed byte count.
 template <typename T>

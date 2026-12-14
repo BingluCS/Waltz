@@ -39,6 +39,7 @@ Scientific Research (ASCR), contract DE-SC0022223.
 
 #include "wzp_cpu.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>

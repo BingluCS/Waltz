@@ -1,5 +1,10 @@
 #pragma once
+#if defined(__HIPCC__)
+// HIP interop tests include both encoders in one translation unit.
+#include "utils/PackedPwe.hpp"
+#else
 #include "../../include/utils/PackedPwe.hpp"
+#endif
 #include <algorithm>
 #include <limits>
 #include <stdexcept>

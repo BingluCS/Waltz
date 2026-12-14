@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <initializer_list>
 
 // Deliberately use caller-owned malloc storage, not STL containers. The public
 // C API is the only codec interface used by this acceptance test.
@@ -329,7 +330,44 @@ void tight_bound_fail_closed(Workspace& w) {
 }
 
 template <typename T>
+void constant_fields(Workspace& w) {
+    waltz_cpu_config c{13, 17, 1, sizeof(T)==4 ? WALTZ_CPU_F32 : WALTZ_CPU_F64,
+                       0.0, WALTZ_CPU_SCALAR};
+    constexpr unsigned n = 13*17;
+    T input[n], output[n];
+    unsigned char record[33];
+    size_t bytes = 0;
+    check(waltz_cpu_max_compressed_bytes(&c) == 32, "constant record capacity");
+    auto encode = [&](size_t cap) {
+        return waltz_cpu_compress(w.value, &c, input, record, cap, &bytes);
+    };
+    auto decode = [&](size_t len) {
+        return waltz_cpu_decompress(w.value, &c, record, len, output, sizeof(output));
+    };
+    const T samples[] = {T(0), T(-0.0), T(-7.125), std::numeric_limits<T>::denorm_min(),
+                         std::numeric_limits<T>::max()};
+    for (T value : samples) {
+        for (auto& v : input) v = value;
+        check(encode(32)==0 && bytes==32, "constant fits in the header");
+        check(decode(32)==0 && !std::memcmp(input, output, sizeof(input)), "constant bits");
+    }
+    check(decode(31)!=0 && decode(33)!=0, "constant record must have exact length");
+    for (unsigned i : {0u,1u,4u,8u,24u,28u}) {
+        record[i] ^= 1;
+        check(decode(32)!=0, "reject invalid constant tag, shape or reserved bits");
+        record[i] ^= 1;
+    }
+    check(!std::memcmp(input, output, sizeof(input)), "failed constant decode preserves output");
+    check(encode(31)!=0 && !bytes, "reject short constant buffer");
+    input[n-1] = T(0);
+    check(encode(32)!=0 && !bytes, "zero bound refuses a nonconstant tail");
+    for (auto& v : input) v = std::numeric_limits<T>::infinity();
+    check(encode(32)!=0 && !bytes, "reject infinite constant");
+}
+
+template <typename T>
 void type_suite(Workspace& w) {
+    constant_fields<T>(w);
     struct Shape { uint32_t x, y, z; };
     const Shape shapes[] = {{1, 1, 1}, {2, 3, 5}, {8, 8, 8}, {16, 16, 16}, {17, 19, 23},
                             {48, 32, 9}, {9, 11, 65}, {1, 17, 33}, {33, 31, 17}, {64, 64, 64}};

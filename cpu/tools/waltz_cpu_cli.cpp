@@ -1,4 +1,6 @@
 #include "waltz_cpu.h"
+#include "../../include/utils/Constant.hpp"
+#include <algorithm>
 
 #include <cerrno>
 #include <cmath>
@@ -17,12 +19,12 @@ void usage(FILE* stream, const char* program) {
         "  c: compress raw samples to a canonical little-endian Waltz archive\n"
         "  d: decompress a Waltz archive to raw samples\n"
         "  nx, ny, nz: positive dimensions, with X varying fastest\n"
-        "  bound: positive finite absolute error bound used for compression\n"
+        "  bound: finite absolute bound (zero for constants only), or REL:1e-3\n"
         "         (decode uses the quantization scale embedded in the archive)\n"
         "  backend: defaults to auto; explicit avx2 requires AVX2 and FMA\n"
         "Raw f32/f64 files use native IEEE-754 samples and the local byte order.\n"
         "Raw input size must match the shape exactly. Existing output files are\n"
-        "never overwritten. The archive does not store the shape: keep it for decode.\n",
+        "never overwritten. Supply the original shape and type for decode.\n",
         program);
 }
 
@@ -48,10 +50,17 @@ bool parse_bound(const char* text, double* result) {
     char* end = nullptr;
     errno = 0;
     const double value = std::strtod(text, &end);
-    if (end == text || *end != '\0' || errno == ERANGE || !std::isfinite(value) || !(value > 0))
+    if (end == text || *end != '\0' || errno == ERANGE || !std::isfinite(value) || value < 0)
         return false;
     *result = value;
     return true;
+}
+
+template<class T>
+double resolve_relative(const void* raw, std::size_t n, double relative) {
+    const T* data = static_cast<const T*>(raw);
+    const auto mm = std::minmax_element(data, data + n);
+    return relative * (double(*mm.second) - double(*mm.first));
 }
 
 struct Buffer {
@@ -205,8 +214,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::size_t raw_bytes = static_cast<std::size_t>(raw64);
-    if (!parse_bound(argv[6], &config.absolute_error)) {
-        std::fprintf(stderr, "Bound must be a positive finite number.\n");
+    const bool relative = std::strncmp(argv[6], "REL:", 4) == 0;
+    if (!parse_bound(argv[6] + (relative ? 4 : 0), &config.absolute_error) ||
+        (relative && !(config.absolute_error > 0))) {
+        std::fprintf(stderr, "Use a finite nonnegative absolute bound or a positive REL value.\n");
         return 2;
     }
     const char* const backend = argc == 10 ? argv[9] : "auto";
@@ -224,7 +235,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "AVX2/FMA backend is not available on this CPU.\n");
         return 2;
     }
-    const std::size_t archive_capacity = waltz_cpu_max_compressed_bytes(&config);
+    // Size the read limit for any archive. Decode ignores the CLI bound.
+    auto sizing = config;
+    if (!compress) sizing.absolute_error = 1;
+    std::size_t archive_capacity = waltz_cpu_max_compressed_bytes(&sizing);
     if (archive_capacity == 0) {
         std::fprintf(stderr, "Configuration is unsupported or its archive size overflows.\n");
         return 2;
@@ -242,13 +256,23 @@ int main(int argc, char** argv) {
                      input_path, input_bytes, raw_bytes);
         return EXIT_FAILURE;
     }
-    if (!compress && (input_bytes < 40u || input_bytes > archive_capacity)) {
+    if (!compress && (input_bytes < WALTZ::constant::size || input_bytes > archive_capacity)) {
         std::fprintf(stderr, "Archive '%s' has an invalid size for the supplied shape/type.\n", input_path);
         return EXIT_FAILURE;
     }
     Buffer source, destination;
     if (!source.allocate(input_bytes) || !input.read(source.data, input_bytes, input_path))
         return EXIT_FAILURE;
+    if (compress && relative) {
+        config.absolute_error = config.type == WALTZ_CPU_F32
+            ? resolve_relative<float>(source.data, elements, config.absolute_error)
+            : resolve_relative<double>(source.data, elements, config.absolute_error);
+        archive_capacity = waltz_cpu_max_compressed_bytes(&config);
+        if (!archive_capacity) {
+            std::fprintf(stderr, "Invalid resolved REL bound.\n");
+            return EXIT_FAILURE;
+        }
+    }
     if (!destination.allocate(compress ? archive_capacity : raw_bytes))
         return EXIT_FAILURE;
     Workspace workspace;

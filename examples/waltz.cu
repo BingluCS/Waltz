@@ -1,7 +1,9 @@
 #include "utils/Blob.hpp"
+#include "../include/utils/Constant.hpp"
 #include "utils/io.hpp"
 #include "waltz.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -42,17 +44,20 @@ void Waltz_compress(const char* inPath, const char* cmpPath, WALTZ::Config conf)
     char* d_cmpdata;
     cudaMalloc(reinterpret_cast<void**>(&d_oridata), conf.num * sizeof(T));
     cudaMemcpy(d_oridata, oridata.get(), conf.num * sizeof(T), cudaMemcpyHostToDevice);
-    const size_t cmp_capacity = WALTZ::compressed_buffer_capacity<T>(conf.num);
-    cudaMalloc(reinterpret_cast<void**>(&d_cmpdata), cmp_capacity);
     cudaStream_t stream;
     cudaStreamCreate(&stream);
     // Resolve REL once, outside both warm-up and compression API timing.
     if (conf.errorBoundMode == WALTZ::EB_REL) {
+        if (!(conf.relErrorBound > 0) || !std::isfinite(conf.relErrorBound))
+            throw std::invalid_argument("REL must be finite and positive");
         double dmin = 0.0, dmax = 0.0;
         WALTZ::d_extrema<T>(d_oridata, static_cast<uint64_t>(conf.num), dmin, dmax, stream);
         conf.absErrorBound = conf.relErrorBound * (dmax - dmin);
         conf.errorBoundMode = WALTZ::EB_ABS;
     }
+    const size_t cmp_capacity = conf.absErrorBound == 0
+        ? WALTZ::constant::size : WALTZ::compressed_buffer_capacity<T>(conf.num);
+    cudaMalloc(reinterpret_cast<void**>(&d_cmpdata), cmp_capacity);
     const char* warmup = std::getenv("WALTZ_WARMUP");
     if (warmup != nullptr && std::atoi(warmup) != 0) {
         WALTZ::Waltz_report_enabled = false;
@@ -64,6 +69,9 @@ void Waltz_compress(const char* inPath, const char* cmpPath, WALTZ::Config conf)
     size_t outSize = WALTZ::d_compress<T>(conf, d_oridata, d_cmpdata, cmpPath, stream);
     ce2e_timer.report("compress", conf.num * sizeof(T), stream);
 
+    if (conf.absErrorBound == 0)
+        std::printf("  Compression Ratio = %.5f (constant field, %zu bytes)\n",
+                    double(conf.num * sizeof(T)) / outSize, outSize);
     if (outSize > 0) {
         std::unique_ptr<char[]> h_cmpdata(new char[outSize]);
         cudaMemcpy(h_cmpdata.get(), d_cmpdata, outSize, cudaMemcpyDeviceToHost);
@@ -85,6 +93,10 @@ void Waltz_decompress(const char* cmpPath, const char* decPath, const WALTZ::Con
     file.seekg(0);
     if (!file.read(h_cmpdata.get(), cmp_size))
         throw std::runtime_error("Cannot read compressed file");
+
+    if (WALTZ::constant::tagged(static_cast<unsigned char>(h_cmpdata[0])) &&
+        cmp_size != WALTZ::constant::size)
+        throw std::runtime_error("Invalid constant archive length");
 
     char* d_cmpdata = nullptr;
     T* d_decdata = nullptr;
@@ -289,18 +301,18 @@ int main(int argc, char* argv[]) try {
     if (errBoundMode != nullptr) {
 
         WALTZ::match_enum(errBoundMode, WALTZ::EB_MAP, conf.errorBoundMode);
+        if (!errBound) throw std::invalid_argument("Missing error bound");
+        char* end = nullptr;
+        errno = 0;
+        const double bound = std::strtod(errBound, &end);
+        if (end == errBound || *end || errno == ERANGE || !std::isfinite(bound) || bound < 0)
+            throw std::invalid_argument("Invalid error bound");
         if (conf.errorBoundMode == WALTZ::EB_ABS) {
-            if (errBound != nullptr) {
-                conf.absErrorBound = atof(errBound);
-            }
+            conf.absErrorBound = bound;
         } else if (conf.errorBoundMode == WALTZ::EB_REL) {
-            if (errBound != nullptr) {
-                conf.relErrorBound = atof(errBound);
-            }
+            conf.relErrorBound = bound;
         } else if (conf.errorBoundMode == WALTZ::EB_PSNR) {
-            if (errBound != nullptr) {
-                conf.psnrErrorBound = atof(errBound);
-            }
+            conf.psnrErrorBound = bound;
         } else {
             printf("Error: wrong error bound mode setting by using the option '-M'\n");
             usage();

@@ -30,7 +30,7 @@ codec and a separate native AMD/DCU HIP backend.
   post-encode decode is required. Scales `16` and `64` are explicit CUDA-only
   compact-repair presets; their bytes need not match the default.
 
-The native archive header is 32 bytes with no magic or version field. A flag
+The standard transform archive starts with a 32-byte header. A flag
 selects the matching inverse arithmetic; files made by the former workshop
 layout are not supported. The [interoperability test instructions](cpu/README.md)
 show how to compare CPU and CUDA archives and verify both decoders.
@@ -121,14 +121,33 @@ Decompress:
 | `-i input` | Raw input for compression, or compressed input for standalone decode without `-M`. |
 | `-z compressed` | Compressed output for compression; compressed input for standalone decode. |
 | `-o output` | Write reconstruction. With compression, also decode and verify against the original input. |
-| `-3 nx ny nz` | Original dimensions, required for both operations. |
+| `-2 nx ny` or `-3 nx ny nz` | Original dimensions, required for both operations. |
 | `-M REL bound` | Compress using absolute tolerance `bound * (max(input) - min(input))`. |
 | `-M ABS bound` | Compress using the supplied absolute tolerance. |
 
 Input is a headerless, native-endian array with X varying fastest and exactly
-`nx * ny * nz` elements. Dimensions are external to the archive. Decode
-with the original `-3` dimensions and matching `-f`/`-d` type; element
-width is checked against the stored flag.
+`nx * ny * nz` elements (use `nz = 1` for 2D). Supply the original
+dimensions and matching `-f`/`-d` type on decode.
+
+### Constant fields
+
+For a positive REL tolerance, a finite field with `max == min` has zero
+absolute tolerance. Waltz stores its first sample at full precision once,
+together with its type and dimensions, in a **32-byte** record. Decoding
+fills the array directly. No transform, quantization or repair data are needed.
+This works for 2D and 3D, FP32 and FP64 on CPU, CUDA and HIP. For example:
+
+```bash
+./build/waltz -f -i constant.f32 -z constant.waltz -2 3600 1800 -M REL 1e-3
+./build/waltz -f -z constant.waltz -o restored.f32 -2 3600 1800
+```
+
+The API checks that every sample equals the first before accepting an
+absolute bound of zero. Mixed signed zeros are numerically equal and decode
+with the sign of the first zero. For zero range, report maximum absolute
+error, leaving range-normalized metrics (including PSNR) undefined.
+Constant records require an updated decoder. Existing transform archives
+retain their original layout.
 
 ### Compression only
 

@@ -32,7 +32,7 @@ if(WALTZ_CPU_BUILD_GPU_INTEROP)
   add_executable(waltz_cpu_gpu_interop tests/interop_gpu.cu)
   target_include_directories(waltz_cpu_gpu_interop PRIVATE "${WALTZ_ROOT}/include")
   target_compile_options(waltz_cpu_gpu_interop PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_compile_definitions(waltz_cpu_gpu_interop PRIVATE WALTZ_SOURCE_ROOT="${WALTZ_ROOT}" WALTZ_PRODUCTION_LIBRARY="${WALTZ_GPU_LIBRARY}")
+  target_compile_definitions(waltz_cpu_gpu_interop PRIVATE WALTZ_PRODUCTION_LIBRARY="${WALTZ_GPU_LIBRARY}")
   set_target_properties(waltz_cpu_gpu_interop PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_link_libraries(waltz_cpu_gpu_interop PRIVATE waltz_cpu waltz_existing_gpu CUDA::cudart ${CMAKE_DL_LIBS})
   # GPU tests are explicitly invoked by the user after checking device availability.

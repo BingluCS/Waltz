@@ -363,9 +363,7 @@ WALTZ_CPU_AVX2 void axis_simd(T* data, T* scratch, Shape full, Shape active) {
 #define WALTZ_LINE_SCALAR 1
 #define WALTZ_LINE_TARGET
 #define whole_line whole_line_scalar
-#define compatibility_edges compatibility_edges_scalar
 #include "transform_nohalo.inc"
-#undef compatibility_edges
 #undef whole_line
 #undef WALTZ_LINE_TARGET
 #undef WALTZ_LINE_SCALAR
@@ -401,17 +399,15 @@ void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int til
 }
 
 template<class T>
-void validate(T* data,T* scratch,Shape shape,unsigned lxy,unsigned lz,bool dyadic,unsigned synthesis) {
+void validate(T* data,T* scratch,Shape shape,unsigned lxy,unsigned lz,bool dyadic) {
     (void)workspace_elements(shape);
     if(!data || !scratch || data==scratch)throw std::invalid_argument("Waltz CPU: nonoverlapping data and scratch are required");
     if(lxy>5 || lz>5 || (dyadic && lxy!=lz))throw std::invalid_argument("Waltz CPU: invalid transform levels");
-    if(synthesis==0 || synthesis==1)throw std::invalid_argument("Waltz CPU: convolution synthesis modes 0/1 are not implemented");
-    if(synthesis!=2)throw std::invalid_argument("Waltz CPU: unsupported synthesis mode");
 }
 
 template<class T,bool Inverse>
-void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic,unsigned synthesis,bool avx2) {
-    validate(data,scratch,full,lxy,lz,dyadic,synthesis);
+void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic,bool avx2) {
+    validate(data,scratch,full,lxy,lz,dyadic);
     avx2=avx2&&transform_has_avx2();
     constexpr int ztile=sizeof(T)==4?16:8;
     if(dyadic) {
@@ -485,17 +481,17 @@ bool transform_has_avx2() noexcept {
 #endif
 }
 
-void forward_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,std::uint8_t mode,bool avx2) {
-    transform<float,false>(data,scratch,s,xy,z,d,mode,avx2);
+void forward_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
+    transform<float,false>(data,scratch,s,xy,z,d,avx2);
 }
-void forward_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,std::uint8_t mode,bool avx2) {
-    transform<double,false>(data,scratch,s,xy,z,d,mode,avx2);
+void forward_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
+    transform<double,false>(data,scratch,s,xy,z,d,avx2);
 }
-void inverse_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,std::uint8_t mode,bool avx2) {
-    transform<float,true>(data,scratch,s,xy,z,d,mode,avx2);
+void inverse_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
+    transform<float,true>(data,scratch,s,xy,z,d,avx2);
 }
-void inverse_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,std::uint8_t mode,bool avx2) {
-    transform<double,true>(data,scratch,s,xy,z,d,mode,avx2);
+void inverse_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
+    transform<double,true>(data,scratch,s,xy,z,d,avx2);
 }
 
 } // namespace waltz_cpu

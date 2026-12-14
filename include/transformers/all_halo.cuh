@@ -1,7 +1,7 @@
 #pragma once
 #include <stdexcept>
 #include <type_traits>
-#include "ICDF97.hpp"
+#include "quant_params.cuh"
 #include "halo3d.cuh"
 
 // All-level native halo/lifting implementation. The dyadic schedule transforms
@@ -367,7 +367,7 @@ template<class T,class Emit> inline void launch_inverse_xyz(Read<T> src,dim3 n,E
 }
 
 template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const T* input,T* a,T* b,T* coefficients,
-    dim3 full,int lxy,int lz,bool dyadic,cudaStream_t stream,bool fused_plane_z=false) {
+    dim3 full,int lxy,int lz,bool dyadic,cudaStream_t stream) {
     const T* current=input;
     if(dyadic) {
         dim3 active=full;
@@ -385,16 +385,10 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
             current=next;active=shrink(active,3);
         }
     } else {
-        if constexpr(std::is_same_v<T,float>) {
-            if(fused_plane_z) {
-                CDF97::d_reset<<<1,1,0,stream>>>();
-                CDF97::dwt_launch_z_tiles<CDF97::DWT_Z_WIDE_BYTES>(input,a,full,uint8_t(lz),stream);
-            }
-        }
         // Persistent Z subbands live in a; two separate low-band workspaces
         // avoid any in-place halo reads/writes between CTAs.
         dim3 active=full;
-        for(int l=0;l<lz && !(std::is_same_v<T,float> && fused_plane_z);++l) {
+        for(int l=0;l<lz;++l) {
             T* next=(l&1)?coefficients:b;
             constexpr int Z=sizeof(T)==4?16:8;
             zline<Z,T,false,ZSplit<T>,32><<<dim3((active.x*active.y+255)/256,(active.z+31)/32),256,0,stream>>>(
@@ -418,7 +412,7 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template<CoefficientLayout Layout,class T,class Final> inline void inverse_layout(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,cudaStream_t stream,bool fused_plane_z=false) {
+    int lxy,int lz,bool dyadic,Final final,cudaStream_t stream) {
     dim3 sizes[CDF97_MAX_LEVELS];
     dim3 active=full;
     for(int l=0;l<lxy;++l){sizes[l]=active;active=shrink(active,dyadic?3:2);}
@@ -462,17 +456,6 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
             previous=dst;
         }
         T* zbase=lxy?a:coefficients;
-        if(fused_plane_z) {
-            if constexpr(std::is_same_v<T,float> && std::is_same_v<Final,CDF97::Halo3DSynthEmit<T,true>>) {
-                CDF97::idwt_plane_z(zbase,b,full,lz,stream,final.original,final.bound,
-                    final.count,final.indices,final.errors,final.capacity);
-                return;
-            } else if constexpr(std::is_same_v<T,float> && std::is_same_v<Final,Store<T>>) {
-                CDF97::idwt_plane_z(zbase,final.output,full,lz,stream);
-                return;
-            }
-            throw std::invalid_argument("Waltz: unsupported fused plane-Z output");
-        }
         T* aux=lxy?coefficients:a;
         active=full;for(int l=0;l<lz;++l){sizes[l]=active;active=shrink(active,1);}
         previous=nullptr;
@@ -491,8 +474,8 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
 }
 // Standalone callers supply ordinary, contiguous coefficient storage.
 template<class T,class Final> inline void inverse(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,cudaStream_t stream,bool fused_plane_z=false) {
+    int lxy,int lz,bool dyadic,Final final,cudaStream_t stream) {
     inverse_layout<CoefficientLayout::Contiguous>(coefficients,a,b,full,
-        lxy,lz,dyadic,final,stream,fused_plane_z);
+        lxy,lz,dyadic,final,stream);
 }
 } // namespace WALTZ::allhalo

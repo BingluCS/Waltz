@@ -14,7 +14,7 @@ void check(hipError_t status) {
 template<class T> struct Device {
     T* data = nullptr;
     explicit Device(size_t n) { check(hipMalloc(&data, n*sizeof(T))); }
-    ~Device() { if (data) hipFree(data); }
+    ~Device() { if (data) (void)hipFree(data); }
     Device(const Device&) = delete;
     void load(const std::vector<T>& v) {
         check(hipMemcpy(data, v.data(), v.size()*sizeof(T), hipMemcpyHostToDevice));

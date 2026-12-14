@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
-#include <hip/hip_runtime.h>
+#include "HipError.hpp"
 #include <limits>
 #include <stdexcept>
 
@@ -97,15 +97,15 @@ inline void extrema_scan(const T* d_in, uint64_t len, T* result, hipStream_t str
     const uint32_t grid = static_cast<uint32_t>(grid64);
 
     T* d_minel = nullptr;
-    hipMalloc(reinterpret_cast<void**>(&d_minel), 2U * sizeof(T));
+    WALTZ::check_hip(hipMalloc(reinterpret_cast<void**>(&d_minel), 2U * sizeof(T)));
     T* d_maxel = d_minel + 1;
-    hipMemcpyAsync(d_minel, d_in, sizeof(T), hipMemcpyDeviceToDevice, stream);
-    hipMemcpyAsync(d_maxel, d_in, sizeof(T), hipMemcpyDeviceToDevice, stream);
+    WALTZ::check_hip(hipMemcpyAsync(d_minel, d_in, sizeof(T), hipMemcpyDeviceToDevice, stream));
+    WALTZ::check_hip(hipMemcpyAsync(d_maxel, d_in, sizeof(T), hipMemcpyDeviceToDevice, stream));
     detail::extrema_kernel<T>
         <<<grid, nworker, 0, stream>>>(d_in, len, d_minel, d_maxel, R);
-    hipMemcpyAsync(result, d_minel, 2U * sizeof(T), hipMemcpyDeviceToHost, stream);
-    hipStreamSynchronize(stream);
-    hipFree(d_minel);
+    WALTZ::check_hip(hipMemcpyAsync(result, d_minel, 2U * sizeof(T), hipMemcpyDeviceToHost, stream));
+    WALTZ::check_hip(hipStreamSynchronize(stream));
+    WALTZ::check_hip(hipFree(d_minel));
 }
 
 } // namespace waltz
@@ -138,7 +138,7 @@ class WaltzE2ETimer {
     void report(const char* operation, size_t bytes, void* stream) const {
         if (!enabled)
             return;
-        hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream));
+        WALTZ::check_hip(hipStreamSynchronize(reinterpret_cast<hipStream_t>(stream)));
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - begin).count();
         std::printf("  [WALTZ-CE2E] %s_ms=%.6f throughput_GBs=%.6f\n", operation, ms, Waltz_throughput(bytes, ms));

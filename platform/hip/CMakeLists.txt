@@ -12,12 +12,25 @@ option(WALTZ_CPU_BUILD_TESTS "Build CPU tests" ${BUILD_TESTING})
 get_filename_component(WALTZ_CPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../cpu" ABSOLUTE)
 add_subdirectory("${WALTZ_CPU_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/cpu")
 
+# Some DTK Clang builds diagnose ordinary fallthrough in *void* functions.
+# Probe the compiler itself so upstream Clang keeps its return diagnostics.
+if(CMAKE_HIP_COMPILER_ID STREQUAL "Clang")
+  set(probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/void_return.hip")
+  file(WRITE "${probe}" "void store(int* p) { *p = 0; }\nint main() { return 0; }\n")
+  try_compile(hip_void_ok "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/void_return"
+              "${probe}" OUTPUT_VARIABLE hip_void_log)
+  if(hip_void_log MATCHES "(warning|error): void function is missing a return statement")
+    message(STATUS "DTK void-return diagnostic detected, disabling -Wreturn-type for HIP targets")
+    add_compile_options($<$<COMPILE_LANGUAGE:HIP>:-Wno-return-type>)
+  endif()
+endif()
+
 add_library(waltz_hip SHARED src/waltz.hip src/lossless/wzp.hip)
 target_include_directories(waltz_hip
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
   PRIVATE src include/lossless/lc)
 target_compile_definitions(waltz_hip PUBLIC WALTZ_DCU_TUNED=$<BOOL:${WALTZ_DCU_TUNED}>)
-target_compile_options(waltz_hip PRIVATE -O3 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -Wno-return-type)
+target_compile_options(waltz_hip PRIVATE -O3 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee)
 
 add_executable(waltz examples/waltz.hip)
 target_link_libraries(waltz PRIVATE waltz_hip)
@@ -32,7 +45,6 @@ if(BUILD_TESTING)
   endforeach()
   target_link_libraries(interop PRIVATE waltz_cpu ${CMAKE_DL_LIBS})
   target_compile_definitions(interop PRIVATE
-    WALTZ_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     WALTZ_PRODUCTION_LIBRARY="$<TARGET_FILE:waltz_hip>")
   add_executable(fusion_wzp tests/fusion_wzp.hip)
   target_include_directories(fusion_wzp PRIVATE "${WALTZ_CPU_DIR}/src")
@@ -52,5 +64,6 @@ install(TARGETS waltz_hip waltz waltz_cpu waltz_cpu_cli
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
   RUNTIME DESTINATION bin)
-install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY include/ DESTINATION include PATTERN "Blob.hpp" EXCLUDE)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../include/utils/Blob.hpp" DESTINATION include/utils)
 install(FILES "${WALTZ_CPU_DIR}/include/waltz_cpu.h" DESTINATION include)

@@ -1,26 +1,30 @@
 #pragma once
 
-#include <hip/hip_runtime.h>
+#include "HipError.hpp"
 
 struct GPUTimer {
     hipEvent_t beg, end;
     GPUTimer() {
-        hipEventCreate(&beg);
-        hipEventCreate(&end);
+        WALTZ::check_hip(hipEventCreate(&beg));
+        const auto status = hipEventCreate(&end);
+        if (status != hipSuccess) {
+            (void)hipEventDestroy(beg);
+            WALTZ::check_hip(status);
+        }
     }
     ~GPUTimer() {
-        hipEventDestroy(beg);
-        hipEventDestroy(end);
+        (void)hipEventDestroy(beg);
+        (void)hipEventDestroy(end);
     }
     void start(void* stream) {
-        hipEventRecord(beg, (hipStream_t)stream);
+        WALTZ::check_hip(hipEventRecord(beg, (hipStream_t)stream));
     }
     void record_stop(void* stream) {
-        hipEventRecord(end, (hipStream_t)stream);
+        WALTZ::check_hip(hipEventRecord(end, (hipStream_t)stream));
     }
     double elapsed_ready() {
         float ms;
-        hipEventElapsedTime(&ms, beg, end);
+        WALTZ::check_hip(hipEventElapsedTime(&ms, beg, end));
         return ms;
     }
 
@@ -38,9 +42,9 @@ class GPUTimerCache {
             return;
         int previous = 0;
         if (hipGetDevice(&previous) == hipSuccess) {
-            hipSetDevice(device);
+            (void)hipSetDevice(device);
             delete[] timers;
-            hipSetDevice(previous);
+            (void)hipSetDevice(previous);
         }
         timers = nullptr;
     }
@@ -52,7 +56,7 @@ class GPUTimerCache {
     ~GPUTimerCache() { release(); }
     GPUTimer* get() {
         int current = 0;
-        hipGetDevice(&current);
+        WALTZ::check_hip(hipGetDevice(&current));
         if (timers == nullptr || device != current) {
             release();
             device = current;

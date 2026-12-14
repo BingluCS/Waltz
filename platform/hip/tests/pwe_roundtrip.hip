@@ -51,10 +51,8 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         if (plane)
             require(config.ndims == 2 && header.levels_z == 0 && header.reorder_bz == 1,
                     "native plane acquired a Z level or a multi-plane reorder band");
-        const auto z_flag=WALTZ::WaltzBlobHeader::CudaFusedPlaneZ;
-        require(WALTZ::WaltzBlobHeader::valid_flags(header.flags&~z_flag) &&
+        require(WALTZ::WaltzBlobHeader::valid_flags(header.flags) &&
                 header.element_bytes()==sizeof(T),"wrong Waltz header");
-        require(!(header.flags&z_flag),"unexpected nonportable synthesis");
         if (header.pwe_encoding() == WALTZ::PweEncoding::Packed) {
             ++compact_cases;
             require(align8(header.pwe_bytes)<align8(size_t(header.n_pwe)*sizeof(T))+align8(size_t(header.n_pwe)*4),
@@ -90,9 +88,8 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream);
         ck(hipMemcpy(again.data(),decoded,n*sizeof(T),hipMemcpyDeviceToHost));
         require(std::memcmp(again.data(),output.data(),n*sizeof(T))==0,"archive round-trip mismatch");
-        // Reject invalid flags, not a legacy header identifier.
         auto invalid=header;
-        invalid.flags &= ~WALTZ::WaltzBlobHeader::CompactFormat;
+        invalid.flags |= 0x20U; // Nonportable plane-Z variant.
         ck(hipMemcpyAsync(archive,&invalid,sizeof(invalid),hipMemcpyHostToDevice,stream));
         bool rejected=false;
         try { WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream); }
@@ -118,7 +115,6 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
 
 int main() try {
     ck(hipSetDevice(0));WALTZ::Waltz_report_enabled=false;
-    unsetenv("WALTZ_HALO3D");
     for (dim3 dims : {dim3(65,67,33),dim3(64,64,64)}) {
         roundtrip<float>(dims,false,100.0);roundtrip<double>(dims,false,100.0);
         roundtrip<float>(dims,true,0.0);roundtrip<double>(dims,true,0.0);

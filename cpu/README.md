@@ -45,9 +45,7 @@ cmake --build cpu/build-interop -j4
 CUDA_VISIBLE_DEVICES=0 cpu/build-interop/waltz_cpu_gpu_interop --full
 ```
 
-The default encoder uses all-level lifting and native residuals. WZP lookback
-orders the coefficient groups; only the sparse repair and quantization-outlier
-pairs need sorting. The encoder checks reconstructed values when generating
-repairs, without decoding its own archive. The test independently compares
-the full archive bytes and both decoders. CUDA-only short-Z convolution and
-compact repairs remain opt-in and are not part of the byte-identical profile.
+The interop executable compares the entire CPU and CUDA archives, then
+decodes each archive on both backends. Add `--2d` to run the plane suite.
+All backends use the same lifting schedule and choose packed or native
+repair records according to the encoded size.

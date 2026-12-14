@@ -150,19 +150,19 @@ template<class T> void gpu_inverse_level(std::vector<T>& data,Shape full,Shape n
     }
 }
 
-template<class T> void forward(std::vector<T>& data,std::vector<T>& scratch,Shape s,unsigned xy,unsigned z,bool dyadic,unsigned mode,bool simd) {
-    if constexpr(std::is_same_v<T,float>)waltz_cpu::forward_f32(data.data(),scratch.data(),s,xy,z,dyadic,mode,simd);
-    else waltz_cpu::forward_f64(data.data(),scratch.data(),s,xy,z,dyadic,mode,simd);
+template<class T> void forward(std::vector<T>& data,std::vector<T>& scratch,Shape s,unsigned xy,unsigned z,bool dyadic,bool simd) {
+    if constexpr(std::is_same_v<T,float>)waltz_cpu::forward_f32(data.data(),scratch.data(),s,xy,z,dyadic,simd);
+    else waltz_cpu::forward_f64(data.data(),scratch.data(),s,xy,z,dyadic,simd);
 }
-template<class T> void inverse(std::vector<T>& data,std::vector<T>& scratch,Shape s,unsigned xy,unsigned z,bool dyadic,unsigned mode,bool simd) {
-    if constexpr(std::is_same_v<T,float>)waltz_cpu::inverse_f32(data.data(),scratch.data(),s,xy,z,dyadic,mode,simd);
-    else waltz_cpu::inverse_f64(data.data(),scratch.data(),s,xy,z,dyadic,mode,simd);
+template<class T> void inverse(std::vector<T>& data,std::vector<T>& scratch,Shape s,unsigned xy,unsigned z,bool dyadic,bool simd) {
+    if constexpr(std::is_same_v<T,float>)waltz_cpu::inverse_f32(data.data(),scratch.data(),s,xy,z,dyadic,simd);
+    else waltz_cpu::inverse_f64(data.data(),scratch.data(),s,xy,z,dyadic,simd);
 }
 
-template<class T> void equal(const std::vector<T>& a,const std::vector<T>& b,const char* label,Shape s,unsigned xy,unsigned z,unsigned mode) {
+template<class T> void equal(const std::vector<T>& a,const std::vector<T>& b,const char* label,Shape s,unsigned xy,unsigned z) {
     if(!std::memcmp(a.data(),b.data(),a.size()*sizeof(T)))return;
     for(std::size_t i=0;i<a.size();++i)if(std::memcmp(&a[i],&b[i],sizeof(T))) {
-        std::fprintf(stderr,"%s f%u %ux%ux%u xy%u z%u mode%u mismatch[%zu]: %a != %a\n",label,unsigned(sizeof(T)*8),s.nx,s.ny,s.nz,xy,z,mode,i,double(a[i]),double(b[i]));
+        std::fprintf(stderr,"%s f%u %ux%ux%u xy%u z%u mismatch[%zu]: %a != %a\n",label,unsigned(sizeof(T)*8),s.nx,s.ny,s.nz,xy,z,i,double(a[i]),double(b[i]));
         throw std::runtime_error("transform bitwise comparison failed");
     }
 }
@@ -182,33 +182,33 @@ template<class T> void test_type() {
         const auto original=samples<T>(s);std::vector<T> scratch(original.size());
         for(unsigned levels=0;levels<=5;++levels) {
             auto scalar=original,simd=original;
-            forward(scalar,scratch,s,levels,levels,true,2,false);
-            forward(simd,scratch,s,levels,levels,true,2,true);
-            equal(scalar,simd,"scalar/SIMD forward",s,levels,levels,2);
-            inverse(scalar,scratch,s,levels,levels,true,2,false);
-            inverse(simd,scratch,s,levels,levels,true,2,true);
-            equal(scalar,simd,"scalar/SIMD inverse",s,levels,levels,2);
+            forward(scalar,scratch,s,levels,levels,true,false);
+            forward(simd,scratch,s,levels,levels,true,true);
+            equal(scalar,simd,"scalar/SIMD forward",s,levels,levels);
+            inverse(scalar,scratch,s,levels,levels,true,false);
+            inverse(simd,scratch,s,levels,levels,true,true);
+            equal(scalar,simd,"scalar/SIMD inverse",s,levels,levels);
             if(levels<=2 && s.nx<=65 && s.ny<=17) {
                 auto reference=original;Shape n=s;
                 for(unsigned l=0;l<levels;++l) { gpu_forward_level(reference,s,n);n={low(n.nx),low(n.ny),low(n.nz)}; }
-                auto actual=original;forward(actual,scratch,s,levels,levels,true,2,false);
-                equal(actual,reference,"GPU tiled forward",s,levels,levels,2);
+                auto actual=original;forward(actual,scratch,s,levels,levels,true,false);
+                equal(actual,reference,"GPU tiled forward",s,levels,levels);
                 Shape sizes[5];n=s;
                 for(unsigned l=0;l<levels;++l) { sizes[l]=n;n={low(n.nx),low(n.ny),low(n.nz)}; }
                 reference=original;
                 for(int l=int(levels)-1;l>=0;--l)gpu_inverse_level(reference,s,sizes[l],sizeof(T)==4?16:8);
-                actual=original;inverse(actual,scratch,s,levels,levels,true,2,false);
-                equal(actual,reference,"GPU tiled inverse",s,levels,levels,2);
+                actual=original;inverse(actual,scratch,s,levels,levels,true,false);
+                equal(actual,reference,"GPU tiled inverse",s,levels,levels);
             }
         }
         const unsigned schedules[][2]={{0,0},{0,3},{2,0},{1,2},{3,1},{5,5}};
         for(const auto& schedule:schedules) {
             const unsigned xy=schedule[0],z=schedule[1];auto scalar=original,simd=original;
-            forward(scalar,scratch,s,xy,z,false,2,false);forward(simd,scratch,s,xy,z,false,2,true);
-            equal(scalar,simd,"scalar/SIMD plane forward",s,xy,z,2);
+            forward(scalar,scratch,s,xy,z,false,false);forward(simd,scratch,s,xy,z,false,true);
+            equal(scalar,simd,"scalar/SIMD plane forward",s,xy,z);
             scalar=original;simd=original;
-            inverse(scalar,scratch,s,xy,z,false,2,false);inverse(simd,scratch,s,xy,z,false,2,true);
-            equal(scalar,simd,"scalar/SIMD plane inverse",s,xy,z,2);
+            inverse(scalar,scratch,s,xy,z,false,false);inverse(simd,scratch,s,xy,z,false,true);
+            equal(scalar,simd,"scalar/SIMD plane inverse",s,xy,z);
         }
     }
 }
@@ -226,11 +226,11 @@ template<class T> void bench_type(Shape s,unsigned xy,unsigned z) {
             std::memcpy(data,original.data(),bytes);
             const auto begin=std::chrono::steady_clock::now();
             if constexpr(std::is_same_v<T,float>) {
-                if(inv)waltz_cpu::inverse_f32(data,scratch,s,xy,z,xy==z,2,true);
-                else waltz_cpu::forward_f32(data,scratch,s,xy,z,xy==z,2,true);
+                if(inv)waltz_cpu::inverse_f32(data,scratch,s,xy,z,xy==z,true);
+                else waltz_cpu::forward_f32(data,scratch,s,xy,z,xy==z,true);
             } else {
-                if(inv)waltz_cpu::inverse_f64(data,scratch,s,xy,z,xy==z,2,true);
-                else waltz_cpu::forward_f64(data,scratch,s,xy,z,xy==z,2,true);
+                if(inv)waltz_cpu::inverse_f64(data,scratch,s,xy,z,xy==z,true);
+                else waltz_cpu::forward_f64(data,scratch,s,xy,z,xy==z,true);
             }
             const auto end=std::chrono::steady_clock::now();
             if(run)total+=std::chrono::duration<double>(end-begin).count();

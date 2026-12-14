@@ -1016,50 +1016,6 @@ void decode_impl(const void* cmpdata,
     cudaGetLastError();
 }
 
-// One warp proves an inverse-Z tile's columns zero across a 16-row band.
-// The flags are expanded to the exact inverse tile order, leaving only one
-// flag read and one branch in the synthesis kernel. Nonempty chunk overlap
-// conservatively prevents skipping; edge brick sizes remain exact.
-__global__ void build_xy_nonzero_kernel(const byte* cmpdata, uint32_t chunks, uint32_t groups,
-    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t bz, uint32_t* flags, uint32_t columns) {
-    const uint32_t nbx = (nx + columns - 1U) / columns;
-    const uint32_t nby = (ny + 15U) / 16U;
-    const uint32_t b = (blockIdx.x * blockDim.x + threadIdx.x) / 32U;
-    const uint32_t lane = threadIdx.x & 31U;
-    if (b >= nbx * nby) return;
-    const uint32_t tile_x = b % nbx;
-    const uint32_t x0 = tile_x * columns;
-    const uint32_t y0 = (b / nbx) * 16U;
-    const bool coarse_low = x0 < nx - (nx >> 1U) && y0 < ny - (ny >> 1U);
-    const uint32_t first_x = (x0 / 16U) * 16U;
-    const uint32_t end_x = min(nx, ((x0 + min(columns, nx - x0) + 15U) / 16U) * 16U);
-    const uint32_t dx = end_x - first_x, dy = min(16U, ny - y0);
-    const size_t nxy = static_cast<size_t>(nx) * ny;
-    const byte* metadata = cmpdata + static_cast<size_t>(groups) * sizeof(uint32_t);
-    // bit 0: low-Z may be nonzero; bit 1: high-Z may be nonzero.
-    // Coarser inverse levels can change only low-Z in the protected XY region.
-    uint32_t nonzero = coarse_low ? 1U : 0U;
-    const uint32_t low_z = nz - (nz >> 1U);
-    for (uint32_t z0 = lane * bz; z0 < nz; z0 += 32U * bz) {
-        const uint32_t dz = min(bz, nz - z0);
-        const size_t begin = nxy * z0 + static_cast<size_t>(nx) * dz * y0 +
-            static_cast<size_t>(dy) * dz * first_x;
-        const uint32_t first = static_cast<uint32_t>(begin / ELEMS_PER_CHUNK);
-        const uint32_t last = static_cast<uint32_t>(
-            (begin + static_cast<size_t>(dx) * dy * dz - 1U) / ELEMS_PER_CHUNK);
-        for (uint32_t chunk = first; chunk <= last; ++chunk) {
-            uint32_t off=chunk<chunks?reinterpret_cast<const unsigned*>(cmpdata)[chunk/16]:0xffffffffU;
-            unsigned mask=off==0xffffffffU?0:metadata[off]+(unsigned(metadata[off+1])<<8);
-            if (chunk >= chunks || ((mask>>(chunk%16))&1))
-                nonzero |= (z0 < low_z ? 1U : 0U) | (z0 + dz > low_z ? 2U : 0U);
-        }
-    }
-    const uint32_t low_nonzero = __ballot_sync(0xffffffffU, (nonzero & 1U) != 0U);
-    const uint32_t high_nonzero = __ballot_sync(0xffffffffU, (nonzero & 2U) != 0U);
-    if (lane < 16U && y0 + lane < ny)
-        flags[(y0 + lane) * nbx + tile_x] = (low_nonzero ? 1U : 0U) | (high_nonzero ? 2U : 0U);
-}
-
 template <LowRouting Route = LowRouting::Linear, typename DirectT>
 void decode_reordered_impl(const void* cmpdata,
                            uint32_t n,
@@ -1070,18 +1026,12 @@ void decode_reordered_impl(const void* cmpdata,
                            uint32_t block_z,
                            double* ms,
                            cudaStream_t stream,
-                           uint32_t* xy_nonzero, uint32_t zero_columns,DirectT* coarse=nullptr) {
+                           DirectT* coarse=nullptr) {
     reserve(n, stream);
     const uint32_t output_bytes = n * sizeof(uint16_t);
     const uint32_t chunks = (output_bytes + CS - 1u) / CS;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     cudaEventRecord(WZPConfig::timing_begin, stream);
-    if (xy_nonzero != nullptr) {
-        const uint32_t xy_bricks = ((dims.x + zero_columns - 1U) / zero_columns) * ((dims.y + 15U) / 16U);
-        build_xy_nonzero_kernel<<<(xy_bricks + 7U) / 8U, 256, 0, stream>>>(
-            static_cast<const byte*>(cmpdata), chunks, groups,
-            dims.x, dims.y, dims.z, block_z, xy_nonzero, zero_columns);
-    }
     const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
                              dims.z % 2U == 0U;
     const bool full_layout = dims.x % 16U == 0U && dims.y % 16U == 0U &&
@@ -1210,9 +1160,8 @@ void wzp_decode_reordered_float(const void* cmpdata,
                                 dim3 dims,
                                 uint32_t block_z,
                                 double* ms,
-                                cudaStream_t stream,
-                                uint32_t* xy_nonzero, uint32_t zero_columns) {
-    decode_reordered_impl(cmpdata, n, output, offset_table, q, dims, block_z, ms, stream, xy_nonzero, zero_columns);
+                                cudaStream_t stream) {
+    decode_reordered_impl(cmpdata, n, output, offset_table, q, dims, block_z, ms, stream);
 }
 
 void wzp_decode_reordered_double(const void* cmpdata,
@@ -1223,9 +1172,8 @@ void wzp_decode_reordered_double(const void* cmpdata,
                                  dim3 dims,
                                  uint32_t block_z,
                                  double* ms,
-                                 cudaStream_t stream,
-                                 uint32_t* xy_nonzero, uint32_t zero_columns) {
-    decode_reordered_impl(cmpdata, n, output, offset_table, q, dims, block_z, ms, stream, xy_nonzero, zero_columns);
+                                 cudaStream_t stream) {
+    decode_reordered_impl(cmpdata, n, output, offset_table, q, dims, block_z, ms, stream);
 }
 
 template<class T>
@@ -1235,10 +1183,10 @@ void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
     const bool whole_bricks = dims.x % 32U == 0 && dims.y % 32U == 0 && dims.z % (2U * bz) == 0;
     if (whole_bricks)
         decode_reordered_impl<LowRouting::PerBrick>(archive, n, workspace, offsets, q, dims, bz,
-            nullptr, stream, nullptr, 0U, workspace + n);
+            nullptr, stream, workspace + n);
     else
         decode_reordered_impl<LowRouting::PerElement>(archive, n, workspace, offsets, q, dims, bz,
-            nullptr, stream, nullptr, 0U, workspace + n);
+            nullptr, stream, workspace + n);
 }
 template void wzp_decode_dyadic<float>(const void*, uint32_t, float*, const uint32_t*, float,
                                       dim3, uint32_t, cudaStream_t);

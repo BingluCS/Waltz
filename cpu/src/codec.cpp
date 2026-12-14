@@ -79,7 +79,7 @@ uint32_t validate(const waltz_cpu_config* c,bool encoding) {
     if(c->backend==WALTZ_CPU_AVX2&&!waltz_cpu::transform_has_avx2())fail("AVX2/FMA not available");
     if(encoding&&(c->absolute_error<0||!std::isfinite(c->absolute_error)))fail("nonnegative finite absolute error required");
     size_t n=mul(mul(c->nx,c->ny),c->nz);
-    if(n>UINT32_MAX/unsigned(c->type))fail("volume exceeds WLT2 section limits");
+    if(n>UINT32_MAX/unsigned(c->type))fail("volume exceeds section limits");
     return uint32_t(n);
 }
 bool use_avx(const waltz_cpu_config& c) {return c.backend!=WALTZ_CPU_SCALAR&&waltz_cpu::transform_has_avx2();}
@@ -114,7 +114,9 @@ uint16_t morton(uint32_t x,uint32_t y,uint32_t z,uint32_t nx,uint32_t ny,uint32_
         if(cz)rank+=sz[0]*nx*ny;
         if(cy)rank+=sz[cz]*sy[0]*nx;
         if(cx)rank+=sz[cz]*sy[cy]*sx[0];
-        if(cx)x-=sx[0];if(cy)y-=sy[0];if(cz)z-=sz[0];
+        if (cx) x -= sx[0];
+        if (cy) y -= sy[0];
+        if (cz) z -= sz[0];
         nx=sx[cx];ny=sy[cy];nz=sz[cz];
     }return uint16_t(rank);
 }
@@ -174,9 +176,9 @@ template<class T> Buffers<T> buffers(waltz_cpu_workspace& w,uint32_t n,Shape d) 
         static_cast<uint16_t*>(starts[3]),static_cast<uint32_t*>(starts[4]),static_cast<uint32_t*>(starts[5]),
         static_cast<uint32_t*>(starts[6]),static_cast<uint32_t*>(starts[7]),static_cast<uint8_t*>(starts[8])};
 }
-template<class T> void transform(T* data,T* tmp,Shape s,uint8_t lx,uint8_t lz,bool dyadic,uint8_t syn,bool avx,bool inverse) {
-    if constexpr(sizeof(T)==4){if(inverse)waltz_cpu::inverse_f32(data,tmp,s,lx,lz,dyadic,syn,avx);else waltz_cpu::forward_f32(data,tmp,s,lx,lz,dyadic,syn,avx);}
-    else {if(inverse)waltz_cpu::inverse_f64(data,tmp,s,lx,lz,dyadic,syn,avx);else waltz_cpu::forward_f64(data,tmp,s,lx,lz,dyadic,syn,avx);}
+template<class T> void transform(T* data,T* tmp,Shape s,uint8_t lx,uint8_t lz,bool dyadic,bool avx,bool inverse) {
+    if constexpr(sizeof(T)==4){if(inverse)waltz_cpu::inverse_f32(data,tmp,s,lx,lz,dyadic,avx);else waltz_cpu::forward_f32(data,tmp,s,lx,lz,dyadic,avx);}
+    else {if(inverse)waltz_cpu::inverse_f64(data,tmp,s,lx,lz,dyadic,avx);else waltz_cpu::forward_f64(data,tmp,s,lx,lz,dyadic,avx);}
 }
 void sort_pairs(uint32_t* index,uint32_t* value,uint32_t count) {
     auto sift=[&](uint32_t root,uint32_t end){
@@ -209,7 +211,7 @@ template<class T> size_t encode(waltz_cpu_workspace& w,const waltz_cpu_config& c
         if(!finite)fail("nonfinite input is unsupported");
     } else for(uint32_t i=0;i<n;++i)if(!std::isfinite(input[i]))fail("nonfinite input is unsupported");
     std::memcpy(b.data,input,size_t(n)*sizeof(T));
-    transform(b.data,b.scratch,s,lx,lz,dyadic,2,avx,false);
+    transform(b.data,b.scratch,s,lx,lz,dyadic,avx,false);
     std::memset(b.sign,0,((size_t(n)+31)/32)*4);
     if(avx&&!WALTZ_CPU_FUSED_QUANTIZE){
         auto* temporary=reinterpret_cast<int32_t*>(b.scratch);bool valid;
@@ -258,7 +260,7 @@ template<class T> size_t encode(waltz_cpu_workspace& w,const waltz_cpu_config& c
     for(uint32_t i=0;i<nq;++i)std::memcpy(reinterpret_cast<uint8_t*>(b.scratch)+size_t(b.qidx[i])*4,b.qval+i,4);
     uint32_t qi=0;for(uint32_t i=0;i<n;++i)if(b.seen[i]){b.qidx[qi]=i;std::memcpy(b.qval+qi,reinterpret_cast<uint8_t*>(b.scratch)+size_t(i)*4,4);++qi;}
     }
-    transform(b.data,b.scratch,s,lx,lz,dyadic,2,avx,true);
+    transform(b.data,b.scratch,s,lx,lz,dyadic,avx,true);
     bool collected = false;
     if (avx) {
         if constexpr (sizeof(T)==4) collected=repairs_f32(input,b.data,n,c.absolute_error,b.pidx,b.errors,&np);
@@ -294,7 +296,7 @@ template<class T> size_t encode(waltz_cpu_workspace& w,const waltz_cpu_config& c
     size_t pi=align(add(BlobSize,wb)),pe=align(add(pi,packed?0:mul(np,4))),
         qo=align(add(pe,pb)),qv=align(add(qo,mul(nq,4))),end=align(add(qv,mul(nq,4)));
     if(end>cap)fail("archive capacity too small");
-    out[0]=WaltzBlobHeader::pack_flags(dyadic,sizeof(T),packed?PweEncoding::Packed:PweEncoding::Native,Synthesis::HaloAllLevels);
+    out[0]=WaltzBlobHeader::pack_flags(dyadic,sizeof(T),packed?PweEncoding::Packed:PweEncoding::Native);
     out[1]=lx;out[2]=lz;out[3]=uint8_t(bz);wr32(out+BlobPweBytes,uint32_t(pb));
     write_real(out+BlobQuantum,quantum);wr64(out+BlobWzpBytes,wb);wr32(out+BlobPweCount,np);wr32(out+BlobQoutCount,nq);
     std::memset(out+BlobSize+wb,0,pi-BlobSize-wb);
@@ -316,8 +318,11 @@ void validate_indices(const uint8_t* indices,uint32_t count,uint32_t n,uint8_t* 
     }
     if(!ordered){
         std::memset(seen,0,n);
-        for(uint32_t i=0;i<count;++i){const uint32_t index=rd32(indices+size_t(i)*4);
-            if(seen[index])fail("duplicate outlier index");seen[index]=1;}
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t index = rd32(indices + size_t(i)*4);
+            if (seen[index]) fail("duplicate outlier index");
+            seen[index] = 1;
+        }
     }
 }
 template<class T> void decode(waltz_cpu_workspace& w,const waltz_cpu_config& c,const uint8_t* in,size_t size,T* out,uint32_t n) {
@@ -332,13 +337,11 @@ template<class T> void decode(waltz_cpu_workspace& w,const waltz_cpu_config& c,c
     }
     if(size<BlobSize||!WaltzBlobHeader::valid_flags(in[0])||WaltzBlobHeader::width(in[0])!=sizeof(T))
         fail("invalid Waltz archive header");
-    const auto synthesis=WaltzBlobHeader::synthesis_of(in[0]);
     const bool compact=WaltzBlobHeader::repair_of(in[0])==PweEncoding::Packed;
     uint8_t lx=in[1],lz=in[2],bz=in[3];bool dyadic=in[0]&1;
-    if(synthesis!=Synthesis::HaloAllLevels)fail("unsupported Waltz synthesis mode");
-    if(lx>5||lz>5||bz<1||bz>32||(dyadic&&lx!=lz))fail("invalid levels or z band");
-    if(c.nz==1 && bz!=1)fail("invalid 2D z band");
-    if(lx!=levels(std::min(c.nx,c.ny))||lz!=levels(c.nz))fail("dimensions/levels mismatch");
+    if (lx != levels(std::min(c.nx,c.ny)) || lz != levels(c.nz) ||
+        dyadic != (lx == lz) || bz != zband({c.nx,c.ny,c.nz},lz,dyadic))
+        fail("archive metadata does not match the shape");
     double quantum=read_real<double>(in+BlobQuantum);T q=T(quantum);
     if(!(quantum>0)||!std::isfinite(quantum)||!(q>T(0))||!std::isfinite(q))fail("invalid quantum");
     uint64_t w64=rd64(in+BlobWzpBytes);uint32_t np=rd32(in+BlobPweCount),nq=rd32(in+BlobQoutCount),pb=rd32(in+BlobPweBytes);
@@ -365,7 +368,7 @@ template<class T> void decode(waltz_cpu_workspace& w,const waltz_cpu_config& c,c
             if(!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
-    transform(b.data,b.scratch,s,lx,lz,dyadic,uint8_t(synthesis),avx,true);
+    transform(b.data,b.scratch,s,lx,lz,dyadic,avx,true);
     for(uint32_t i=0;i<np;++i)b.data[b.pidx[i]]=b.data[b.pidx[i]]-b.errors[i];
     if(avx){
         bool finite;if constexpr(sizeof(T)==4)finite=finite_f32(b.data,n);else finite=finite_f64(b.data,n);

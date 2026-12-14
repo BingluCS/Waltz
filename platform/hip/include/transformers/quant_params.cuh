@@ -14,7 +14,6 @@ struct DwtQuantParams {
     uint32_t block_ny;
     uint32_t bz_shift;
     uint32_t block_elems;
-    uint32_t regular_blocks;
     T inv_q;
     T q;
     uint32_t* qout_idx;
@@ -34,15 +33,11 @@ inline hipError_t set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquan
                                     hipStream_t stream = 0) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
                   "fused quantization supports float and double");
-    const bool regular_blocks =
-        q_bz != 0U && (q_bz & (q_bz - 1U)) == 0U && (dims.x & 15U) == 0U &&
-        (dims.y & 15U) == 0U && dims.z % q_bz == 0U;
-    const uint32_t bz_shift = q_bz != 0U
-        ? static_cast<uint32_t>(__builtin_ctz(static_cast<unsigned int>(q_bz))) : 0U;
+    const auto bz_shift = static_cast<uint32_t>(__builtin_ctz(q_bz));
     const DwtQuantParams<T> p{qint_z, sign_bm, iquant, rank_table, q_bz,
                    (dims.x + 15U) >> 4U, (dims.y + 15U) >> 4U,
-                   bz_shift, 16U * 16U * q_bz, regular_blocks,
-                   static_cast<T>(q != 0.0 ? 1.0 / q : 0.0), static_cast<T>(q),
+                   bz_shift, 16U * 16U * q_bz,
+                   static_cast<T>(1.0 / q), static_cast<T>(q),
                    qout_idx, qout_val, qout_cnt, qout_cap};
     if constexpr (std::is_same_v<T, double>)
         return hipMemcpyToSymbolAsync(
@@ -78,8 +73,7 @@ __device__ __forceinline__ bool dwt_quant_emit(
     }
     size_t b0, rank;
     const bool full =
-        x0 + Bx <= data_dims.x && y0 + By <= data_dims.y && z0 + Bz <= data_dims.z &&
-        p->rank_table != nullptr;
+        x0 + Bx <= data_dims.x && y0 + By <= data_dims.y && z0 + Bz <= data_dims.z;
     if (full) {
         const uint32_t local = (x & (Bx - 1U)) + ((y & (By - 1U)) << 4U) + (lz << 8U);
         b0 = static_cast<size_t>(data_dims.x) * data_dims.y * z0 +
@@ -103,7 +97,7 @@ __device__ __forceinline__ bool dwt_quant_emit(
     if (neg && mag != 0)
         atomicOr(p->sign_bm + (outpos >> 5U), 1U << (outpos & 31U));
     reconstructed[s] = static_cast<T>(neg ? -mag : mag) * p->q;
-    if (mag > 65535 && p->qout_cnt != nullptr) {
+    if (mag > 65535) {
         const unsigned int slot = atomicAdd(p->qout_cnt, 1U);
         if (slot < p->qout_cap) {
             p->qout_idx[slot] = static_cast<uint32_t>(s);
@@ -136,7 +130,7 @@ __device__ __forceinline__ bool dwt_quant_emit_regular(T value, size_t s,
         atomicOr(p->sign_bm + (outpos >> 5U), 1U << (outpos & 31U));
     
     reconstructed[s] = static_cast<T>(neg ? -mag : mag) * p->q;
-    if (mag > 65535 && p->qout_cnt != nullptr) {
+    if (mag > 65535) {
         const unsigned int slot = atomicAdd(p->qout_cnt, 1U);
         if (slot < p->qout_cap) {
             p->qout_idx[slot] = static_cast<uint32_t>(s);
@@ -144,21 +138,6 @@ __device__ __forceinline__ bool dwt_quant_emit_regular(T value, size_t s,
         }
     }
     return true;
-}
-
-template <typename T>
-__device__ __forceinline__ bool quantization(
-    T value, size_t s, uint32_t x, uint32_t y, uint32_t z, dim3 data_dims) {
-    const DwtQuantParams<T>* params;
-    if constexpr (std::is_same_v<T, float>)
-        params = &float_quant_params;
-    else
-        params = &double_quant_params;
-
-    if (params->regular_blocks != 0U)
-        return dwt_quant_emit_regular(value, s, x, y, z, params);
-    else
-        return dwt_quant_emit(value, s, x, y, z, data_dims, params);
 }
 
 template <bool RegularBlocks, typename T, bool ExplicitTarget = false>

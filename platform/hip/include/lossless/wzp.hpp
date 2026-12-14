@@ -53,9 +53,7 @@ void wzp_decode_reordered_float(const void* cmpdata,
                                 dim3 dims,
                                 uint32_t block_z,
                                 double* ms,
-                                hipStream_t stream = 0,
-                                uint32_t* xy_nonzero = nullptr,
-                                uint32_t zero_columns = 0U);
+                                hipStream_t stream = 0);
 void wzp_decode_reordered_double(const void* cmpdata,
                                  uint32_t n,
                                  double* output,
@@ -64,9 +62,7 @@ void wzp_decode_reordered_double(const void* cmpdata,
                                  dim3 dims,
                                  uint32_t block_z,
                                  double* ms,
-                                 hipStream_t stream = 0,
-                                 uint32_t* xy_nonzero = nullptr,
-                                 uint32_t zero_columns = 0U);
+                                 hipStream_t stream = 0);
 
 
 // Select the original coefficient workspace for the low octant. Keeping the

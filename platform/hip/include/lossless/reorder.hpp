@@ -14,7 +14,7 @@ namespace lossless {
 // table[local row-major index] = within-block z-order rank.
 // Slot 0 is regular; slots 1..7 select short X/Y/Z extents with bits 0/1/2.
 // Edge slots share one buffer, each with the regular block's stride.
-__global__ inline void d_build_block_rank(uint16_t* table, uint32_t Bx, uint32_t By, uint32_t Bz,
+static __global__ void d_build_block_rank(uint16_t* table, uint32_t Bx, uint32_t By, uint32_t Bz,
                                          dim3 dims = dim3(0, 0, 0)) {
     const uint32_t shape = blockIdx.y;
     table += shape * Bx * By * Bz;
@@ -68,7 +68,7 @@ __global__ inline void d_build_block_rank(uint16_t* table, uint32_t Bx, uint32_t
 
 // Inverse lookup for fused WZP dequantization: Z-order rank -> row-major offset.
 // Slot 0 is regular; slots 1..7 cover the short XYZ edge shapes.
-__global__ inline void d_build_block_ioffset(
+static __global__ void d_build_block_ioffset(
     uint32_t* table, uint32_t Bx, uint32_t By, uint32_t Bz, uint32_t nx, size_t nxy,
     dim3 dims = dim3(0, 0, 0)) {
     const uint32_t shape = blockIdx.y;

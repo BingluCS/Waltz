@@ -86,7 +86,8 @@ void fill(T* data, const waltz_cpu_config& c, unsigned pattern) {
                 case 3: v = (double(rng & 0x00ffffffU) / 0x01000000U - 0.5) * 2; break;
                 case 4: v = ((x + y + z) & 1) ? -4 : 4;
                         if (i == 0) v = 32;
-                        if (i + 1 == size_t(c.nx) * c.ny * c.nz) v = -32; break;
+                        if (i + 1 == size_t(c.nx) * c.ny * c.nz) v = -32;
+                        break;
                 case 5: v = (i % 7 == 0) ? -0.0 : (double(int(i % 9) - 4) * c.absolute_error * 0.499); break;
                 case 7: v = i == 0 ? 1 : 0; break;
                 default: v = 1048576.0 + (int(i % 33) - 16) * 0.125; break;

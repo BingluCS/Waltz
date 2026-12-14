@@ -151,7 +151,9 @@ template<class T> bool quantize_morton(T* data,uint32_t row,size_t plane,
  uint32_t& count,size_t origin) noexcept {
     alignas(32) int32_t codes[16];
     if(nx>16||!valid_arguments(data,nx,q,inv,codes))return false;
+#if WALTZ_QUANT_X86
     const bool avx=quantize_has_avx2();
+#endif
     for(uint32_t z=0;z<nz;++z)for(uint32_t y=0;y<ny;++y){
         const size_t at=size_t(z)*plane+size_t(y)*row;
         bool ok;

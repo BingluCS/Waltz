@@ -63,8 +63,7 @@ size_t d_compress(
 // config.dimx*config.dimy*config.dimz elements of T. Config must contain the exact
 // original dimensions. A constant record checks them against its header.
 // T must match the archived element size. Nonconstant archives use
-// either native or compact PWE after the 32-byte header. CUDA-only short
-// plane-Z archives explicitly select their inverse in the stored flags.
+// either native or compact PWE after the 32-byte header.
 // Returns the decompressed byte count.
 template <typename T>
 size_t d_decompress(

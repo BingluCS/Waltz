@@ -1,7 +1,7 @@
 # Waltz
 
 Waltz is a research implementation of error-bounded lossy compression for
-3D scientific float32 and float64 fields. It combines CDF 9/7 wavelet transforms,
+2D and 3D scientific float32 and float64 fields. It combines CDF 9/7 wavelet transforms,
 fused quantization and block reordering, WZP magnitude/sign coding, and
 reconstruction-error correction. It includes a CUDA codec, a CPU scalar/AVX2
 codec and a separate native AMD/DCU HIP backend.
@@ -11,12 +11,8 @@ codec and a separate native AMD/DCU HIP backend.
 - The level count for each axis group is computed from its dimensions, capped
   at five. Equal XY and Z level counts select dyadic (XYZ at each level);
   otherwise plane applies all Z levels then all XY levels. No data sampling.
-- CUDA defaults to native halo/lifting across levels. With compact repairs
-  explicitly enabled, eligible FP32 planes with
-  `17 <= nz <= 128`, `nx % 4 == 0`, at least 64 XY columns, nonzero XY
-  levels, and a GPU with at least 64 KiB opt-in shared memory per block and
-  192 KiB per SM use one full-column convolution kernel per Z direction.
-  Other shapes and FP64 retain lifting. Decode reverses the encoded schedule.
+- CPU, CUDA and HIP apply CDF 9/7 lifting at every level. The inverse
+  transform uses the same arithmetic on all three backends.
 - Finalized coefficients are quantized and reordered together. WZP decodes
   signed magnitudes directly into dequantized, row-major coefficients.
   The CUDA encoder uses LC-style decoupled lookback across 16-chunk groups:
@@ -24,30 +20,27 @@ codec and a separate native AMD/DCU HIP backend.
   This orders the WZP stream, not the separate repair records.
   Reusable scratch, timing events and geometry-dependent lookup tables are
   cached; every call recomputes coefficients and repair positions.
-- The ordinary CUDA `WALTZ::d_compress` writes native residuals by default
-  and orders the sparse side records by index as it assembles the output.
-  This is the CPU/HIP byte-identical profile; no separate compression API or
-  post-encode decode is required. Scales `16` and `64` are explicit CUDA-only
-  compact-repair presets; their bytes need not match the default.
+- The encoder sorts repair and quantization-outlier records by index.
+  It packs repairs in groups of 128 when that saves space and stores them
+  at native precision otherwise. Both encodings preserve the same values.
 
-The standard transform archive starts with a 32-byte header. A flag
-selects the matching inverse arithmetic; files made by the former workshop
-layout are not supported. The [interoperability test instructions](cpu/README.md)
-show how to compare CPU and CUDA archives and verify both decoders.
-WAW2, benchmark archives and prebuilt binaries are not
-included in this checkout.
+The transform archive starts with a 32-byte header. All backends accept the
+same all-level lifting format and the [constant record](#constant-fields).
+Convolution, finest-only lifting and the CUDA-specific short-Z layouts are
+unsupported. Rebuild clients using the low-level WZP decode helpers because
+their optional convolution metadata arguments have been removed.
+See the [interop tests](cpu/README.md) and [HIP build guide](platform/hip/README.md).
 
 ## Build
 
 Requires Linux, CMake 3.21+, a CUDA-supported C++17 compiler, and the NVIDIA
-CUDA Toolkit. The current update is tested with CUDA 13.1 and H100 (sm_90).
-Select the architecture for your target GPU; the latest change has not been
-rebenchmarked on every model.
+CUDA Toolkit. This build was tested on H100 (sm_90) with CUDA 13.3.
+Select the architecture for your target GPU.
 
 ```bash
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
   -DCMAKE_CUDA_ARCHITECTURES=90
 cmake --build build -j4
 ./build/waltz -h
@@ -80,25 +73,6 @@ The [standalone CPU build](cpu/README.md) does not need CUDA unless
 CPU↔CUDA tests are requested. The [native HIP build](platform/hip/README.md)
 uses the separate AMD/DCU toolchain.
 
-## Python, HDF5 and PyTorch
-
-Install the NumPy bindings from the repository root with `python -m pip install .`.
-To also build the HDF5 filter and use the PyTorch DataLoader (requires HDF5
-development headers), use:
-
-```bash
-CMAKE_ARGS="-DWALTZ_BUILD_HDF5_FILTER=ON" python -m pip install '.[loader]'
-```
-
-`pywaltz.compress(array, abs_error=...)` returns a native canonical archive;
-`pywaltz.decompress(blob, shape=array.shape, dtype=array.dtype)` reconstructs
-the array. The HDF5 filter stores one such archive per chunk. `WaltzDataset`
-returns CPU-decoded samples; `WaltzGPUDataLoader` transfers compressed chunks
-and reconstructs multiple chunks together on NVIDIA CUDA or HIP/DCU using a
-separately built native backend. The batched path writes directly into the
-training tensor without changing the HDF5 format. See the
-[Python, HDF5 and DataLoader guide](python/README.md) for runnable examples.
-
 ## Usage
 
 Run `./build/waltz -h` to print help and exit successfully. No dataset or GPU
@@ -106,11 +80,10 @@ initialization is needed for help.
 
 ```text
 Compress:
-  waltz [-f|-d] -i input -z compressed -3 nx ny nz -M REL|ABS bound [-o output]
+  waltz [-f|-d] -i input -z compressed {-2 nx ny | -3 nx ny nz} -M REL|ABS bound [-o output]
 
 Decompress:
-  waltz [-f|-d] -z compressed -o output -3 nx ny nz
-  waltz [-f|-d] -i compressed -o output -3 nx ny nz
+  waltz [-f|-d] -z compressed -o output {-2 nx ny | -3 nx ny nz}
 ```
 
 | Option | Meaning |
@@ -118,7 +91,7 @@ Decompress:
 | `-h` | Print help and exit. |
 | `-f` | float32 input/output (default). |
 | `-d` | float64 input/output; this is a type flag, not a decompression flag. |
-| `-i input` | Raw input for compression, or compressed input for standalone decode without `-M`. |
+| `-i input` | Raw input for compression. |
 | `-z compressed` | Compressed output for compression; compressed input for standalone decode. |
 | `-o output` | Write reconstruction. With compression, also decode and verify against the original input. |
 | `-2 nx ny` or `-3 nx ny nz` | Original dimensions, required for both operations. |
@@ -146,8 +119,7 @@ The API checks that every sample equals the first before accepting an
 absolute bound of zero. Mixed signed zeros are numerically equal and decode
 with the sign of the first zero. For zero range, report maximum absolute
 error, leaving range-normalized metrics (including PSNR) undefined.
-Constant records require an updated decoder. Existing transform archives
-retain their original layout.
+Use the same shape and type on decode.
 
 ### Compression only
 
@@ -177,8 +149,8 @@ places. Use `-M ABS 1e-6` instead for an absolute tolerance.
 ./build/waltz -f -z field.waltz -o field.out.f32 -3 512 512 512
 ```
 
-Omit `-M`. Standalone decode writes the output and prints stage timings and CR;
-it does not print PSNR/error statistics because no original reference is supplied.
+Pass the archive with `-z` and the output with `-o`. Omit `-M` and `-i`.
+Standalone decode has no original field for quality comparison.
 
 ## Warm-up and timing
 

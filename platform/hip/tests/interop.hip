@@ -14,22 +14,9 @@
 #include <limits>
 #include <dlfcn.h>
 #include <limits.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
-#ifndef WALTZ_SOURCE_ROOT
-#define WALTZ_SOURCE_ROOT "/home/lb/compressor/Waltz"
-#endif
-#ifndef WALTZ_PRODUCTION_LIBRARY
-#define WALTZ_PRODUCTION_LIBRARY "/home/lb/compressor/Waltz/build/libwaltz.so"
-#endif
-
-// This executable must only be run while holding an exclusive GPU lease. It
-// links the existing production shared object; it never builds GPU codec code.
 namespace {
 unsigned checks = 0, failures = 0, cases = 0;
-bool legacy_profile = false;
 bool offset_io = false;
 const char* dump_prefix = nullptr;
 
@@ -60,7 +47,7 @@ struct Device {
         if (!cuda_ok(hipMalloc(&allocation, n + offset), "device allocation")) throw "device allocation failed";
         data = static_cast<unsigned char*>(allocation) + offset;
     }
-    ~Device() { if (allocation) hipFree(allocation); }
+    ~Device() { if (allocation) (void)hipFree(allocation); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 };
@@ -70,61 +57,18 @@ struct Workspace {
     ~Workspace() { waltz_cpu_destroy(data); }
 };
 
-// Hash the actual loaded file, not just a pathname supplied to the linker. Use
-// argv rather than a shell so spaces/metacharacters in a path remain harmless.
-bool sha256_file(const char* path, char result[65]) {
-    int fd[2];
-    if (pipe(fd)) return false;
-    const pid_t pid = fork();
-    if (pid == 0) {
-        close(fd[0]);
-        if (dup2(fd[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fd[1]);
-        execlp("sha256sum", "sha256sum", "--", path, static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    close(fd[1]);
-    if (pid < 0) { close(fd[0]); return false; }
-    size_t kept = 0;
-    char block[512];
-    ssize_t got;
-    while ((got = read(fd[0], block, sizeof(block))) > 0) {
-        for (ssize_t i = 0; i < got && kept < 64; ++i) result[kept++] = block[i];
-    }
-    close(fd[0]);
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || kept != 64) return false;
-    result[64] = 0;
-    for (unsigned i = 0; i < 64; ++i)
-        if (!((result[i] >= '0' && result[i] <= '9') || (result[i] >= 'a' && result[i] <= 'f'))) return false;
-    return true;
-}
-
-bool identities() {
+bool loaded_expected_library() {
     Dl_info info{};
     const auto symbol = &WALTZ::d_WALTZ_compress<float, 3>;
     if (!dladdr(reinterpret_cast<const void*>(symbol), &info) || !info.dli_fname) {
         std::fprintf(stderr, "cannot resolve loaded GPU library identity\n"); return false;
     }
-    char actual[PATH_MAX], expected[PATH_MAX], hash[65];
+    char actual[PATH_MAX], expected[PATH_MAX];
     if (!realpath(info.dli_fname, actual) || !realpath(WALTZ_PRODUCTION_LIBRARY, expected)) return false;
-    check(std::strcmp(actual, expected) == 0, "loaded exact production GPU shared object");
-    if (std::strcmp(actual, expected) != 0) {
-        std::fprintf(stderr, "loaded=%s expected=%s\n", actual, expected); return false;
-    }
-    if (!sha256_file(actual, hash)) return false;
-    std::printf("IDENTITY loaded_library=%s sha256=%s\n", actual, hash);
-    const char* sources[] = {"src/waltz.hip", "include/utils/Blob.hpp", "include/transformers/all_halo.cuh",
-                              "include/transformers/halo3d.cuh", "src/packed_pwe.cuh", "include/utils/PackedPwe.hpp", "../../cpu/src/packed_pwe.hpp",
-                              "../../cpu/src/wzp_cpu.cpp", "src/lossless/wzp.hip", "src/native_repairs.cuh"};
-    for (const char* source : sources) {
-        char path[PATH_MAX];
-        std::snprintf(path, sizeof(path), "%s/%s", WALTZ_SOURCE_ROOT, source);
-        if (!sha256_file(path, hash)) return false;
-        std::printf("IDENTITY current_source=%s sha256=%s\n", source, hash);
-    }
-    std::printf("IDENTITY note=current-source hashes describe the audited files, not proven build provenance of the preexisting library\n");
-    return true;
+    std::printf("IDENTITY loaded_library=%s\n", actual);
+    const bool match = std::strcmp(actual, expected) == 0;
+    check(match, "loaded configured GPU shared object");
+    return match;
 }
 
 template <typename T>
@@ -215,8 +159,8 @@ void header(const Host& archive, size_t written, const char* origin) {
     }
     WALTZ::WaltzBlobHeader h{};
     if (written >= sizeof(h)) std::memcpy(&h, archive.data, sizeof(h));
-    std::printf("  ARCHIVE origin=%s bytes=%zu synthesis=%u dyadic=%u levels=%u/%u bz=%u pwe_encoding=%u pwe_bytes=%u n_pwe=%u n_qo=%u q=%.17g\n",
-                origin, written, unsigned(h.synthesis()), h.use_dyadic(), h.levels_xy, h.levels_z,
+    std::printf("  ARCHIVE origin=%s bytes=%zu dyadic=%u levels=%u/%u bz=%u pwe_encoding=%u pwe_bytes=%u n_pwe=%u n_qo=%u q=%.17g\n",
+                origin, written, h.use_dyadic(), h.levels_xy, h.levels_z,
                 h.reorder_bz, unsigned(h.pwe_encoding()), h.pwe_bytes, h.n_pwe, h.n_qo, h.q);
 }
 
@@ -328,25 +272,23 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     if (!cuda_ok(hipMemcpy(archive.data, device_archive.data, written, hipMemcpyDeviceToHost), "download GPU archive")) return;
     header(archive, written, "GPU");
     dump<T>(archive, written, nx, ny, nz, pattern, bound, "GPU");
-    if (!legacy_profile) {
-        const bool bytes_equal = written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written);
-        check(bytes_equal, "CPU/scalar/AVX2/GPU complete encoded archive bytes");
-        if (!bytes_equal) {
-            const size_t common = written < cpu_written ? written : cpu_written;
-            size_t first = 0;
-            while (first < common && archive.data[first] == cpu_archive.data[first]) ++first;
-            std::fprintf(stderr, "  archive mismatch CPU_bytes=%zu GPU_bytes=%zu first_difference=%zu\n", cpu_written, written, first);
-            header(cpu_archive, cpu_written, "CPU-reference");
-        }
-        // Poison unused storage before encoding again so nondeterministic
-        // ordering or uncleared padding cannot accidentally compare equal.
-        if (!cuda_ok(hipMemset(device_archive.data, 0xa5, capacity), "poison archive")) return;
-        const size_t repeat = WALTZ::d_compress<T>(gc, static_cast<T*>(device_input.data),
-                                                  static_cast<char*>(device_archive.data), nullptr, nullptr);
-        if (!cuda_ok(hipMemcpy(archive.data, device_archive.data, written, hipMemcpyDeviceToHost), "download repeated encoding")) return;
-        check(repeat == cpu_written && written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written),
-              "repeated ordinary encoding matches CPU archive");
+    const bool bytes_equal = written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written);
+    check(bytes_equal, "CPU/scalar/AVX2/GPU complete encoded archive bytes");
+    if (!bytes_equal) {
+        const size_t common = written < cpu_written ? written : cpu_written;
+        size_t first = 0;
+        while (first < common && archive.data[first] == cpu_archive.data[first]) ++first;
+        std::fprintf(stderr, "  archive mismatch CPU_bytes=%zu GPU_bytes=%zu first_difference=%zu\n", cpu_written, written, first);
+        header(cpu_archive, cpu_written, "CPU-reference");
     }
+    // Poison unused storage before encoding again so nondeterministic
+    // ordering or uncleared padding cannot accidentally compare equal.
+    if (!cuda_ok(hipMemset(device_archive.data, 0xa5, capacity), "poison archive")) return;
+    const size_t repeat = WALTZ::d_compress<T>(gc, static_cast<T*>(device_input.data),
+                                              static_cast<char*>(device_archive.data), nullptr, nullptr);
+    if (!cuda_ok(hipMemcpy(archive.data, device_archive.data, written, hipMemcpyDeviceToHost), "download repeated encoding")) return;
+    check(repeat == cpu_written && written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written),
+          "repeated ordinary encoding matches CPU archive");
     const size_t gpu_bytes2 = WALTZ::d_decompress<T>(gc, static_cast<char*>(device_archive.data),
                                                    static_cast<T*>(device_output.data), nullptr, nullptr);
     check(gpu_bytes2 == bytes, "GPU decode GPU archive output length");
@@ -447,7 +389,6 @@ int main(int argc, char** argv) {
             bound = std::stod(argv[++i]);
             field = argv[++i];
         }
-        else if (!std::strcmp(argv[i], "--legacy")) legacy_profile = true;
         else if (!std::strcmp(argv[i], "--dump-prefix") && i + 1 < argc) dump_prefix = argv[++i];
         else if (!std::strcmp(argv[i], "--identity-only")) identity_only = true;
         else if (!std::strcmp(argv[i], "--case") && i + 6 < argc) {
@@ -457,22 +398,17 @@ int main(int argc, char** argv) {
             nz = uint32_t(std::strtoul(argv[++i], nullptr, 10));
             bound = std::strtod(argv[++i], nullptr); pattern = unsigned(std::strtoul(argv[++i], nullptr, 10));
         } else {
-            std::fprintf(stderr, "usage: %s [--device N] [--2d] [--full] [--field2d TYPE NX NY REL PATH] [--field3d TYPE NX NY NZ REL PATH] [--legacy] [--identity-only] [--dump-prefix PATH] [--case f32|f64 NX NY NZ EB PATTERN]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--device N] [--2d] [--full] [--field2d TYPE NX NY REL PATH] [--field3d TYPE NX NY NZ REL PATH] [--identity-only] [--dump-prefix PATH] [--case f32|f64 NX NY NZ EB PATTERN]\n", argv[0]);
             return 2;
         }
     }
-    if (!identities()) { std::fprintf(stderr, "GPU/source identity check failed\n"); return 2; }
+    if (!loaded_expected_library()) return 2;
     if (identity_only) return failures ? 1 : 0; // Does not call the CUDA API.
-    if (!legacy_profile) {
-        unsetenv("WALTZ_HALO3D");
-    }
     if ((plane && custom && nz != 1) || !nx || !ny || !nz || !(bound > 0) || !std::isfinite(bound)) return 2;
-    if (!cuda_ok(hipSetDevice(device), "select exclusively leased GPU")) return 2;
+    if (!cuda_ok(hipSetDevice(device), "select GPU")) return 2;
     hipDeviceProp_t prop{};
-    if (!cuda_ok(hipGetDeviceProperties(&prop, device), "read leased GPU identity")) return 2;
+    if (!cuda_ok(hipGetDeviceProperties(&prop, device), "read GPU properties")) return 2;
     std::printf("DEVICE id=%d name=%s cc=%d.%d\n", device, prop.name, prop.major, prop.minor);
-    const char* modes[] = {"WALTZ_HALO3D"};
-    for (const char* name : modes) std::printf("ENV %s=%s\n", name, std::getenv(name) ? std::getenv(name) : "<default>");
     Workspace w;
     try {
         if (custom) {

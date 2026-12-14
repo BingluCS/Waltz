@@ -394,7 +394,7 @@ template<class T,class Emit> inline void launch_inverse_xyz(Read<T> src,dim3 n,E
 }
 
 template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const T* input,T* a,T* b,T* coefficients,
-    dim3 full,int lxy,int lz,bool dyadic,hipStream_t stream,bool /* canonical profile */=false) {
+    dim3 full,int lxy,int lz,bool dyadic,hipStream_t stream) {
     const T* current=input;
     if(dyadic) {
         dim3 active=full;
@@ -441,7 +441,7 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template<CoefficientLayout Layout,class T,class Final> inline void inverse_layout(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,hipStream_t stream,bool /* canonical profile */=false) {
+    int lxy,int lz,bool dyadic,Final final,hipStream_t stream) {
     dim3 sizes[CDF97_MAX_LEVELS];
     dim3 active=full;
     for(int l=0;l<lxy;++l){sizes[l]=active;active=shrink(active,dyadic?3:2);}
@@ -517,7 +517,7 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
 }
 // Standalone callers supply ordinary, contiguous coefficient storage.
 template<class T,class Final> inline void inverse(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,hipStream_t stream,bool /* canonical profile */=false) {
+    int lxy,int lz,bool dyadic,Final final,hipStream_t stream) {
     inverse_layout<CoefficientLayout::Contiguous>(coefficients,a,b,full,
         lxy,lz,dyadic,final,stream);
 }

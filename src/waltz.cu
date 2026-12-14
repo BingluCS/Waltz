@@ -1,7 +1,5 @@
 #include "lossless/reorder.hpp"
 #include "lossless/wzp.hpp"
-#include "transformers/CDF97.hpp"
-#include "transformers/ICDF97.hpp"
 #include "transformers/all_halo.cuh"
 #include "waltz.hpp"
 #include "utils/Blob.hpp"
@@ -151,7 +149,7 @@ static void check_pwe_cuda(cudaError_t status) {
 // cache reconstruction or coefficients, and avoids per-call create/destroy.
 struct CompressionOverlap {
     cudaStream_t stream=nullptr;
-    cudaEvent_t begin=nullptr, reconstructed=nullptr, done=nullptr;
+    cudaEvent_t begin=nullptr, done=nullptr;
     int device=-1;
     void release() {
         if(device<0) return;
@@ -159,49 +157,23 @@ struct CompressionOverlap {
         if(cudaGetDevice(&previous)==cudaSuccess) {
             cudaSetDevice(device);
             if(begin) cudaEventDestroy(begin);
-            if(reconstructed) cudaEventDestroy(reconstructed);
             if(done) cudaEventDestroy(done);
             if(stream) cudaStreamDestroy(stream);
             cudaSetDevice(previous);
         }
-        stream=nullptr;begin=nullptr;reconstructed=nullptr;done=nullptr;device=-1;
+        stream=nullptr;begin=nullptr;done=nullptr;device=-1;
     }
     ~CompressionOverlap(){release();}
     void ensure() {
         int current=-1;check_pwe_cuda(cudaGetDevice(&current));
-        if(current==device && stream && begin && reconstructed && done) return;
+        if(current==device && stream && begin && done) return;
         release();device=current;
         check_pwe_cuda(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         check_pwe_cuda(cudaEventCreate(&begin));
-        check_pwe_cuda(cudaEventCreate(&reconstructed));
         check_pwe_cuda(cudaEventCreate(&done));
     }
 };
 static thread_local CompressionOverlap compression_overlap;
-
-// Compression-only selection. Synthesis is always taken from the archive on
-// decode, so an environment change cannot silently change repair arithmetic.
-static unsigned halo3d_mode() {
-    const char* value=std::getenv("WALTZ_HALO3D");
-    // Default uses all-level lifting. Compact CUDA presets can use short plane-Z.
-    // Explicit old modes remain available only for diagnostic ablations.
-    if(value==nullptr || std::strcmp(value,"auto")==0 || std::strcmp(value,"all")==0 || std::strcmp(value,"both")==0)
-        return 7U;
-    if(std::strcmp(value,"0")==0) return 0U;
-    if(std::strcmp(value,"forward")==0) return 1U;
-    if(std::strcmp(value,"inverse")==0) return 2U;
-    throw std::invalid_argument("Waltz: invalid WALTZ_HALO3D mode");
-}
-
-template<class T>
-static bool fused_plane_z_eligible(dim3 dims, int levels_xy, int levels_z, bool dyadic, bool all_levels) {
-    if constexpr(std::is_same_v<T,float>) {
-        return all_levels && !dyadic && levels_xy>0 && levels_z>=2 &&
-            dims.z>16 && dims.z<=128 && (dims.x&3U)==0 && uint64_t(dims.x)*dims.y>=64 &&
-            CDF97::dwt_wide_z_supported();
-    }
-    return false;
-}
 
 template <typename T>
 static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic,
@@ -210,10 +182,8 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
                      uint32_t pwe_count, const uint32_t* pwe_index, const T* pwe_error,
                      uint32_t qout_count, const uint32_t* quant_index,
                      const int32_t* quant_value, double repair_step, cudaStream_t stream,
-                     bool halo_inverse, bool all_levels, bool ordered, float& pack_ms) {
+                     float& pack_ms) {
     WaltzBlobHeader hdr{};
-    const auto synthesis = all_levels ? Synthesis::HaloAllLevels :
-        halo_inverse ? Synthesis::HaloLifting3D : Synthesis::Convolution;
     hdr.reorder_bz = static_cast<uint8_t>(reorder_bz);
     hdr.levels_xy = levels_xy;
     hdr.levels_z = levels_z;
@@ -253,7 +223,7 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
             check_pwe_cuda(cudaEventRecord(compression_overlap.done,stream));
         }
     }
-    if(ordered && qout_count>1) {
+    if(qout_count>1) {
         const size_t span=blob_align(size_t(qout_count)*4);
         auto* q=reinterpret_cast<uint8_t*>(quant_scratch.reserve(2*span));
         check_pwe_cuda(native_repairs::write_pairs(quant_index,quant_value,qout_count,element_count,
@@ -261,7 +231,7 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
         quant_index=reinterpret_cast<const unsigned*>(q);
         quant_value=reinterpret_cast<const int*>(q+span);
     }
-    hdr.flags=WaltzBlobHeader::pack_flags(use_dyadic,sizeof(T),PweEncoding::Native,synthesis);
+    hdr.flags=WaltzBlobHeader::pack_flags(use_dyadic,sizeof(T),PweEncoding::Native);
     const unsigned wzp_blocks=std::max(1u,unsigned((mag_bytes+4095)/4096));
     const ArchiveSources sources{static_cast<const unsigned char*>(lossless::wzp_encoded_buf()),slots,
         pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>,repair_step};
@@ -351,36 +321,13 @@ void calculate_dwt_levels(dim3 data_dims, uint8_t& levels_xy, uint8_t& levels_z)
     levels_z = calculate_dwt_levels_1d(data_dims.z);
 }
 
-// Conservatively map forward flat-column tiles to inverse row tiles. Only the
-// high band is proven here: the low band remains marked possibly nonzero.
-static __global__ void map_z_high_flags(const uint32_t* producer, uint32_t* inverse,
-    uint32_t nx, uint32_t ny, uint32_t producer_columns, uint32_t inverse_columns) {
-    const uint32_t nx_tiles = (nx + inverse_columns - 1U) / inverse_columns;
-    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= nx_tiles * ny)
-        return;
-    const uint32_t y = t / nx_tiles;
-    const uint32_t x0 = (t - y * nx_tiles) * inverse_columns;
-    const uint32_t columns = min(inverse_columns, nx - x0);
-    const size_t begin = static_cast<size_t>(y) * nx + x0;
-    const uint32_t first = static_cast<uint32_t>(begin / producer_columns);
-    const uint32_t last = static_cast<uint32_t>((begin + columns - 1U) / producer_columns);
-    uint32_t high_nonzero = 0U;
-    for (uint32_t tile = first; tile <= last; ++tile)
-        high_nonzero |= producer[tile];
-    inverse[t] = high_nonzero ? 3U : 1U;
-}
-
 template <typename T>
 static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& config,
-                            const char* cmpPath, void* stream, bool plane) {
+                            void* stream) {
     dim3 data_dims(config.dimx, config.dimy, config.dimz);
     uint32_t datasize = config.num;
     double real_error = config.absErrorBound;
     double quantity = 1.5 * real_error;
-    const unsigned requested_halo = plane ? 7U : halo3d_mode();
-    const bool all_levels=(requested_halo&4U)!=0;
-    const bool ordered=all_levels;
     if (!config.dimx || !config.dimy || !config.dimz || config.dimx>UINT32_MAX/2U ||
         config.dimy>(UINT32_MAX/2U)/config.dimx ||
         config.dimz>(UINT32_MAX/2U)/(config.dimx*config.dimy) ||
@@ -410,7 +357,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     }
     if (!(real_error>0) || !std::isfinite(quantity) || !(T(quantity)>0) ||
         !std::isfinite(T(quantity)) || !std::isfinite(T(1.0/quantity)) ||
-        (ordered && std::fegetround()!=FE_TONEAREST))
+        std::fegetround()!=FE_TONEAREST)
         throw std::invalid_argument("Waltz: invalid bound or rounding mode");
 
     const cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
@@ -422,54 +369,8 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     // SPERR's dimension-only rule: equal levels use dyadic, otherwise XY+Z.
     // Both level counts are capped at 5, covering SPERR's >=5 exception too.
     const bool use_dyadic = levels_xy == levels_z;
-    // The canonical CPU/CUDA/HIP encoder profile requires native residuals
-    // (scale 0) and bit-identical all-level lifting, not CUDA-only convolution.
-    constexpr bool fused_plane_z=false;
-    const uint8_t dyadic_level = std::min(levels_xy, levels_z);
-    const bool halo_eligible = !all_levels && use_dyadic && dyadic_level>0 &&
-        data_dims.x>=2U && data_dims.y>=2U && data_dims.z>=2U &&
-        WALTZ::gpu_config().properties.sharedMemPerBlockOptin>=65536U;
-    const bool halo_forward = halo_eligible && (requested_halo & 1U);
-    const bool halo_inverse = halo_eligible && (requested_halo & 2U);
-    if(halo_inverse) check_pwe_cuda(CDF97::configure_halo3d_inverse<T>());
-    if(all_levels && use_dyadic && dyadic_level && WALTZ::gpu_config().properties.sharedMemPerBlockOptin<65536U)
-        throw std::runtime_error("Waltz: all-level halo requires 64 KiB opt-in shared memory");
-
-    if (!all_levels && !use_dyadic && levels_z > 0 &&
-        data_dims.z > CDF97::DWT_Z_STATIC_BYTES / (2U * sizeof(T)))
-        throw std::invalid_argument("Waltz: plane Z column exceeds the 45 KiB static shared-memory capacity");
-
-    const uint32_t reorder_bz = WALTZ::lossless::select_block_zband(data_dims, levels_z, use_dyadic != 0U);
+    const uint32_t reorder_bz = WALTZ::lossless::select_block_zband(data_dims, levels_z, use_dyadic);
     const uint32_t rank_shapes = (data_dims.x % 16U || data_dims.y % 16U || data_dims.z % reorder_bz) ? 8U : 1U;
-
-    if(!all_levels || fused_plane_z) CDF97::dwt3d_prealloc<T>();
-    if ((!all_levels || fused_plane_z) && CDF97::idwt3d_prealloc<T>(data_dims, use_dyadic != 0U, false, cuda_stream) != cudaSuccess)
-        throw std::runtime_error("Waltz: cannot configure IDWT workspace");
-
-    uint32_t* forward_high_flags = nullptr;
-    uint32_t* inverse_high_flags = nullptr;
-    uint32_t forward_columns = 0U, inverse_columns = 0U, inverse_tiles = 0U;
-    if constexpr (std::is_same_v<T, double>) {
-        // The exact low-only synthesis path requires aligned double2 columns.
-        // Keep both the forward and inverse shared/global dispatch unchanged.
-        if (!all_levels && !halo_forward && !halo_inverse && use_dyadic && levels_z > 0 && (data_dims.x & 1U) == 0U &&
-            static_cast<size_t>(data_dims.z) * 16U <= WALTZ::IDWT_SHARED_BYTES / sizeof(T)) {
-            const uint32_t columns = data_dims.x * data_dims.y;
-            forward_columns = std::min(static_cast<uint32_t>(32768U / sizeof(T) / data_dims.z), columns);
-            if (forward_columns >= 2U)
-                forward_columns &= ~1U;
-            const uint32_t forward_tiles = (columns + forward_columns - 1U) / forward_columns;
-            const uint32_t sm_count = WALTZ::gpu_config().properties.multiProcessorCount;
-            if (forward_tiles > 2U * sm_count) {
-                inverse_columns = (CDF97::idwt_z_shared_bytes<T>() / sizeof(T) / data_dims.z) & ~1U;
-                inverse_tiles = ((data_dims.x + inverse_columns - 1U) / inverse_columns) * data_dims.y;
-                static thread_local CompressionWorkspace high_flag_storage;
-                forward_high_flags = reinterpret_cast<uint32_t*>(high_flag_storage.reserve(
-                    (static_cast<size_t>(forward_tiles) + inverse_tiles) * sizeof(uint32_t)));
-                inverse_high_flags = forward_high_flags + forward_tiles;
-            }
-        }
-    }
 
     T* d_data = nullptr;
     T* tmp_data = nullptr;
@@ -496,7 +397,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     // cudaMalloc's 256-byte alignment for every typed/vectorized view.
     const size_t scratch_sizes[] = {
         size_t(rank_shapes) * 16U * 16U * reorder_bz * sizeof(uint16_t),
-        bytes, bytes, use_dyadic && !all_levels ? 0U : bytes, mag_bytes, sb_bytes,
+        bytes, bytes, bytes, mag_bytes, sb_bytes,
         static_cast<size_t>(qout_cap) * (sizeof(uint32_t) + sizeof(int32_t)),
         static_cast<size_t>(pout_cap) * (sizeof(T) + sizeof(uint32_t)),
         3U * sizeof(unsigned int),
@@ -515,7 +416,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     d_tb = static_cast<uint16_t*>(buffers[0]);
     d_data = static_cast<T*>(buffers[1]);
     tmp_data = static_cast<T*>(buffers[2]);
-    d_q = use_dyadic && !all_levels ? d_data : static_cast<T*>(buffers[3]);
+    d_q = static_cast<T*>(buffers[3]);
     d_q_abs = static_cast<uint16_t*>(buffers[4]);
     d_q_sign = static_cast<uint32_t*>(buffers[5]);
     d_qoi = static_cast<uint32_t*>(buffers[6]);
@@ -547,34 +448,20 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     cudaMemsetAsync(d_qoc, 0, sizeof(unsigned int), cuda_stream);
     cudaMemsetAsync(packed_counter,0,sizeof(unsigned int),cuda_stream);
 
-    CDF97::set_quant_params<T>(d_q_abs, d_q_sign, reinterpret_cast<T*>(d_q), d_tb,
-        data_dims, reorder_bz, quantity, d_qoi, d_qov, d_qoc, qout_cap, cuda_stream);
+    check_pwe_cuda(CDF97::set_quant_params<T>(d_q_abs, d_q_sign, d_q, d_tb,
+        data_dims, reorder_bz, quantity, d_qoi, d_qov, d_qoc, qout_cap, cuda_stream));
     double gpu_predict_ms;
     size_t blob_bytes = 0; // assembled compressed-cmpdata size (returned)
     GPUTimer& timer = timers[1];
     timer.start(stream);
-    if(all_levels) {
-        // The regular Morton emitter replaces Z division/modulo with bit
-        // operations. Full bricks alone are insufficient: BZ must be a power
-        // of two (e.g. 192^3 selects BZ=6 despite having no edge bricks).
-        const bool regular=reorder_bz && (reorder_bz&(reorder_bz-1U))==0 &&
-            (data_dims.x&15U)==0 && (data_dims.y&15U)==0 && data_dims.z%reorder_bz==0;
-        if(regular) allhalo::forward<T,true,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,cuda_stream,fused_plane_z);
-        else allhalo::forward<T,false,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,cuda_stream,fused_plane_z);
-        check_pwe_cuda(cudaGetLastError());
-    } else if (use_dyadic) {
-        CDF97::d_reset<<<1, 1, 0, cuda_stream>>>();
-        CDF97::dwt3d_xy_halo_z<T>(d_data, tmp_data, data_dims, dyadic_level, reorder_bz,
-            cuda_stream, d_oridata, forward_high_flags, halo_forward);
-    } else {
-        CDF97::d_reset<<<1, 1, 0, cuda_stream>>>();
-        CDF97::dwt3d_plane_xy_halo_z<T>(
-            d_data, tmp_data, data_dims, levels_xy, levels_z, d_oridata, reorder_bz, cuda_stream);
-    }
-    if (forward_high_flags != nullptr)
-        map_z_high_flags<<<(inverse_tiles + 255U) / 256U, 256, 0, cuda_stream>>>(
-            forward_high_flags, inverse_high_flags, data_dims.x, data_dims.y,
-            forward_columns, inverse_columns);
+    // The regular Morton emitter replaces Z division/modulo with bit
+    // operations. Full bricks alone are insufficient: BZ must be a power
+    // of two (e.g. 192^3 selects BZ=6 despite having no edge bricks).
+    const bool regular=(reorder_bz&(reorder_bz-1U))==0 &&
+        (data_dims.x&15U)==0 && (data_dims.y&15U)==0 && data_dims.z%reorder_bz==0;
+    if(regular) allhalo::forward<T,true,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,cuda_stream);
+    else allhalo::forward<T,false,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,cuda_stream);
+    check_pwe_cuda(cudaGetLastError());
     timer.record_stop(stream);
 
     // Error-bounded compression: lossless magnitude/sign runs on the main
@@ -591,23 +478,10 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     cudaStreamWaitEvent(cuda_stream1, timer.end, 0);
     cudaMemsetAsync(d_cnt, 0, sizeof(unsigned int), cuda_stream1);
     cudaEventRecord(overlap_begin, cuda_stream1);
-    if(ordered) {
-        // Native repairs do not use the compact-payload counter. Check the
-        // reconstructed value here; never decompress the completed archive.
-        allhalo::inverse_layout<allhalo::CoefficientLayout::Compression>(d_q,d_data,tmp_data,data_dims,levels_xy,levels_z,use_dyadic,
-            native_repairs::Emit<T>{d_oridata,real_error,T(real_error),d_cnt,d_poi,d_poe,pout_cap,packed_counter},
-            cuda_stream1);
-        check_pwe_cuda(cudaGetLastError());
-    } else if (use_dyadic) {
-        check_pwe_cuda(CDF97::idwt3d_xy_halo_z<T>(d_q, tmp_data, data_dims, dyadic_level,
-            d_oridata, real_error, d_cnt, d_poi, d_poe, pout_cap, cuda_stream1, inverse_high_flags, halo_inverse));
-    } else {
-        // Supported plane inputs have levels_z >= 1; PWE is fused into Z synthesis.
-        CDF97::idwt3d_plane_xy_halo_z<T>(
-            d_q, tmp_data, data_dims, levels_xy, levels_z, d_oridata,
-            real_error, d_cnt, d_poi, d_poe, pout_cap, false, cuda_stream1);
-    }
-    cudaEventRecord(compression_overlap.reconstructed,cuda_stream1);
+    allhalo::inverse_layout<allhalo::CoefficientLayout::Compression>(d_q,d_data,tmp_data,data_dims,levels_xy,levels_z,use_dyadic,
+        native_repairs::Emit<T>{d_oridata,real_error,T(real_error),d_cnt,d_poi,d_poe,pout_cap,packed_counter},
+        cuda_stream1);
+    check_pwe_cuda(cudaGetLastError());
     cudaEventRecord(overlap_done, cuda_stream1);
 
     // WZP packs magnitude and sign together in independently decodable groups.
@@ -617,30 +491,28 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     check_pwe_cuda(cudaMemcpyAsync(g_host_outlier_counts,d_cnt,3U*sizeof(unsigned int),cudaMemcpyDeviceToHost,cuda_stream));
     check_pwe_cuda(cudaStreamSynchronize(cuda_stream));
     float overlap_ms = 0.0f;
-    cudaEventElapsedTime(&overlap_ms, overlap_begin, compression_overlap.reconstructed);
+    cudaEventElapsedTime(&overlap_ms, overlap_begin, overlap_done);
     const double t_idwt = overlap_ms;
     float pack_ms=0.0f;
-    const unsigned int no = g_host_outlier_counts[0];
-    const unsigned int nqo = g_host_outlier_counts[1];
-    if (ordered && no > pout_cap)
-        throw std::runtime_error("Waltz: PWE repair count " + std::to_string(no) +
+    const uint32_t pwe_count = g_host_outlier_counts[0];
+    const uint32_t qout_count = g_host_outlier_counts[1];
+    if (pwe_count > pout_cap)
+        throw std::runtime_error("Waltz: PWE repair count " + std::to_string(pwe_count) +
                                  " exceeds capacity " + std::to_string(pout_cap));
-    if (ordered && nqo > qout_cap)
-        throw std::runtime_error("Waltz: quantization outlier count " + std::to_string(nqo) +
+    if (qout_count > qout_cap)
+        throw std::runtime_error("Waltz: quantization outlier count " + std::to_string(qout_count) +
                                  " exceeds capacity " + std::to_string(qout_cap));
-    if (ordered && g_host_outlier_counts[2])
+    if (g_host_outlier_counts[2])
         throw std::runtime_error("Waltz: nonfinite coefficient or unrepresentable pointwise repair");
     // The contiguous result-count copy above is a synchronization point.
     // Querying the already-complete events here preserves the
     // per-stage kernel timings without inserting bubbles between
     // dependent stages in the actual cE2E path.
     gpu_predict_ms = timer.elapsed_ready();
-    const uint32_t pwe_count = min(no, pout_cap);
-    const uint32_t qout_count = min(nqo, qout_cap);
     // ---- assemble the compressed blob into d_cmpData (header + sections) ----
     blob_bytes = Waltz_gather<T>(d_cmpData, datasize, use_dyadic, reorder_bz, levels_xy, levels_z, quantity,
         static_cast<size_t>(magc), pwe_count, d_poi, d_poe, qout_count, d_qoi, d_qov,
-        repair_step,cuda_stream,halo_inverse,all_levels,ordered,pack_ms);
+        repair_step,cuda_stream,pack_ms);
 
     Waltz_print_compression<T>(bytes,
         {build_rank ? block_rank_timer.elapsed_ready() : 0.0, gpu_predict_ms, t_quant, t_mag, t_idwt, double(pack_ms)},
@@ -652,7 +524,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
 
 template <typename T>
 static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config& config,
-                              void* stream, bool plane) {
+                              void* stream) {
     if (!d_cmpData || !d_decData)
         throw std::invalid_argument("Waltz: null decode buffer");
     const cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
@@ -677,8 +549,6 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         check_pwe_cuda(cudaStreamSynchronize(cuda_stream));
         return size_t(N)*sizeof(T);
     }
-    const bool fused_plane_z=(hdr.flags&WaltzBlobHeader::CudaFusedPlaneZ)!=0;
-    hdr.flags &= ~WaltzBlobHeader::CudaFusedPlaneZ;
     if (!WaltzBlobHeader::valid_flags(hdr.flags) || hdr.element_bytes() != sizeof(T) ||
         hdr.n_pwe > N || hdr.n_qo > N)
         throw std::runtime_error("invalid Waltz archive header");
@@ -690,29 +560,13 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     } else if (hdr.pwe_bytes != size_t(hdr.n_pwe) * sizeof(T))
         throw std::runtime_error("invalid Waltz native PWE section");
     const bool dec_use_dyadic = hdr.use_dyadic();
-    const bool all_levels=hdr.synthesis()==Synthesis::HaloAllLevels;
-    const bool halo_inverse = hdr.synthesis() == Synthesis::HaloLifting3D;
-    if(all_levels && (hdr.levels_xy>CDF97_MAX_LEVELS || hdr.levels_z>CDF97_MAX_LEVELS ||
-        (dec_use_dyadic && hdr.levels_xy!=hdr.levels_z)))
-        throw std::runtime_error("Waltz: invalid all-level halo metadata");
-    if (plane && (!all_levels || fused_plane_z || hdr.levels_z || hdr.reorder_bz != 1 ||
-                  hdr.levels_xy != calculate_dwt_levels_1d(std::min(dims.x, dims.y)) ||
-                  dec_use_dyadic != (hdr.levels_xy == 0)))
-        throw std::runtime_error("Waltz: invalid 2D synthesis metadata");
-    if(fused_plane_z) {
-        uint8_t expected_xy,expected_z;
-        calculate_dwt_levels(dims,expected_xy,expected_z);
-        if(hdr.levels_xy!=expected_xy || hdr.levels_z!=expected_z || expected_xy==expected_z ||
-           !fused_plane_z_eligible<T>(dims,expected_xy,expected_z,dec_use_dyadic,all_levels))
-            throw std::runtime_error("Waltz: invalid short plane-Z metadata or unsupported GPU");
-    }
-    if(halo_inverse && (!dec_use_dyadic ||
-        !hdr.levels_xy || !hdr.levels_z || dims.x<2U || dims.y<2U || dims.z<2U))
-        throw std::runtime_error("Waltz: invalid halo synthesis metadata");
-    if(halo_inverse) check_pwe_cuda(CDF97::configure_halo3d_inverse<T>());
+    uint8_t expected_xy, expected_z;
+    calculate_dwt_levels(dims, expected_xy, expected_z);
     const uint32_t dec_quant_bz = hdr.reorder_bz;
-    if (dec_quant_bz < 1U || dec_quant_bz > 32U)
-        throw std::runtime_error("invalid Waltz reorder z-band");
+    if (hdr.levels_xy != expected_xy || hdr.levels_z != expected_z ||
+        dec_use_dyadic != (expected_xy == expected_z) ||
+        dec_quant_bz != lossless::select_block_zband(dims, expected_z, dec_use_dyadic))
+        throw std::runtime_error("Waltz: archive metadata does not match the shape");
     const BlobView sections = Waltz_scatter<T>(d_cmpData, hdr);
 
     const bool full_reorder_bricks = dims.x % 16U == 0U && dims.y % 16U == 0U &&
@@ -742,42 +596,15 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
             offsets.dims.x != dims.x || offsets.dims.y != dims.y || offsets.dims.z != dims.z;
     }
 
-    if ((!all_levels || fused_plane_z) &&
-        CDF97::idwt3d_prealloc<T>(dims, dec_use_dyadic, !all_levels, cuda_stream) != cudaSuccess)
-        throw std::runtime_error("Waltz: cannot configure IDWT workspace");
     static thread_local GPUTimerCache<4> timer_cache;
     GPUTimer* const timers = timer_cache.get();
     GPUTimer& block_offset_timer = timers[0];
     GPUTimer& unquant_timer = timers[1];
     GPUTimer& idwt_timer = timers[2];
     GPUTimer& pwe_timer = timers[3];
-    // All-level synthesis keeps coefficients and coarse work separate from
-    // the caller output. The explicit finest-only diagnostic retains its
-    // previous IDWT workspace. Neither path permits in-place halo races.
-    static thread_local CompressionWorkspace all_decode_storage;
-    const size_t native_bytes=size_t(N)*sizeof(T);
-    T* all_scratch=nullptr;
-    if(all_levels)all_scratch=reinterpret_cast<T*>(all_decode_storage.reserve(2*native_bytes));
-    T* const d_coeff=all_levels ? all_scratch : halo_inverse ? static_cast<T*>(WALTZ::IDWTConfig<T>::tmp) : d_decData;
-
-    // A few bytes per XY brick summarize only this decode's nonzero chunks.
-    // WZP's metadata prepass overwrites every flag inside the measured API.
-    static thread_local CompressionWorkspace zero_column_storage;
-    uint32_t* xy_nonzero = nullptr;
-    uint32_t zero_columns = 0U;
-    if (!all_levels && !halo_inverse && dec_use_dyadic && static_cast<size_t>(dims.z) * 16U <=
-            WALTZ::IDWT_SHARED_BYTES / sizeof(T)) {
-        zero_columns = CDF97::idwt_z_shared_bytes<T>() / sizeof(T) / dims.z;
-        constexpr uint32_t align_mask = std::is_same_v<T, float> ? 3U : 1U;
-        if ((dims.x & align_mask) == 0U && zero_columns > align_mask)
-            zero_columns &= ~align_mask;
-        const size_t tiles = static_cast<size_t>((dims.x + zero_columns - 1U) / zero_columns) * dims.y;
-        // A workload-size heuristic avoids a metadata launch for very short
-        // passes. Two SM waves is not a proven break-even threshold.
-        const size_t sm_count = WALTZ::gpu_config().properties.multiProcessorCount;
-        if (tiles > 2U * sm_count)
-            xy_nonzero = reinterpret_cast<uint32_t*>(zero_column_storage.reserve(tiles * sizeof(uint32_t)));
-    }
+    // The two coefficient buffers stay separate from the caller's output.
+    static thread_local CompressionWorkspace decode_storage;
+    T* const d_coeff = reinterpret_cast<T*>(decode_storage.reserve(2 * size_t(N) * sizeof(T)));
 
     if (build_offsets) {
         block_offset_timer.start(stream);
@@ -788,18 +615,18 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         offsets.bz = dec_quant_bz;
         offsets.device = current_device;
     }
-    const bool routed=all_levels && dec_use_dyadic && hdr.levels_xy>1;
+    const bool routed=dec_use_dyadic && hdr.levels_xy>1;
     if(routed) {
         lossless::wzp_decode_dyadic(sections.magnitude, N, d_coeff, d_tb,
             static_cast<T>(hdr.q),dims,dec_quant_bz,cuda_stream);
     } else if constexpr (std::is_same_v<T, float>) {
         WALTZ::lossless::wzp_decode_reordered_float(sections.magnitude,
             N, d_coeff, d_tb, static_cast<float>(hdr.q), dims,
-            dec_quant_bz, nullptr, cuda_stream, xy_nonzero, zero_columns);
+            dec_quant_bz, nullptr, cuda_stream);
     } else if constexpr (std::is_same_v<T, double>) {
         WALTZ::lossless::wzp_decode_reordered_double(
             sections.magnitude, N, d_coeff, d_tb,
-            hdr.q, dims, dec_quant_bz, nullptr, cuda_stream, xy_nonzero, zero_columns);
+            hdr.q, dims, dec_quant_bz, nullptr, cuda_stream);
     }
     if (hdr.n_qo) {
         unquant_timer.start(stream); // Only quantization-outlier patches remain separate.
@@ -808,27 +635,16 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         const auto* values = reinterpret_cast<const int32_t*>(sections.quant_value);
         if (routed)
             apply_q_outliers<T,true><<<gb2,tb2,0,cuda_stream>>>(d_coeff, indices, values,
-                hdr.n_qo, hdr.q, all_scratch+N, dims);
+                hdr.n_qo, hdr.q, d_coeff+N, dims);
         else
             apply_q_outliers<T><<<gb2,tb2,0,cuda_stream>>>(d_coeff, indices, values, hdr.n_qo, hdr.q);
         unquant_timer.record_stop(stream);
     }
-    idwt_timer.start(stream); // 5) IDWT (in place)
-    if(all_levels) {
-        allhalo::inverse_layout<allhalo::CoefficientLayout::Decode>(
-            d_coeff,all_scratch+N,d_decData,dims,hdr.levels_xy,hdr.levels_z,dec_use_dyadic,
-            allhalo::Store<T>{d_decData},cuda_stream,fused_plane_z);
-        check_pwe_cuda(cudaGetLastError());
-    } else if (dec_use_dyadic) {
-        const int level = std::min(hdr.levels_xy, hdr.levels_z);
-        check_pwe_cuda(CDF97::idwt3d_xy_halo_z<T>(
-            d_coeff, halo_inverse ? d_decData : static_cast<T*>(WALTZ::IDWTConfig<T>::tmp), dims, level,
-            nullptr, 0.0, nullptr, nullptr, nullptr, 0, cuda_stream, xy_nonzero, halo_inverse));
-    } else {
-        CDF97::idwt3d_plane_xy_halo_z<T>(
-            d_decData, nullptr, dims, hdr.levels_xy, hdr.levels_z,
-            nullptr, 0.0, nullptr, nullptr, nullptr, 0, false, cuda_stream);
-    }
+    idwt_timer.start(stream);
+    allhalo::inverse_layout<allhalo::CoefficientLayout::Decode>(
+        d_coeff,d_coeff+N,d_decData,dims,hdr.levels_xy,hdr.levels_z,dec_use_dyadic,
+        allhalo::Store<T>{d_decData},cuda_stream);
+    check_pwe_cuda(cudaGetLastError());
     idwt_timer.record_stop(stream);
     pwe_timer.start(stream); // 6) PWE outlier corrections
     if (hdr.n_pwe) {
@@ -878,17 +694,17 @@ static void check_plane(const Config& config) {
 }
 
 template <typename T, int NDIMS>
-size_t d_WALTZ_compress(T* input, char* archive, const Config& config, const char* path, void* stream) {
+size_t d_WALTZ_compress(T* input, char* archive, const Config& config, const char*, void* stream) {
     static_assert(NDIMS == 2 || NDIMS == 3);
     if constexpr (NDIMS == 2) check_plane<T>(config);
-    return compress_impl(input, archive, config, path, stream, NDIMS == 2);
+    return compress_impl(input, archive, config, stream);
 }
 
 template <typename T, int NDIMS>
 size_t d_WALTZ_decompress(char* archive, T* output, const Config& config, const char* path, void* stream) {
     static_assert(NDIMS == 2 || NDIMS == 3);
     if constexpr (NDIMS == 2) check_plane<T>(config);
-    const size_t bytes = decompress_impl(archive, output, config, stream, NDIMS == 2);
+    const size_t bytes = decompress_impl(archive, output, config, stream);
     if (path) { // Optional dump applies to constant and transformed fields alike.
         std::unique_ptr<T[]> host(new T[config.num]);
         check_pwe_cuda(cudaMemcpy(host.get(), output, bytes, cudaMemcpyDeviceToHost));

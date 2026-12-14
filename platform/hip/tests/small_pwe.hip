@@ -10,7 +10,7 @@ static void check(hipError_t e){if(e!=hipSuccess)throw std::runtime_error(hipGet
 template<class T> struct Device {
     T* p{};
     explicit Device(size_t n){check(hipMalloc(&p,n*sizeof(T)));}
-    ~Device(){hipFree(p);}
+    ~Device(){(void)hipFree(p);}
 };
 template<class T> void test(unsigned n,unsigned pattern) {
     const unsigned ng=pw::groups(n), volume=n*9+1;

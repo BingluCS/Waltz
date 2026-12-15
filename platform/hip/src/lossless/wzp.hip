@@ -1,5 +1,5 @@
-#include "utils/HipError.hpp"
 #include "utils/wave.hpp"
+#include "utils/HipError.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -17,12 +17,6 @@ static const int TPB = 512;
 #define WS 32
 #endif
 
-#include "include/macros.h"
-#include "include/max_scan.h"
-#include "include/prefix_sum.h"
-#include "include/sum_reduction.h"
-#include "components/d_BIT_2.h"
-#include "components/d_RZE_1.h"
 #include "lossless/wzp.hpp"
 #include "utils/Config.hpp"
 
@@ -33,11 +27,7 @@ constexpr uint32_t ELEMS_PER_CHUNK = CS / sizeof(uint16_t);
 constexpr uint32_t GROUP_CHUNKS = 16;
 constexpr uint32_t SIGN_SLOT_BYTES = ELEMS_PER_CHUNK / 8;
 constexpr uint32_t ITEMS_PER_THREAD = (ELEMS_PER_CHUNK + TPB - 1u) / TPB;
-// BIT_2 never touches its temp argument.  Byte-RZE needs 2340 bitmap bytes
-// after a 132-byte scan prefix, while the signed path needs only 1536 bytes.
-// The old kernels nevertheless reserved a third full 16-KiB chunk.  Keeping a
-// compact 3-KiB scratch leaves the byte stream unchanged and permits four
-// resident CTAs per SM once register pressure is capped below.
+#include "bitplanes.cuh"
 constexpr uint32_t TEMP_BYTES = 3u * 1024u;
 constexpr uint32_t STORAGE_BYTES = 2u * CS + TEMP_BYTES;
 
@@ -53,7 +43,7 @@ __global__ void reset_counter_kernel() {
     }
 }
 
-// LC-style decoupled lookback, at WZP group granularity. A single atomic
+// Decoupled lookback, at WZP group granularity. A single atomic
 // descriptor publishes both tag and value (including zero-length groups).
 // Dynamic chunk tickets are issued by running CTAs in increasing order:
 // before group g can finish, every predecessor chunk has a running producer
@@ -252,9 +242,6 @@ __device__ __forceinline__ size_t reordered_warp_index(
     return reordered_natural_index(warp_pos + lane, nx, ny, nz, block_z, table);
 }
 
-// Dynamic scheduling is essential because RZE work varies substantially across
-// a field. Compact the negative bits while raw magnitudes are already
-// in shared memory, so there is no second magnitude read or global sign scan.
 __global__
 __launch_bounds__(TPB)
 void encode_kernel(const byte* __restrict__ input,
@@ -263,11 +250,11 @@ void encode_kernel(const byte* __restrict__ input,
     byte* __restrict__ cmpdata, unsigned int* __restrict__ group_done,
     unsigned long long* __restrict__ group_carry, uint32_t* payload_bytes) {
     const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0U);
-    __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
-    constexpr int counter_slot = STORAGE_BYTES / sizeof(long long) - 2 - WS;
+    __shared__ __align__(16) long long storage[(CS + TEMP_BYTES) / sizeof(long long)];
+    constexpr int counter_slot = (CS + TEMP_BYTES) / sizeof(long long) - 2 - WS;
     byte* const raw = reinterpret_cast<byte*>(storage);
-    byte* const transformed = raw + CS;
-    byte* const temp = transformed + CS;
+    byte* const transformed = raw;
+    byte* const temp = raw + CS;
 
     __shared__ uint32_t block_nnz;
     __shared__ bool pack_ready;
@@ -307,6 +294,7 @@ void encode_kernel(const byte* __restrict__ input,
                 any |= value;
             }
         }
+        if(raw_bytes<CS)for(U i=raw_bytes+threadIdx.x;i<CS;i+=TPB)raw[i]=0;
         const bool zero = __syncthreads_or(any != 0) == 0;
 
         uint32_t chunk_nnz = 0;
@@ -344,11 +332,7 @@ void encode_kernel(const byte* __restrict__ input,
                     ++local_nnz;
                 }
             }
-            const uint32_t inclusive = block_prefix_sum<uint32_t>(local_nnz, temp);
-            sign_exclusive = inclusive - local_nnz;
-            // The scan's final barrier publishes the last warp's prefix.
-            chunk_nnz = reinterpret_cast<const uint32_t*>(temp)[TPB / WS - 1];
-
+            sign_exclusive=prefix(local_nnz,temp,chunk_nnz);
             if (local_negative != 0) {
                 const uint32_t word = static_cast<uint32_t>(sign_exclusive) >> 5u;
                 const uint32_t shift = static_cast<uint32_t>(sign_exclusive) & 31u;
@@ -358,9 +342,8 @@ void encode_kernel(const byte* __restrict__ input,
             }
             __syncthreads();
             const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
-            const byte* sign_stage_bytes = reinterpret_cast<const byte*>(sign_stage);
-            for (uint32_t i = threadIdx.x; i < sign_bytes; i += blockDim.x)
-                chunk_sign_slot[i] = sign_stage_bytes[i];
+            if (threadIdx.x*4 < sign_bytes)
+                ((U*)chunk_sign_slot)[threadIdx.x] = sign_stage[threadIdx.x];
             if (threadIdx.x == 0)
                 block_nnz += chunk_nnz;
             __syncthreads();
@@ -370,24 +353,17 @@ void encode_kernel(const byte* __restrict__ input,
         const byte* encoded = raw;
         bool stored_raw = false;
         if (!zero) {
-            int compressed_bytes = static_cast<int>(raw_bytes);
-            d_BIT_2(compressed_bytes, raw, transformed, temp);
-            __syncthreads();
-            const bool good = d_RZE_1(compressed_bytes, transformed, raw, temp);
-            __syncthreads();
-            if (!good || compressed_bytes >= static_cast<int>(raw_bytes)) {
-                stored_bytes = raw_bytes;
-                encoded = input + base;
-                stored_raw = true;
-            } else {
-                stored_bytes = static_cast<uint32_t>(compressed_bytes - 2);
+            stored_bytes=pack_planes(raw,transformed,temp);
+            if(stored_bytes>=raw_bytes||stored_bytes>=16383){
+                stored_raw=true; stored_bytes=raw_bytes; encoded=input+base;
             }
         }
-
-
         byte* const destination = slots + static_cast<size_t>(chunk) * CS;
-        for (uint32_t i = threadIdx.x; i < stored_bytes; i += blockDim.x)
-            destination[i] = encoded[i];
+        if(!stored_raw){
+            for(U i=threadIdx.x;i<stored_bytes/4;i+=512)((U*)destination)[i]=((const U*)encoded)[i];
+            if((stored_bytes&3) && threadIdx.x<4)
+                destination[(stored_bytes&~3u)+threadIdx.x]=threadIdx.x<(stored_bytes&3)?encoded[(stored_bytes&~3u)+threadIdx.x]:0;
+        }else for(U i=threadIdx.x;i<((stored_bytes+3)&~3u);i+=512)destination[i]=i<stored_bytes?encoded[i]:0;
         if (threadIdx.x == 0) {
             const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
             const uint32_t mag_code = stored_raw ? 0x3fffu : stored_bytes;
@@ -405,7 +381,7 @@ void encode_kernel(const byte* __restrict__ input,
         if (threadIdx.x == 0) {
             const uint32_t group = chunk / GROUP_CHUNKS;
             const uint32_t count = min(GROUP_CHUNKS, chunks - group * GROUP_CHUNKS);
-            
+
             pack_ready = __atomic_fetch_add(group_done+group,1U,__ATOMIC_ACQ_REL) + 1U == count;
 
         }
@@ -473,17 +449,28 @@ void encode_kernel(const byte* __restrict__ input,
                     rec[2 + rank * 3 + lane] = byte(m >> (8 * lane));
                 byte* destination = rec + 2 + 3 * __popc(group_mask) + group_prefix[local];
                 const byte* mag_source = slots + static_cast<size_t>(chunk) * CS;
-                for (uint32_t i = lane; i < mag_bytes; i += 32u)
-                    destination[i] = mag_source[i];
                 const byte* sign_source = sign_slots + static_cast<size_t>(chunk) * SIGN_SLOT_BYTES;
-                for (uint32_t i = lane; i < sign_bytes; i += 32u)
-                    destination[mag_bytes + i] = sign_source[i];
+                #pragma unroll
+                for (U k=0;k<2;k++){
+                    const U count=k?sign_bytes:mag_bytes;
+                    const byte* src=k?sign_source:mag_source;
+                    byte* dst=destination+(k?mag_bytes:0);
+                    U h=min(count,U(-uintptr_t(dst))&3u);
+                    if(lane<h)dst[lane]=src[lane];
+                    U body=(count-h)&~3u;
+                    for(U i=4*lane;i<body;i+=128){
+                        U v=((const U*)src)[i/4];
+                        if(h)v=((v>>(h*8))|(((const U*)src)[i/4+1]<<(32-h*8)));
+                        *(U*)(dst+h+i)=v;
+                    }
+                    if(h+body+lane<count)dst[h+body+lane]=src[h+body+lane];
+                }
             }
             __syncthreads();
             // All publishers for this group have finished. Reuse the counter
             // on the next encode without another per-call memset/launch.
             if (threadIdx.x == 0) {
-                
+
                 __atomic_store_n(group_done+group,0U,__ATOMIC_RELAXED);
             }
         }
@@ -550,10 +537,6 @@ template<bool Zero,class T> __device__ __forceinline__ void store_plane_chunks(
     }
 }
 
-#include "rze_full.cuh"
-
-#include "sign_groups.cuh"
-
 template <int DirectLayout = 0, typename DirectT = float>
 __global__ __launch_bounds__(TPB) void decode_kernel(
     const byte* __restrict__ cmpdata,
@@ -611,11 +594,8 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                 // All predecessors of this chunk are complete.
                 bytes = decode_mag_bytes(m, CS) + decode_sign_bytes(m);
             }
-#if __CUDA_ARCH__ >= 800
-            bytes = __reduce_add_sync(0xffffffffU, bytes);
-#else
             for (int d = 16; d; d >>= 1) bytes += dcu_shfl_xor( bytes, d);
-#endif
+
             if (lane == 0) *shared_begin = bytes;
         }
         __syncthreads();
@@ -758,25 +738,17 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
     const byte* source = payload + chunk_begin;
     for (uint32_t i = threadIdx.x; i < stored_bytes; i += blockDim.x)
         encoded[i] = source[i];
-    const byte* const decoded = encoded;
-    if (stored_bytes < raw_bytes && threadIdx.x == 0) {
-        encoded[stored_bytes] = static_cast<byte>(raw_bytes);
-        encoded[stored_bytes + 1u] = static_cast<byte>(raw_bytes >> 8u);
-    }
     __syncthreads();
-    if (stored_bytes < raw_bytes) {
-        int compressed_bytes = static_cast<int>(stored_bytes + 2u);
-        if (WALTZ_DCU_TUNED && raw_bytes == CS && stored_bytes >= 4) {
-            rze_full(encoded, stored_bytes, expanded, temp);
-            compressed_bytes = CS;
-        } else {
-            d_iRZE_1(compressed_bytes, encoded, expanded, temp);
+    const byte* const decoded = encoded;
+    U support=0;
+    if(stored_bytes < raw_bytes){
+        support=unpack_planes(encoded,expanded,temp);
+    }else{
+        for(U j=0;j<16;j++){
+            U i=16*threadIdx.x+j;
+            support|=U(i<raw_bytes/2&&((H*)encoded)[i])<<j;
         }
-        __syncthreads();
-        d_iBIT_2(compressed_bytes, expanded, encoded, temp);
-        __syncthreads();
     }
-
     if constexpr (DirectLayout == 0) {
         auto* destination64 = reinterpret_cast<uint64_t*>(output + base);
         const auto* decoded64 = reinterpret_cast<const uint64_t*>(decoded);
@@ -788,62 +760,22 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
 
     {
         __syncthreads();
-        // Each warp owns 512 contiguous magnitudes. A block prefix gives the
-        // warp's sign-stream base; ballots then consume 32 adjacent elements
-        // at a time and publish the natural 32-bit sign bitmap.
-        const auto* mag = reinterpret_cast<const uint16_t*>(decoded);
-        const uint32_t elements = raw_bytes / sizeof(uint16_t);
-        const byte* packed_sign = source + stored_bytes;
-#if WALTZ_DCU_TUNED
-        expand_sign_groups(mag, elements, packed_sign, sign_bytes, temp);
-        const auto* sign_words = reinterpret_cast<const uint32_t*>(temp);
-#else
-        const uint32_t lane = threadIdx.x & 31U;
-        const uint32_t warp = threadIdx.x >> 5U;
-        const uint32_t start = warp * (32U * ITEMS_PER_THREAD) + lane;
-        uint32_t nonzero = 0;
-#pragma unroll 4
-        for (uint32_t j = ITEMS_PER_THREAD; j--;) {
-            const unsigned i = start + j * 32u;
-            nonzero = (nonzero << 1) | unsigned(i < elements && mag[i] != 0);
+        const auto* mag=(const H*)decoded;
+        const U elements=raw_bytes/2; [[maybe_unused]] const U lane=threadIdx.x%32;
+        const byte* packed_sign=source+stored_bytes;
+        U nn=__popc(support),total,off=prefix(nn,expanded,total);
+        auto* sign_words=(U*)temp;
+        U bits=0;
+        if(nn){
+            U j=off/8,sh=off%8;
+            U v=packed_sign[j];
+            if(sh+nn>8)v|=U(packed_sign[j+1])<<8;
+            if(sh+nn>16)v|=U(packed_sign[j+2])<<16;
+            v>>=sh;
+            if(support==65535)bits=v&65535;
+            else for(U m=support;m;m&=m-1){if(v&1)bits|=m&-m;v>>=1;}
         }
-        const uint32_t local_nnz = __popc(nonzero);
-        // Only the starting sign rank of each warp is needed by the decoder.
-        // Reuse expanded after magnitude unpack, separately from the sign bitmap.
-        auto* warp_counts = reinterpret_cast<uint32_t*>(expanded);
-#if __CUDA_ARCH__ >= 800
-        const uint32_t warp_nnz = __reduce_add_sync(0xffffffffU, local_nnz);
-#else
-        uint32_t warp_nnz = local_nnz;
-        for (int d = 16; d; d >>= 1) warp_nnz += dcu_shfl_xor( warp_nnz, d);
-#endif
-        if (lane == 0) warp_counts[warp] = warp_nnz;
-        __syncthreads();
-        uint32_t rank = lane < warp ? warp_counts[lane] : 0U;
-#if __CUDA_ARCH__ >= 800
-        rank = __reduce_add_sync(0xffffffffU, rank);
-#else
-        for (int d = 16; d; d >>= 1) rank += dcu_shfl_xor( rank, d);
-#endif
-        auto* const sign_words = reinterpret_cast<uint32_t*>(temp);
-        if (!dcu_any32( nonzero)) {
-            if (lane < ITEMS_PER_THREAD) sign_words[warp * ITEMS_PER_THREAD + lane] = 0;
-        } else {
-#pragma unroll
-            for (uint32_t j = 0; j < ITEMS_PER_THREAD; ++j) {
-                const bool nz = (nonzero >> j) & 1U;
-                const uint32_t nz_mask = dcu_ballot32( nz);
-                uint32_t neg_mask = 0;
-                if (nz_mask) {
-                    const uint32_t pos = rank + __popc(nz_mask & ((1U << lane) - 1U));
-                    const bool neg = nz && ((packed_sign[pos >> 3U] >> (pos & 7U)) & 1U) != 0;
-                    neg_mask = dcu_ballot32( neg);
-                    rank += __popc(nz_mask);
-                }
-                if (lane == 0U) sign_words[warp * ITEMS_PER_THREAD + j] = neg_mask;
-            }
-        }
-#endif
+        ((H*)temp)[threadIdx.x]=bits;
         __syncthreads();
         if constexpr (DirectLayout == 2) {
             store_plane_chunks<false>(direct_coeff,direct_offset,direct_nx,base/2,elements,mag,
@@ -987,15 +919,15 @@ void release() {
         check_hip(hipGetDevice(&previous));
         check_hip(hipSetDevice(WZPConfig::device));
         // slots owns the allocation. The four other device pointers are views.
-        (void)hipFree(WZPConfig::slots);
+        check_hip(hipFree(WZPConfig::slots));
         if (WZPConfig::timing_begin)
-            (void)hipEventDestroy(WZPConfig::timing_begin);
+            check_hip(hipEventDestroy(WZPConfig::timing_begin));
         if (WZPConfig::timing_end)
-            (void)hipEventDestroy(WZPConfig::timing_end);
+            check_hip(hipEventDestroy(WZPConfig::timing_end));
         check_hip(hipSetDevice(previous));
     }
     if (WZPConfig::host_results)
-        (void)hipHostFree(WZPConfig::host_results);
+        check_hip(hipHostFree(WZPConfig::host_results));
     WZPConfig::device = -1;
     WZPConfig::capacity_n = 0;
     WZPConfig::slots = WZPConfig::sign_slots = WZPConfig::cmpdata = nullptr;
@@ -1009,7 +941,8 @@ void release() {
 
 void reserve(uint32_t n, hipStream_t stream) {
     int device = -1;
-    check_hip(hipGetDevice(&device));
+    const auto device_status = hipGetDevice(&device);
+    if (device_status != hipSuccess) throw std::runtime_error(hipGetErrorString(device_status));
     if (!n || (WZPConfig::device == device && WZPConfig::capacity_n >= n)) return;
     release();
     WZPConfig::device = device;
@@ -1055,7 +988,7 @@ void decode_impl(const void* cmpdata,
                  hipStream_t stream) {
     reserve(n, stream);
     const uint32_t output_bytes = n * sizeof(uint16_t);
-    const uint32_t chunks = (output_bytes + CS - 1u) / CS;
+    const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     check_hip(hipEventRecord(WZPConfig::timing_begin, stream));
     decode_kernel<><<<chunks, TPB, 0, stream>>>(static_cast<const byte*>(cmpdata),
@@ -1083,11 +1016,10 @@ void decode_reordered_impl(const void* cmpdata,
                            dim3 dims,
                            uint32_t block_z,
                            double* ms,
-                           hipStream_t stream,
-                           DirectT* coarse=nullptr) {
+                           hipStream_t stream,DirectT* coarse=nullptr) {
     reserve(n, stream);
     const uint32_t output_bytes = n * sizeof(uint16_t);
-    const uint32_t chunks = (output_bytes + CS - 1u) / CS;
+    const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     check_hip(hipEventRecord(WZPConfig::timing_begin, stream));
     const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
@@ -1160,11 +1092,22 @@ size_t wzp_encode_with_sign(const uint16_t* input,
     return wzp_encode_with_sign_finish(nnz, ms);
 }
 
-void wzp_encode_archive(const uint16_t* input, const uint32_t* sign_bitmap,
-                        uint32_t n, hipStream_t stream, uint32_t* payload_bytes) {
+void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
+                 hipStream_t stream,uint32_t* payload_bytes,byte* archive,size_t capacity){
+    const size_t bound=wzp_maxsize(n);
+    if (!n || bound>UINT32_MAX || (archive && ((uintptr_t(archive)&7) || bound>capacity)))
+        throw std::invalid_argument("invalid WZP archive capacity or alignment");
     reserve(n, stream);
+    // Scratch and temporary records stay inside the codec-owned slab.
+    if(archive){
+        const auto b=uintptr_t(archive), start=uintptr_t(WZPConfig::slots);
+        const size_t groups_max=(size_t(WZPConfig::capacity_n)+131071)/131072;
+        const auto end=uintptr_t(WZPConfig::group_carry)+groups_max*8;
+        if(b<end && start<uintptr_t(archive)+capacity)
+            throw std::invalid_argument("WZP target aliases scratch");
+    }
     const uint32_t input_bytes = n * sizeof(uint16_t);
-    const uint32_t chunks = (input_bytes + CS - 1u) / CS;
+    const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
     WZPConfig::signed_payload_offset = metadata_offset;
@@ -1175,7 +1118,7 @@ void wzp_encode_archive(const uint16_t* input, const uint32_t* sign_bitmap,
     const unsigned workers = WALTZ_DCU_TUNED
         ? std::min<unsigned>(chunks, WZPConfig::workers) : 512;
     encode_kernel<<<workers, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
-        WZPConfig::slots, WZPConfig::sign_slots, metadata, WZPConfig::cmpdata,
+        WZPConfig::slots, WZPConfig::sign_slots, metadata, archive?archive:WZPConfig::cmpdata,
         WZPConfig::group_done, WZPConfig::group_carry, payload_bytes);
 
     if (!payload_bytes) {
@@ -1185,6 +1128,11 @@ void wzp_encode_archive(const uint16_t* input, const uint32_t* sign_bitmap,
     check_hip(hipEventRecord(WZPConfig::timing_end, stream));
     reset_counter_kernel<<<1, 1, 0, stream>>>();
     check_hip(hipGetLastError());
+}
+
+void wzp_encode_archive(const uint16_t* input, const uint32_t* sign_bitmap,
+                        uint32_t n, hipStream_t stream, uint32_t* payload_bytes) {
+    encode_into(input,sign_bitmap,n,stream,payload_bytes,nullptr,0);
 }
 
 void wzp_encode(const uint16_t* input, const uint32_t* signs, uint32_t n, hipStream_t stream) {

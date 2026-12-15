@@ -145,7 +145,7 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(scalar.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
-    check((scalar.data[0] & ~3U) == (sizeof(T)==8 ? 220U : 216U), "32-byte header flags");
+    check((scalar.data[0] & ~3U) == (sizeof(T)==8 ? 0x94U : 0x90U), "32-byte header flags");
     const unsigned lxy = levels(nx < ny ? nx : ny), lz = levels(nz);
     check(scalar.data[1] == lxy && scalar.data[2] == lz && (scalar.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");
@@ -157,6 +157,9 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     check(rc == 0 && written == written2 && std::memcmp(scalar.data, other.data, written) == 0,
           "reused workspace deterministic scalar archive");
     c.backend = WALTZ_CPU_AUTO;
+    rc = waltz_cpu_compress(w.value, &c, input.data, other.data, other.size, &written2);
+    check(rc == 0 && written == written2 && !std::memcmp(scalar.data, other.data, written),
+          "AUTO/scalar complete encoded archive bytes");
     if (decode(w, c, scalar, written, output2, "AUTO decode"))
         check(std::memcmp(output.data, output2.data, bytes) == 0, "AUTO/scalar same-archive decoded bits");
     if (waltz_cpu_has_avx2()) {
@@ -247,7 +250,8 @@ void malformed_archives(Workspace& w) {
     struct Mutation { unsigned offset, width; uint64_t value; const char* what; };
     const Mutation mutations[] = {
         {0, 1, 0, "reject unset synthesis"}, {0, 1, 0x57, "reject obsolete 40-byte header flags"},
-        {0, 1, 216, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
+        {0, 1, 0xdc, "reject legacy transform tag"},
+        {0, 1, 0x90, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
         {0, 1, 204, "reject unsupported convolution synthesis"},
         {1, 1, 255, "reject excess XY levels"}, {2, 1, 255, "reject excess Z levels"},
         {3, 1, 0, "reject zero reorder band"}, {3, 1, 33, "reject excessive reorder band"},
@@ -270,6 +274,9 @@ void malformed_archives(Workspace& w) {
         put_double(copy.data + 8, q);
         rejected(w, c, copy, written, output, "reject invalid quantization step");
     }
+    std::memcpy(copy.data, archive.data, written);
+    put_double(copy.data + 8, std::numeric_limits<double>::max());
+    rejected(w, c, copy, written, output, "reject overflowing reconstructed coefficients");
     const size_t magnitude_bytes = size_t(u64(archive.data + 16));
     const size_t pwe_indices = align8(32 + magnitude_bytes);
     const uint32_t repairs = u32(archive.data + 24), outliers = u32(archive.data + 28);

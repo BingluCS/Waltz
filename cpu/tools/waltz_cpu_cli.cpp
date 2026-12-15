@@ -21,7 +21,7 @@ void usage(FILE* stream, const char* program) {
         "  nx, ny, nz: positive dimensions, with X varying fastest\n"
         "  bound: finite absolute bound (zero for constants only), or REL:1e-3\n"
         "         (decode uses the quantization scale embedded in the archive)\n"
-        "  backend: defaults to auto; explicit avx2 requires AVX2 and FMA\n"
+        "  backend: defaults to auto; explicit avx2 requires AVX2, FMA and BMI2\n"
         "Raw f32/f64 files use native IEEE-754 samples and the local byte order.\n"
         "Raw input size must match the shape exactly. Existing output files are\n"
         "never overwritten. Supply the original shape and type for decode.\n",
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (config.backend == WALTZ_CPU_AVX2 && !waltz_cpu_has_avx2()) {
-        std::fprintf(stderr, "AVX2/FMA backend is not available on this CPU.\n");
+        std::fprintf(stderr, "AVX2/FMA/BMI2 backend is not available on this CPU.\n");
         return 2;
     }
     // Size the read limit for any archive. Decode ignores the CLI bound.

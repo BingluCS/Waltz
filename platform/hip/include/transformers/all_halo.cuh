@@ -8,6 +8,7 @@
 // All-level native halo/lifting implementation. The dyadic schedule transforms
 // XYZ at each level. Plane keeps all Z levels followed by all XY levels (and
 // the exact reverse schedule for synthesis).
+#include "sliding_halo.cuh"
 namespace WALTZ::allhalo {
 using namespace warp97;
 
@@ -370,7 +371,226 @@ template<class T,bool Forward,class Emit> __global__ void identity(Read<T> src,d
 }
 
 inline dim3 shrink(dim3 d,int axes){if(axes!=1){d.x=(d.x+1)/2;d.y=(d.y+1)/2;}if(axes!=2)d.z=(d.z+1)/2;return d;}
-template<class T,class Emit> inline void launch_finest(const T* src,dim3 n,Emit emit,hipStream_t stream) {
+// Separate Z and XY use one dead full-volume workspace. Device constant
+// dimensions are used only for stencil depth. No LDS is used on this path.
+namespace split_wave {
+using namespace warp97;
+using U = unsigned;
+using Stream = hipStream_t;
+template <bool Rev> __device__ __forceinline__ int idx(int p, int n) {
+    int a = p < 0 ? -p : p;
+    int j = a < n ? a : 2 * n - 2 - a;
+    if constexpr (Rev) return (j >> 1) + ((p & 1) ? (n + 1) / 2 : 0);
+    return j;
+}
+template <class T, bool Rev, class Emit>
+__global__ void depth(const T *__restrict__ input, dim3 n, Emit dst, int steps) {
+    constexpr int Z = (sizeof(T) == 4 ? 8 : 4) * (Rev ? 2 : 1);
+    constexpr int P = Z / 2 + 4;
+    constexpr int Width = 1;
+    U i = blockIdx.x * blockDim.x + threadIdx.x;
+    U plane = n.x * n.y;
+    if (i * Width >= plane) return;
+    U x = (i * Width) % n.x, y = (i * Width) / n.x;
+    T keepE[Width][4], keepO[Width][4];
+#pragma unroll 1
+    for (int slice = 0; slice < steps; slice++) {
+        const int z0 = (int(blockIdx.y) * steps + slice) * Z - 4;
+        if (z0 + 4 >= int(n.z)) break;
+        T e[Width][P], o[Width][P];
+#pragma unroll
+        for (int j = 0; j < P; j++) {
+            if (j < 4 && slice) {
+#pragma unroll
+                for (int b = 0; b < Width; b++) {
+                    e[b][j] = keepE[b][j];
+                    o[b][j] = keepO[b][j];
+                }
+            } else {
+                const U a = idx<Rev>(z0 + 2 * j, n.z) * plane + i * Width;
+                const U b = idx<Rev>(z0 + 2 * j + 1, n.z) * plane + i * Width;
+                e[0][j] = input[a];
+                o[0][j] = input[b];
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < Width; b++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                keepE[b][j] = e[b][P - 4 + j];
+                keepO[b][j] = o[b][P - 4 + j];
+            }
+            if constexpr (Rev)
+                halo3d::exact_sz(e[b], o[b]);
+            else
+                halo3d::az(e[b], o[b]);
+        }
+#pragma unroll
+        for (int j = 2; j < P - 2; j++) {
+            const U z = z0 + 2 * j;
+            {
+#pragma unroll
+                for (int b = 0; b < Width; b++) {
+                    const U at = i * Width + b;
+                    if constexpr (Rev) {
+                        if (z < n.z) dst(e[b][j], z * plane + at);
+                        if (z + 1 < n.z) dst(o[b][j], (z + 1) * plane + at);
+                    } else {
+                        const U a = z / 2, h = a + (n.z + 1) / 2;
+                        if (z < n.z) dst(e[b][j], a * plane + at, x + b, y, a);
+                        if (z + 1 < n.z) dst(o[b][j], h * plane + at, x + b, y, h);
+                    }
+                }
+            }
+        }
+    }
+}
+template <int W, bool Up, class T> __device__ __forceinline__ T shift(T x) {
+    if constexpr (sizeof(T) == 4) {
+        const U r = __builtin_amdgcn_mov_dpp(__float_as_uint(x), Up ? 0x138 : 0x130, 15, 15, false);
+        return (threadIdx.x & (W - 1)) == (Up ? 0 : W - 1) ? x : __uint_as_float(r);
+    } else if constexpr (Up)
+        return __shfl_up(x, 1, W);
+    else
+        return __shfl_down(x, 1, W);
+}
+template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horizontal(T (&v)[2 * M]) {
+    using C = Constants<T>;
+    if constexpr (Rev) {
+#pragma unroll
+        for (int j = 0; j < M; j++) {
+            v[2 * j] *= C::IK;
+            v[2 * j + 1] *= -C::K;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const T q = Rev ? (k == 0   ? -C::D
+                           : k == 1 ? -C::G
+                           : k == 2 ? -C::B
+                                    : -C::A)
+                        : (k == 0   ? C::A
+                           : k == 1 ? C::B
+                           : k == 2 ? C::G
+                                    : C::D);
+        if (((k & 1) == 0) == Rev) {
+            const T prev = shift<W, true>(v[2 * M - 1]);
+#pragma unroll
+            for (int j = 0; j < M; j++)
+                v[2 * j] = madd(q, v[2 * j + 1] + (j ? v[2 * j - 1] : prev), v[2 * j]);
+        } else {
+            const T next = shift<W, false>(v[0]);
+#pragma unroll
+            for (int j = 0; j < M; j++)
+                v[2 * j + 1] = madd(q, v[2 * j] + (j + 1 < M ? v[2 * j + 2] : next), v[2 * j + 1]);
+        }
+    }
+    if constexpr (!Rev) {
+#pragma unroll
+        for (int j = 0; j < M; j++) {
+            v[2 * j] *= C::K;
+            v[2 * j + 1] *= -C::IK;
+        }
+    }
+}
+template <class T, bool Rev, class Emit> __global__ void strip(const T *__restrict__ in, dim3 n, Emit emit) {
+    constexpr int W = 64, M = 1;
+    constexpr int Core = 2 * M * W - 8;
+    using C = Constants<T>;
+    U lane = threadIdx.x % W;
+    int x = int(blockIdx.x) * Core + int(lane) * 2 * M - 4;
+    int y0 = int(blockIdx.y) * 8 - 4;
+    U z = blockIdx.z * (blockDim.x / W) + threadIdx.x / W;
+    if (z >= n.z) return;
+    U base = z * n.x * n.y;
+    T e[2 * M][8], o[2 * M][8];
+    U columns[2 * M];
+#pragma unroll
+    for (int k = 0; k < 2 * M; k++) columns[k] = idx<Rev>(x + k, n.x);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        T ev[2 * M], od[2 * M];
+        const T *lo = in + base + idx<Rev>(y0 + 2 * j, n.y) * n.x;
+        const T *hi = in + base + idx<Rev>(y0 + 2 * j + 1, n.y) * n.x;
+#pragma unroll
+        for (int k = 0; k < 2 * M; k++) {
+            ev[k] = j == 0 && Rev ? T(0) : lo[columns[k]];
+            od[k] = hi[columns[k]];
+        }
+        if constexpr (Rev) {
+            if (j) horizontal<W, true, M>(ev);
+            horizontal<W, true, M>(od);
+        }
+#pragma unroll
+        for (int k = 0; k < 2 * M; k++) {
+            e[k][j] = ev[k];
+            o[k][j] = od[k];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 2 * M; k++) {
+        if constexpr (Rev)
+            halo3d::exact_sz(e[k], o[k]);
+        else
+            analysis_y(e[k], o[k]);
+    }
+#pragma unroll
+    for (int j = 2; j < 6; j++) {
+        U y = y0 + 2 * j;
+        if constexpr (Rev) {
+            if (lane >= 2 / M && lane < W - 2 / M && y < n.y) {
+#pragma unroll
+                for (int k = 0; k < 2 * M; k++)
+                    if (U(x + k) < n.x) {
+                        U off = base + y * n.x + x + k;
+                        emit(e[k][j], off);
+                        if (y + 1 < n.y) emit(o[k][j], off + n.x);
+                    }
+            }
+        } else {
+            T ev[2 * M], od[2 * M];
+#pragma unroll
+            for (int k = 0; k < 2 * M; k++) {
+                ev[k] = e[k][j] * C::K;
+                od[k] = o[k][j] * (-C::IK);
+            }
+            horizontal<W, false, M>(ev);
+            horizontal<W, false, M>(od);
+            if (lane >= 2 / M && lane < W - 2 / M && y < n.y) {
+                U a = base + (y / 2) * n.x, b = a + ((n.y + 1) / 2) * n.x;
+#pragma unroll
+                for (int k = 0; k < 2 * M; k++)
+                    if (U(x + k) < n.x) {
+                        U col = (x + k) / 2 + (k & 1 ? (n.x + 1) / 2 : 0);
+                        emit(ev[k], a + col);
+                        if (y + 1 < n.y) emit(od[k], b + col);
+                    }
+            }
+        }
+    }
+}
+template <class T> inline bool valid(dim3 n, const T *src, T *tmp) {
+    // A single reflection suffices at both boundaries, and the grid fits HIP.
+    return n.x >= 128 && n.y >= 16 && n.z >= 64 && n.y <= 8 * 65535 && n.z <= 4 * 65535 && src != tmp && tmp;
+}
+template <class T, bool Rev, class Emit>
+inline void split(const T *src, T *tmp, dim3 n, Emit out, Stream st, int steps) {
+    constexpr int Z = (sizeof(T) == 4 ? 8 : 4) * (Rev ? 2 : 1);
+    constexpr int threads = 128;
+    dim3 zg((n.x * n.y + threads - 1) / threads, (n.z + steps * Z - 1) / (steps * Z));
+    dim3 grid((n.x + 119) / 120, (n.y + 7) / 8, (n.z + 3) / 4);
+    if constexpr (Rev) {
+        depth<T, true><<<zg, threads, 0, st>>>(src, n, Store<T>{tmp}, steps);
+        strip<T, true><<<grid, 256, 0, st>>>(tmp, n, out);
+    } else {
+        strip<T, false><<<grid, 256, 0, st>>>(src, n, Store<T>{tmp});
+        depth<T, false><<<zg, threads, 0, st>>>(tmp, n, out, steps);
+    }
+}
+}
+
+template <class T, class Emit>
+inline void launch_finest(const T *src, dim3 n, Emit emit, hipStream_t stream) {
     // Same new halo arithmetic, specialized for contiguous finest-level input.
     // Tile depth is part of the endpoint rounding contract.
     constexpr int Z=sizeof(T)==4?16:8;
@@ -394,7 +614,7 @@ template<class T,class Emit> inline void launch_inverse_xyz(Read<T> src,dim3 n,E
 }
 
 template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const T* input,T* a,T* b,T* coefficients,
-    dim3 full,int lxy,int lz,bool dyadic,hipStream_t stream) {
+    dim3 full,int lxy,int lz,bool dyadic,hipStream_t stream,bool /* canonical profile */=false) {
     const T* current=input;
     if(dyadic) {
         dim3 active=full;
@@ -406,7 +626,12 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
             if(SplitCoarse && l==0 && lxy>1) {
                 // Fine detail coefficients and the working low band occupy disjoint octants.
                 const auto fine=Quant<T,Regular,true>{a,full,active,true,false};
-                halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,fine);
+                // Scalar columns avoid strided paired operations in Z. Each lane
+                // processes a pair in X with native cross-wave-neighbor shifts.
+                const int steps=(sizeof(T)==4 && !(active.x%4))?4:3;
+                if(split_wave::valid(active,current,b))
+                    split_wave::split<T,false>(current,b,active,fine,stream,steps);
+                else halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,fine);
             } else if(l==0)halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,emit);
             else forward_xyz<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(Read<T>{current,nullptr,full,dim3(0,0,0)},active,emit);
             current=next;active=shrink(active,3);
@@ -441,7 +666,7 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template<CoefficientLayout Layout,class T,class Final> inline void inverse_layout(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,hipStream_t stream) {
+    int lxy,int lz,bool dyadic,Final final,hipStream_t stream,bool /* canonical profile */=false) {
     dim3 sizes[CDF97_MAX_LEVELS];
     dim3 active=full;
     for(int l=0;l<lxy;++l){sizes[l]=active;active=shrink(active,dyadic?3:2);}
@@ -469,15 +694,36 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
         }
         for(int l=lxy-1;l>=1;--l) {
             const Read<T> read{coarse,previous,full,l+1<lxy?sizes[l+1]:dim3(0,0,0)};
-            T* dst=(l&1)?fine:b;
-            launch_inverse_xyz(read,sizes[l],Store<T>{dst},stream);
-            previous=dst;
+            T *dst = (l & 1) ? fine : b;
+            launch_inverse_xyz(read, sizes[l], Store<T>{dst}, stream);
+            previous = dst;
         }
-        if constexpr (WALTZ_DCU_TUNED && std::is_same_v<T,float> && Layout!=CoefficientLayout::Contiguous) {
-            T* const stage = fine==a ? coefficients : a;
-            if (lxy && full.x>=128 && full.y>=128 && full.y<=65535 && full.z>=64 &&
-                (full.x&3u)==0 && (full.z+3u)/4u<=65535 &&
-                ((reinterpret_cast<uintptr_t>(stage)|reinterpret_cast<uintptr_t>(fine))&7u)==0) {
+        if constexpr (Layout != CoefficientLayout::Contiguous) {
+            // Leave the fast aligned FP32 baseline intact. The extra cost
+            // of a temporary on FP64 is amortized only for the repair emitter.
+            const bool native = std::is_same_v<T, float> && full.y >= 128 && !(full.x % 4);
+            T *stage = fine == a ? coefficients : a;
+            if (lxy && !native && split_wave::valid(full, fine, stage)) {
+                if constexpr (Layout == CoefficientLayout::Compression) {
+                    constexpr int steps = sizeof(T) == 4 ? 2 : 4;
+                    split_wave::split<T, true>(fine, stage, full, final, stream, steps);
+                    return;
+                } else if constexpr (sizeof(T) == 4) {
+                    if (full.y >= 64 && full.z <= 65535 * 8) {
+                        halo3d::slide_i<16>
+                            <<<dim3((full.x + 55) / 56, (full.y + 23) / 24, (full.z + 15) / 16), 512, 65536,
+                               stream>>>(fine, full.x, full.y, full.z, final, 3);
+                        return;
+                    }
+                }
+            }
+        }
+        if constexpr (WALTZ_DCU_TUNED && std::is_same_v<T, float> &&
+                      Layout != CoefficientLayout::Contiguous) {
+            T *const stage = fine == a ? coefficients : a;
+            if (lxy && full.x >= 128 && full.y >= 128 && full.y <= 65535 && full.z >= 64 &&
+                (full.x & 3u) == 0 && (full.z + 3u) / 4u <= 65535 &&
+                ((reinterpret_cast<uintptr_t>(stage) | reinterpret_cast<uintptr_t>(fine)) & 7u) == 0) {
                 wave64::inverse_zpairs<<<dim3((full.x+255u)/256u,full.y,(full.z+15u)/16u),128,0,stream>>>(
                     fine, full, stage);
                 wave64::inverse_xy_pairs<<<dim3((full.x+119u)/120u,(full.y+7u)/8u,(full.z+3u)/4u),256,0,stream>>>(
@@ -517,7 +763,7 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
 }
 // Standalone callers supply ordinary, contiguous coefficient storage.
 template<class T,class Final> inline void inverse(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,hipStream_t stream) {
+    int lxy,int lz,bool dyadic,Final final,hipStream_t stream,bool /* canonical profile */=false) {
     inverse_layout<CoefficientLayout::Contiguous>(coefficients,a,b,full,
         lxy,lz,dyadic,final,stream);
 }

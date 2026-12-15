@@ -7,6 +7,9 @@
 // All-level native halo/lifting implementation. The dyadic schedule transforms
 // XYZ at each level. Plane keeps all Z levels followed by all XY levels (and
 // the exact reverse schedule for synthesis).
+#include "sliding_halo.cuh"
+#include "sparse_map.cuh"
+#include "sparse_lifting.cuh"
 namespace WALTZ::allhalo {
 using namespace warp97;
 
@@ -247,11 +250,124 @@ template<class T,bool Inverse,class Emit,bool FlatGrid=false> __global__ void xy
 
 // One warp covers a plane tile. Linearize very tall planes when their tile
 // count exceeds CUDA's grid.y limit, keeping the usual 3D warp mapping intact.
-template<bool Inverse, class T, class Emit>
+namespace xy2d {
+using U = unsigned;
+// Four warps process adjacent numerical tiles. Only the aligned
+// forward interior can use a pair load without mirroring.
+template <bool I, bool Fast, class E>
+__device__ __forceinline__ void work(Read<float> src, dim3 n, E dst, U tx, U ty) {
+    U lane = threadIdx.x % 32, pitch = src.full.x;
+    int x = tx * 56 + 2 * lane - 4;
+    U x0 = Fast ? (I ? x / 2 : x) : plane_sample<64, I>(x, n.x),
+      x1 = Fast ? (I ? x / 2 + (n.x + 1) / 2 : x + 1) : plane_sample<64, I>(x + 1, n.x);
+    const float *base = src.base;
+    const float *low = src.low ? src.low : base;
+    int by = ty * 8 - 4;
+    float a[8], b[8], c[8], d[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        U ya = Fast ? (I ? (by / 2 + j) * pitch : (by + 2 * j) * pitch)
+                    : plane_sample<16, I>(by + j * 2, n.y) * pitch;
+        U yb = Fast ? (I ? (by / 2 + j + (n.y + 1) / 2) * pitch : (by + 2 * j + 1) * pitch)
+                    : plane_sample<16, I>(by + j * 2 + 1, n.y) * pitch;
+        if constexpr (I) {
+            float u = 0, v = 0;
+            if (j) {
+                u = low[ya + x0];
+                v = base[ya + x1];
+                synthesis_x(u, v);
+            }
+            a[j] = u;
+            c[j] = v;
+            float g = base[yb + x0], h = base[yb + x1];
+            synthesis_x(g, h);
+            b[j] = g;
+            d[j] = h;
+        } else {
+            const float *ptr = base;
+            U l = ya + x0, k = yb + x0;
+            if constexpr (Fast) {
+                auto f = *reinterpret_cast<const float2 *>(ptr + l),
+                     g = *reinterpret_cast<const float2 *>(ptr + k);
+                a[j] = f.x;
+                c[j] = f.y;
+                b[j] = g.x;
+                d[j] = g.y;
+            } else {
+                a[j] = ptr[l];
+                c[j] = ptr[l - x0 + x1];
+                b[j] = ptr[k];
+                d[j] = ptr[k - x0 + x1];
+            }
+        }
+    }
+    if constexpr (I) {
+        synthesis_y(a, b);
+        synthesis_y(c, d);
+    } else {
+        analysis_y(a, b);
+        analysis_y(c, d);
+    }
+#pragma unroll
+    for (int j = 2; j < 6; ++j) {
+        U y = by + 2 * j;
+        if constexpr (I) {
+            if (lane >= 2 && lane < 30 && x < n.x) {
+                if (y < n.y) {
+                    dst(a[j], y * pitch + x);
+                    if (x + 1 < n.x) dst(c[j], y * pitch + x + 1);
+                }
+                if (y + 1 < n.y) {
+                    dst(b[j], (y + 1) * pitch + x);
+                    if (x + 1 < n.x) dst(d[j], (y + 1) * pitch + x + 1);
+                }
+            }
+        } else {
+            float e = a[j] * Constants<float>::K, f = c[j] * Constants<float>::K;
+            float g = b[j] * (-Constants<float>::IK), h = d[j] * (-Constants<float>::IK);
+            analysis_x(e, f);
+            analysis_x(g, h);
+            if (lane >= 2 && lane < 30 && (Fast || x < n.x)) {
+                U ox = x / 2, oy = y / 2, hx = ox + (n.x + 1) / 2, hy = oy + (n.y + 1) / 2;
+                if (Fast || y < n.y) {
+                    dst(e, oy * pitch + ox, ox, oy, 0);
+                    if (Fast || x + 1 < n.x) dst(f, oy * pitch + hx, hx, oy, 0);
+                }
+                if (Fast || y + 1 < n.y) {
+                    dst(g, hy * pitch + ox, ox, hy, 0);
+                    if (Fast || x + 1 < n.x) dst(h, hy * pitch + hx, hx, hy, 0);
+                }
+            }
+        }
+    }
+}
+template <bool I, class E> __global__ void tile(Read<float> src, dim3 n, E dst) {
+    U tx = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, ty = blockIdx.y;
+    if (tx * 56 >= n.x) return;
+    if constexpr (!I) {
+        if (tx && ty && tx * 56 + 60 <= n.x && ty * 8 + 12 <= n.y && !(src.full.x & 1)) {
+            work<false, true>(src, n, dst, tx, ty);
+            return;
+        }
+    }
+    work<I, false>(src, n, dst, tx, ty);
+}
+
+}
+template <bool Inverse, class T, class Emit>
 inline void launch_xy(Read<T> source, dim3 n, Emit emit, cudaStream_t stream) {
     const unsigned columns = (n.x + 55) / 56, rows = (n.y + 7) / 8;
+    if constexpr (std::is_same_v<T, float>) {
+        if (n.z == 1 && source.full.z == 1 && rows <= 65535 &&
+            size_t(source.full.x) * source.full.y <= 0xffffffffu && source.full.x < 0x40000000u &&
+            !(size_t(source.base) & 7u)) {
+            dim3 g((columns + 3) / 4, rows);
+            xy2d::tile<Inverse><<<g, 128, 0, stream>>>(source, n, emit);
+            return;
+        }
+    }
     if (n.z == 1 && rows > 65535) {
-        xy<T,Inverse,Emit,true><<<columns * rows, 32, 0, stream>>>(source, n, emit);
+        xy<T, Inverse, Emit, true><<<columns * rows, 32, 0, stream>>>(source, n, emit);
         return;
     }
     const unsigned warps = n.z == 1 ? 1 : 4;
@@ -322,6 +438,60 @@ template<class T,bool Forward,class Emit> __global__ void identity(Read<T> src,d
 }
 
 inline dim3 shrink(dim3 d,int axes){if(axes!=1){d.x=(d.x+1)/2;d.y=(d.y+1)/2;}if(axes!=2)d.z=(d.z+1)/2;return d;}
+
+// One thread owns a complete vertical column, including both numerical levels.
+// No inter-thread exchange or round-off changes between the two levels.
+template<bool Rev,int N,class T,class Emit>
+__global__ void pairz(const T* base,const T* low,T* band,dim3 n,Emit emit){
+    __shared__ T cache[64][N];
+    unsigned col=blockIdx.x*N+threadIdx.x;
+    const unsigned pitch=n.x*n.y;
+    if(col>=pitch)return;
+    constexpr int Z=sizeof(T)==4?16:8, P=Z/2+4;
+    const int height=n.z,mid=(height+1)>>1;
+    #pragma unroll
+    for(int pass=0;pass<2;pass++){
+        int len=(Rev!=bool(pass))?mid:height;
+        #pragma unroll 1
+        for(int start=0;start<len;start+=Z){
+            T e[P],o[P];
+            #pragma unroll
+            for(int j=0;j<P;++j){
+                int a=plane_sample<Z+4,Rev>(start-4+2*j,len);
+                int b=plane_sample<Z+4,Rev>(start-3+2*j,len);
+                if constexpr(Rev){
+                    e[j]=pass?cache[a][threadIdx.x]:low[a*pitch+col];
+                    o[j]=base[b*pitch+col];
+                }else{
+                    e[j]=pass?cache[a][threadIdx.x]:base[a*pitch+col];
+                    o[j]=pass?cache[b][threadIdx.x]:base[b*pitch+col];
+                }
+            }
+            if constexpr(Rev)halo3d::exact_sz(e,o);else halo3d::az(e,o);
+            #pragma unroll
+            for(int j=2;j<P-2;++j){
+                int pos=start+2*j-4;
+                if constexpr(Rev){
+                    if(pass){
+                        if(pos<len)emit(e[j],pos*pitch+col);
+                        if(pos+1<len)emit(o[j],(pos+1)*pitch+col);
+                    }else{
+                        if(pos<len)cache[pos][threadIdx.x]=e[j];
+                        if(pos+1<len)cache[pos+1][threadIdx.x]=o[j];
+                    }
+                }else{
+                    int lo=pos/2,hi=(len+1)/2+lo;
+                    if(pos<len){
+                        if(pass)emit(e[j],lo*pitch+col,0,0,lo);
+                        else cache[lo][threadIdx.x]=e[j];
+                    }
+                    if(pos+1<len)band[hi*pitch+col]=o[j];
+                }
+            }
+        }
+    }
+}
+
 template<class T,class Emit> inline void launch_finest(const T* src,dim3 n,Emit emit,cudaStream_t stream) {
     // Same new halo arithmetic, specialized for contiguous finest-level input.
     constexpr int Z=sizeof(T)==4?16:8;
@@ -379,7 +549,11 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
             if(SplitCoarse && l==0 && lxy>1) {
                 // Fine detail coefficients and the working low band occupy disjoint octants.
                 const auto fine=Quant<T,Regular,true>{a,full,active,true,false};
-                halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,fine);
+                // Keep the original coalesced, regular FP32 path. Reuse
+                // eight XY planes on partial bricks and on double precision.
+                if((!Regular || sizeof(T)==8) && active.x>=64 && active.y>=16 && active.z>=Z && active.z<=65535u*Z && grid.y<=65535)
+                    halo3d::slide_f<Z><<<dim3(grid.x,grid.y,(grid.z+3)/4),256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,fine,4);
+                else halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,fine);
             } else if(l==0)halo3d::forward<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(current,active.x,active.y,active.z,emit);
             else forward_xyz<Z><<<grid,256,56*8*(Z+8)*sizeof(T),stream>>>(Read<T>{current,nullptr,full,dim3(0,0,0)},active,emit);
             current=next;active=shrink(active,3);
@@ -389,6 +563,11 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
         // avoid any in-place halo reads/writes between CTAs.
         dim3 active=full;
         for(int l=0;l<lz;++l) {
+            if(sizeof(T)==4 && l+1<lz && active.z<=128 && active.z>=4){
+                T* lo2=(l&1)?b:coefficients;
+                pairz<false,64,T><<<(active.x*active.y+63)/64,64,0,stream>>>(current,current,a,active,ZSplit<T>{a,lo2,int((active.z+3)/4),l+2==lz});
+                active=shrink(shrink(active,1),1);current=lo2;++l;continue;
+            }
             T* next=(l&1)?coefficients:b;
             constexpr int Z=sizeof(T)==4?16:8;
             zline<Z,T,false,ZSplit<T>,32><<<dim3((active.x*active.y+255)/256,(active.z+31)/32),256,0,stream>>>(
@@ -409,12 +588,95 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
     }
 }
 
+template <class T, class Emit>
+__global__ void sparse_xy(Read<T> src, dim3 n, Emit dst, WALTZ::sparse::Map proof) {
+    using namespace warp97;
+    int lane = threadIdx.x % 32, w = threadIdx.x / 32;
+    int tx = blockIdx.x, z = blockIdx.z;
+    if (n.z == 1)
+        tx = tx * (blockDim.x / 32) + w;
+    else
+        z = z * (blockDim.x / 32) + w;
+    if (z >= n.z || tx * 56 >= n.x) return;
+    int bx = tx * 56, by = int(blockIdx.y) * 8;
+    unsigned bits = WALTZ::sparse::bands<false>(proof, bx, by, z, 8, 1, n.z);
+    int x = bx + 2 * lane - 4;
+    T e0[8], o0[8], e1[8], o1[8];
+    if (bits) {
+        int a = plane_sample<64, true>(x, n.x), b = plane_sample<64, true>(x + 1, n.x);
+        size_t base = size_t(z) * n.x * n.y;
+        auto h = src.base + base;
+        auto l = src.low ? src.low + base : h;
+        if (bits == 1) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned i = plane_sample<16, true>(by + 2 * j - 4, n.y) * n.x;
+                T el = j ? l[i + a] : T(0), ol = T(0);
+                if (j) WALTZ::sparse::synth_low(el, ol);
+                e0[j] = el;
+                e1[j] = ol;
+                o0[j] = o1[j] = T(0);
+            }
+        } else if (bits == 15) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned i = plane_sample<16, true>(by + 2 * j - 4, n.y) * n.x;
+                unsigned k = plane_sample<16, true>(by + 2 * j - 3, n.y) * n.x;
+                T el = j ? l[i + a] : T(0), ol = j ? h[i + b] : T(0), eh = h[k + a], oh = h[k + b];
+                if (j) synthesis_x(el, ol);
+                synthesis_x(eh, oh);
+                e0[j] = el;
+                e1[j] = ol;
+                o0[j] = eh;
+                o1[j] = oh;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned i = plane_sample<16, true>(by + 2 * j - 4, n.y) * n.x;
+                unsigned k = plane_sample<16, true>(by + 2 * j - 3, n.y) * n.x;
+                T el = (bits & 1) && j ? l[i + a] : T(0), ol = (bits & 2) && j ? h[i + b] : T(0);
+                T eh = (bits & 4) ? h[k + a] : T(0), oh = (bits & 8) ? h[k + b] : T(0);
+                if (j && (bits & 3)) synthesis_x(el, ol);
+                if (bits & 12) synthesis_x(eh, oh);
+                e0[j] = el;
+                e1[j] = ol;
+                o0[j] = eh;
+                o1[j] = oh;
+            }
+        }
+        halo3d::exact_sz(e0, o0);
+        halo3d::exact_sz(e1, o1);
+    }
+    if (lane < 2 || lane >= 30 || x >= n.x) return;
+#pragma unroll
+    for (int j = 2; j < 6; ++j) {
+        int y = by + 2 * j - 4;
+        if (y < n.y) {
+            size_t off = src.index(x, y, z);
+            dst(bits ? e0[j] : T(0), off);
+            if (x + 1 < n.x) dst(bits ? e1[j] : T(0), off + 1);
+            if (y + 1 < n.y) {
+                dst(bits ? o0[j] : T(0), off + n.x);
+                if (x + 1 < n.x) dst(bits ? o1[j] : T(0), off + n.x + 1);
+            }
+        }
+    }
+}
+template <class T, class Emit, class Stream>
+inline void start_sparse_xy(Read<T> src, dim3 n, Emit dst, Stream st) {
+    const int w = n.z == 1 ? 2 : 4;
+    dim3 g(n.z == 1 ? (n.x + 56 * w - 1) / (56 * w) : (n.x + 55) / 56, (n.y + 7) / 8, (n.z + w - 1) / w);
+    sparse_xy<T><<<g, 32 * w, 0, st>>>(src, n, dst, WALTZ::sparse::input);
+}
+
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
-template<CoefficientLayout Layout,class T,class Final> inline void inverse_layout(T* coefficients,T* a,T* b,dim3 full,
-    int lxy,int lz,bool dyadic,Final final,cudaStream_t stream) {
+template <CoefficientLayout Layout, class T, class Final>
+inline void inverse_layout(T *coefficients, T *a, T *b, dim3 full, int lxy, int lz, bool dyadic, Final final,
+                           cudaStream_t stream) {
     dim3 sizes[CDF97_MAX_LEVELS];
-    dim3 active=full;
+    dim3 active = full;
     for(int l=0;l<lxy;++l){sizes[l]=active;active=shrink(active,dyadic?3:2);}
     const T* previous=nullptr;
     if(dyadic) {
@@ -444,6 +706,52 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
             launch_inverse_xyz(read,sizes[l],Store<T>{dst},stream);
             previous=dst;
         }
+        auto proof = WALTZ::sparse::input;
+        bool sparse = proof.live != nullptr;
+        if constexpr (Layout == CoefficientLayout::Decode)
+            if (sparse && lxy > 1) {
+                constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+                const int step = (sizeof(T) == 4 &&
+                                  (Layout != CoefficientLayout::Compression || ((full.x | full.y) & 15u)))
+                                     ? 2
+                                     : 1;
+                constexpr int bytes = 65536;
+                static thread_local int configured = -1;
+                int id;
+                cudaGetDevice(&id);
+                if (configured != id) {
+                    auto e = cudaFuncSetAttribute(halo3d::skip_i<Z, T, Final>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+                    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+                    configured = id;
+                }
+                halo3d::skip_i<Z>
+                    <<<dim3((full.x + 55) / 56, (full.y + step * 8 - 1) / (step * 8), (full.z + Z - 1) / Z),
+                       512, bytes, stream>>>(fine, full.x, full.y, full.z, final, step, proof);
+                return;
+            }
+        if constexpr (sizeof(T) == 4) {
+            // Avoid crowding out concurrent lossless work on complete XY
+            // bricks. The decoder has no concurrent encoder in this stage.
+            constexpr bool repair = Layout == CoefficientLayout::Compression;
+            const bool slide = !repair || ((full.x | full.y) & 15u);
+            if (slide && lxy && full.x >= 64 && full.y >= 64 && full.z >= 64 && full.y <= 65535 * 8 &&
+                full.z <= 65535 * 8) {
+                constexpr int Z = 16, bytes = 65536;
+                static thread_local int prev_gpu = -1;
+                int gpu;
+                cudaGetDevice(&gpu);
+                if (prev_gpu != gpu) {
+                    auto status = cudaFuncSetAttribute(halo3d::slide_i<Z, T, Final>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+                    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+                    prev_gpu = gpu;
+                }
+                halo3d::slide_i<Z><<<dim3((full.x + 55) / 56, (full.y + 15) / 16, (full.z + Z - 1) / Z), 512,
+                                     bytes, stream>>>(fine, full.x, full.y, full.z, final, 2);
+                return;
+            }
+        }
         if(lxy)launch_finest(fine,full,final,stream);
     } else {
         for(int l=lxy-1;l>=0;--l) {
@@ -451,7 +759,10 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
             // When Z follows, keep its immutable full-volume input in a.
             T* dst=lz?((l&1)?b:a):((l&1)?a:b);
             const dim3 n=sizes[l];
-            if(l==0 && !lz) launch_xy<true>(read,n,final,stream);
+            if(Layout==CoefficientLayout::Decode&&l==0 && WALTZ::sparse::input.live){
+              if(!lz)start_sparse_xy(read,n,final,stream);
+              else start_sparse_xy(read,n,Store<T>{dst},stream);
+            }else if(l==0 && !lz) launch_xy<true>(read,n,final,stream);
             else launch_xy<true>(read,n,Store<T>{dst},stream);
             previous=dst;
         }
@@ -460,6 +771,13 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
         active=full;for(int l=0;l<lz;++l){sizes[l]=active;active=shrink(active,1);}
         previous=nullptr;
         for(int l=lz-1;l>=0;--l) {
+            if(sizeof(T)==4 && l>=1 && sizes[l].z<=64 && sizes[l-1].z>=4){
+                T* out=(l&1)?b:aux;
+                const T* low=previous?previous:zbase;
+                if(l==1)pairz<true,64,T><<<(full.x*full.y+63)/64,64,0,stream>>>(zbase,low,zbase,sizes[l-1],final);
+                else pairz<true,64,T><<<(full.x*full.y+63)/64,64,0,stream>>>(zbase,low,zbase,sizes[l-1],Store<T>{out});
+                previous=out;--l;continue;
+            }
             const auto read=Read<T>{zbase,previous,full,l+1<lz?sizes[l+1]:dim3(0,0,0)};
             T* dst=(l&1)?aux:b;const dim3 n=sizes[l];
             constexpr int Z=sizeof(T)==4?16:8;

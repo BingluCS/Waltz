@@ -1,8 +1,7 @@
-# Waltz CPU and canonical CUDA profile
+# Waltz CPU
 
 The CPU C API is [waltz_cpu.h](include/waltz_cpu.h). A scalar path is the
-reference, and runtime dispatch enables AVX2/FMA where available. Build and
-test without CUDA:
+reference. CPU builds work independently of the CUDA and HIP toolchains.
 
 ```bash
 cmake -S cpu -B cpu/build -DCMAKE_BUILD_TYPE=Release
@@ -28,10 +27,29 @@ cpu/build/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 field.waltz auto
 cpu/build/waltz_cpu_cli d f32 72 70 25 0.001 field.waltz output.f32 auto
 ```
 
-On AVX2/FMA CPUs, `auto` fuses FP32 quantization and Morton ordering: each
-brick writes magnitudes and signs directly for the existing WZP encoder.
-This avoids a full-volume intermediate pass without changing the archive
-bytes. FP64 and scalar encoding keep their original paths.
+## Runtime dispatch
+
+On x86-64, CMake builds the vector kernels in separate objects when the
+compiler supports their flags. Keep global compiler flags at the baseline
+ISA for the target machine. The `auto` entry point checks CPUID, OSXSAVE
+and XCR0 before entering vector code.
+
+- The AVX2 path uses FMA, BMI/BMI2, LZCNT and POPCNT.
+- The wide path additionally requires AVX-512F, BW, DQ and VL and OS support
+  for saving mask and ZMM registers. It uses paired Morton writes for
+  complete rows. Both vector paths use cache-blocked lifting and the same
+  AVX2/BMI2 lossless encoder and decoder.
+- Other CPUs, including Apple silicon, use scalar code. To build only
+  the scalar codec, pass `-DWALTZ_CPU_SIMD=OFF`.
+
+For comparisons, set `WALTZ_LIMIT_ISA=avx2` or `WALTZ_LIMIT_ISA=scalar`
+before starting the process. This can only disable faster paths.
+The optional `-DWALTZ_CPU_OPENMP=ON` enables parallel work on independent
+tiles and groups. Use `OMP_NUM_THREADS` to control the team size.
+Transform order, numerical boundaries and archive order are independent
+of thread count. See the [format specification](../include/lossless/README.md).
+
+## GPU interchange
 
 For CUDA interchange, use the normal [WALTZ::d_compress](../include/waltz.hpp)
 API with default settings. Build the interop test against the CUDA library

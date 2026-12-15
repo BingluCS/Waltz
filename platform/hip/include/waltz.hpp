@@ -2,6 +2,8 @@
 #include "utils/wave.hpp"
 
 #include "utils/Config.hpp"
+#include "utils/Archive.hpp"
+#include <vector>
 #include "utils/def.hpp"
 #include "utils/io.hpp"
 #include "utils/Statistics.hpp"
@@ -59,7 +61,8 @@ size_t d_compress(
     throw std::invalid_argument("Waltz requires a 2D or 3D shape");
 }
 
-// Decompress a blob produced by d_compress (device->device).  d_decData must hold
+// Trusted input only. For external files use validate_archive before upload or
+// d_decompress_checked below. Decompress a blob produced by d_compress (device->device).  d_decData must hold
 // config.dimx*config.dimy*config.dimz elements of T. Config must contain the exact
 // original dimensions. A constant record checks them against its header.
 // T must match the archived element size. Nonconstant archives use
@@ -73,6 +76,22 @@ size_t d_decompress(
     if (config.ndims == 3)
         return d_WALTZ_decompress<T, 3>(d_cmpData, d_decData, config, decPath, stream);
     throw std::invalid_argument("Waltz requires a 2D or 3D shape");
+}
+
+// Length-aware device entry point. The extra host pass is intentionally out
+// of the hot path for archives freshly produced by d_compress.
+template<class T>
+size_t d_decompress_checked(const Config& config, char* archive, size_t bytes,
+                            T* output, const char* path, void* stream) {
+    if(!archive || !output || bytes < BlobSize || bytes > compressed_buffer_capacity<T>(config.num))
+        throw std::runtime_error("Invalid Waltz input buffer");
+    std::vector<unsigned char> host(bytes);
+    auto queue = static_cast<hipStream_t>(stream);
+    if (hipMemcpyAsync(host.data(), archive, bytes, hipMemcpyDeviceToHost, queue) != hipSuccess ||
+        hipStreamSynchronize(queue) != hipSuccess)
+        throw std::runtime_error("Cannot read Waltz input");
+    validate_archive<T>(host.data(),bytes,config.dimx,config.dimy,config.dimz);
+    return d_decompress<T>(config,archive,output,path,stream);
 }
 
 } // namespace WALTZ

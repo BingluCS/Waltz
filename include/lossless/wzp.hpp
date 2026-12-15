@@ -11,6 +11,11 @@ namespace WALTZ::lossless {
 // group starts with a LE16 mask and one LE24 record per set bit.
 // Nonzero chunks use the fast bit-plane sparse
 // hierarchy.  All metadata and payload remain device resident.
+// Encode into a caller-owned, 8-byte aligned archive payload or use
+// the internal slab when archive is null.
+void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
+                 cudaStream_t stream, uint32_t* payload_bytes, unsigned char* archive,
+                 size_t capacity);
 void wzp_prealloc(uint32_t n, cudaStream_t stream = 0);
 size_t wzp_maxsize(uint32_t n);
 size_t wzp_encode_with_sign(const uint16_t* input,

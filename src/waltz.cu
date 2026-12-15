@@ -70,12 +70,24 @@ struct CompressionRankGeometry {
 };
 static thread_local CompressionRankGeometry compression_rank;
 
+static sparse::Map proof_map(dim3 n,unsigned bz,bool enable,bool dyadic,int lx,cudaStream_t stream){
+    if(!enable || lx<2 || n.x<64 || n.y<16 || (dyadic&&n.z<64) ||
+       n.y>8*65535 || n.z>65535 || n.x>0x3fffffffu || n.y>0x3fffffffu)return {};
+    static thread_local CompressionWorkspace flags;
+    const unsigned bx=(n.x+15)/16,by=(n.y+15)/16;
+    size_t size=size_t(bx)*by*((n.z+bz-1)/bz)*sizeof(unsigned);
+    unsigned* active=(unsigned*)flags.reserve(size);
+    auto err=cudaMemsetAsync(active,0,size,stream);
+    if(err!=cudaSuccess)throw std::runtime_error("clear activity");
+    return {active,n.x,n.y,bx,by,bz};
+}
+
 static inline size_t blob_align(size_t v) {
     return (v + 7) & ~static_cast<size_t>(7);
 }
 
 struct ArchiveSources {
-    const unsigned char *wzp, *slots;
+    const unsigned char *slots;
     const unsigned *keys, *offsets, *qkeys;
     const void* values;
     const int* qvalues;
@@ -89,16 +101,11 @@ __device__ inline void zero_padding(unsigned char* dst,size_t size) {
 // Size selection, directory placement and side-stream copies share the archive
 // gather. The host reads the scalar result once, after all work is enqueued.
 static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,ArchiveSources s,
-                                       unsigned wzp_blocks,unsigned ng) {
+                                       unsigned ng) {
     const unsigned t=threadIdx.x, block=blockIdx.x;
-    if(block<wzp_blocks) {
-        const size_t mag=h.mag_comp_bytes,start=size_t(block)*4096+t*16;
-        auto* out=dst+sizeof(h);
-        if(start+16<=mag)
-            *reinterpret_cast<uint4*>(out+start)=*reinterpret_cast<const uint4*>(s.wzp+start);
-        else if(start<mag)for(size_t k=start;k<mag;++k)out[k]=s.wzp[k];
-        if(block+1==wzp_blocks)zero_padding(out,mag);
-        if(block || t)return;
+    if (block == 0) {
+        zero_padding(dst + sizeof(h), h.mag_comp_bytes);
+        if (t) return;
     }
     const unsigned width=h.element_bytes();
     const size_t raw=size_t(h.n_pwe)*width, keys_bytes=size_t(h.n_pwe)*4;
@@ -109,7 +116,7 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
     if(packed)h.flags|=2u;
     if(!block) {*reinterpret_cast<WaltzBlobHeader*>(dst)=h;return;}
     auto* repairs=dst+sizeof(h)+align_section(h.mag_comp_bytes);
-    const unsigned g=block-wzp_blocks;
+    const unsigned g=block-1;
     if(g<ng) {
         if(packed) {
             const unsigned off=s.offsets[g], len=s.offsets[g+1]-off;
@@ -232,11 +239,10 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
         quant_value=reinterpret_cast<const int*>(q+span);
     }
     hdr.flags=WaltzBlobHeader::pack_flags(use_dyadic,sizeof(T),PweEncoding::Native);
-    const unsigned wzp_blocks=std::max(1u,unsigned((mag_bytes+4095)/4096));
-    const ArchiveSources sources{static_cast<const unsigned char*>(lossless::wzp_encoded_buf()),slots,
+    const ArchiveSources sources{slots,
         pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>,repair_step};
-    gather_sections<<<wzp_blocks+ng+(qout_count+255)/256,256,0,stream>>>(
-        static_cast<unsigned char*>(output),hdr,sources,wzp_blocks,ng);
+    gather_sections<<<1+ng+(qout_count+255)/256,256,0,stream>>>(
+        static_cast<unsigned char*>(output),hdr,sources,ng);
     check_pwe_cuda(cudaGetLastError());
     if(offsets)check_pwe_cuda(cudaMemcpyAsync(&packed_bytes,offsets+ng,4,cudaMemcpyDeviceToHost,stream));
     check_pwe_cuda(cudaStreamSynchronize(stream));
@@ -335,6 +341,8 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
         throw std::invalid_argument("Waltz: invalid buffers or shape for WZP");
     const uintptr_t src_address=reinterpret_cast<uintptr_t>(d_oridata);
     const uintptr_t dst_address=reinterpret_cast<uintptr_t>(d_cmpData);
+    if (real_error != 0 && (dst_address & 7U))
+        throw std::invalid_argument("Waltz: archive must be 8-byte aligned");
     const size_t dst_capacity = real_error == 0 ? constant::size : compressed_buffer_capacity<T>(config.num);
     if (src_address<=dst_address ? dst_address-src_address<config.num*sizeof(T)
                                  : src_address-dst_address<dst_capacity)
@@ -473,7 +481,9 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     long long magc;
     double t_mag;
 
-    WALTZ::lossless::wzp_encode(d_q_abs, d_q_sign, datasize, cuda_stream);
+    WALTZ::lossless::encode_into(d_q_abs, d_q_sign, datasize, cuda_stream, nullptr,
+        reinterpret_cast<unsigned char*>(d_cmpData) + BlobSize,
+        compressed_buffer_capacity<T>(datasize) - BlobSize);
 
     cudaStreamWaitEvent(cuda_stream1, timer.end, 0);
     cudaMemsetAsync(d_cnt, 0, sizeof(unsigned int), cuda_stream1);
@@ -538,10 +548,10 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     hdr = *g_pipeline_host_header;
     const uint32_t N = config.num;
     dim3 dims(config.dimx, config.dimy, config.dimz);
+    if (!dims.x || !dims.y || !dims.z || dims.x > UINT32_MAX/2U/dims.y/dims.z ||
+        config.num != dims.x*dims.y*dims.z)
+        throw std::invalid_argument("Waltz: invalid output dimensions");
     if (constant::tagged(hdr.flags)) {
-        if (!dims.x || !dims.y || !dims.z || dims.x > UINT32_MAX/2U/dims.y/dims.z ||
-            config.num != dims.x*dims.y*dims.z)
-            throw std::invalid_argument("Waltz: invalid constant output or dimensions");
         const T value = constant::unpack<T>(reinterpret_cast<const unsigned char*>(&hdr),
                                               dims.x, dims.y, dims.z);
         constant::fill<<<constant::blocks(N), 256, 0, cuda_stream>>>(d_decData, N, value);
@@ -549,7 +559,11 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         check_pwe_cuda(cudaStreamSynchronize(cuda_stream));
         return size_t(N)*sizeof(T);
     }
-    if (!WaltzBlobHeader::valid_flags(hdr.flags) || hdr.element_bytes() != sizeof(T) ||
+    if ((reinterpret_cast<uintptr_t>(d_cmpData) & 7U) ||
+        !WaltzBlobHeader::valid_flags(hdr.flags) || hdr.element_bytes() != sizeof(T) ||
+        !(T(hdr.q) > 0) || !std::isfinite(T(hdr.q)) ||
+        hdr.mag_comp_bytes < 4 * ((size_t(N) + 131071) / 131072) ||
+        hdr.mag_comp_bytes > lossless::wzp_maxsize(N) || hdr.mag_comp_bytes > UINT32_MAX ||
         hdr.n_pwe > N || hdr.n_qo > N)
         throw std::runtime_error("invalid Waltz archive header");
     if (hdr.pwe_encoding() == PweEncoding::Packed) {
@@ -615,6 +629,10 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         offsets.bz = dec_quant_bz;
         offsets.device = current_device;
     }
+    // A quantizer exception may introduce a nonzero outside the payload map.
+    sparse::ScopedMap active(proof_map(dims, dec_quant_bz,
+        !hdr.n_qo && hdr.mag_comp_bytes < (size_t(N) + 7) / 8,
+        dec_use_dyadic, hdr.levels_xy, cuda_stream));
     const bool routed=dec_use_dyadic && hdr.levels_xy>1;
     if(routed) {
         lossless::wzp_decode_dyadic(sections.magnitude, N, d_coeff, d_tb,

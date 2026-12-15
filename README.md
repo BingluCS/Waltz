@@ -2,9 +2,9 @@
 
 Waltz is a research implementation of error-bounded lossy compression for
 2D and 3D scientific float32 and float64 fields. It combines CDF 9/7 wavelet transforms,
-fused quantization and block reordering, WZP magnitude/sign coding, and
-reconstruction-error correction. It includes a CUDA codec, a CPU scalar/AVX2
-codec and a separate native AMD/DCU HIP backend.
+quantization, Morton ordering, sparse bitplane coding, and
+reconstruction-error correction. It includes a CUDA codec, a CPU codec with
+scalar, AVX2 and AVX-512 paths and a separate native AMD/DCU HIP backend.
 
 ## Current implementation
 
@@ -13,22 +13,22 @@ codec and a separate native AMD/DCU HIP backend.
   otherwise plane applies all Z levels then all XY levels. No data sampling.
 - CPU, CUDA and HIP apply CDF 9/7 lifting at every level. The inverse
   transform uses the same arithmetic on all three backends.
-- Finalized coefficients are quantized and reordered together. WZP decodes
-  signed magnitudes directly into dequantized, row-major coefficients.
-  The CUDA encoder uses LC-style decoupled lookback across 16-chunk groups:
-  payload offsets follow logical group order, not CTA completion order.
-  This orders the WZP stream, not the separate repair records.
-  Reusable scratch, timing events and geometry-dependent lookup tables are
-  cached; every call recomputes coefficients and repair positions.
+- The encoder splits reordered coefficients into groups of 16 chunks. Each
+  chunk holds up to 8,192 magnitudes and a local stream of nonzero signs.
+  A bitmap skips zero tiles. The [bitplane format](include/lossless/README.md)
+  specifies plane descriptors and raw storage for incompressible chunks.
+- CUDA and HIP use group lookback to write the ordered stream directly after
+  the archive header. Both fuse sign restoration, inverse Morton ordering and
+  dequantization in the decoder. CPU workers use the same group ordering.
 - The encoder sorts repair and quantization-outlier records by index.
   It packs repairs in groups of 128 when that saves space and stores them
   at native precision otherwise. Both encodings preserve the same values.
 
-The transform archive starts with a 32-byte header. All backends accept the
-same all-level lifting format and the [constant record](#constant-fields).
-Convolution, finest-only lifting and the CUDA-specific short-Z layouts are
-unsupported. Rebuild clients using the low-level WZP decode helpers because
-their optional convolution metadata arguments have been removed.
+**Format change.** Transform archives use a 32-byte header with
+`(flags & 0xf8) == 0x90`. Readers reject the previous `0xd8` format.
+To migrate old transform archives, decode them with the matching earlier
+release before recompressing. The [32-byte constant record](#constant-fields)
+is unchanged. CPU, CUDA and HIP use the same representation.
 See the [interop tests](cpu/README.md) and [HIP build guide](platform/hip/README.md).
 
 ## Build
@@ -228,9 +228,15 @@ The compressed-output pointer is required; its capacity must be at least
 does not enable/disable output and does not write a file. File I/O belongs to
 the caller. Supply the original shape and matching template type on decode.
 
+Use an 8-byte-aligned device archive buffer. The standard `d_decompress`
+call assumes trusted device input from `d_compress`. When reading an external
+file, use `WALTZ::validate_archive<T>(host, bytes, nx, ny, nz)` before upload,
+as the GPU CLIs do. For an existing device buffer, use
+`WALTZ::d_decompress_checked<T>(conf, archive, bytes, output, nullptr, stream)`.
+The checked entry point copies the archive to the host for validation.
+The CPU API always takes the actual archive length. These checks detect
+structural errors and truncation. The format has no checksum.
+
 ## Licensing
 
-No project-wide license has been declared. Vendored LC-framework components
-used inside WZP retain their BSD 3-Clause notices; see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Removing the LC backend does
-not remove these component notices.
+No project-wide license has been declared. See [third-party notices](THIRD_PARTY_NOTICES.md).

@@ -73,6 +73,10 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         }
         std::vector<char> saved(bytes);
         ck(hipMemcpy(saved.data(),archive,bytes,hipMemcpyDeviceToHost));
+        bool truncated = false;
+        try { WALTZ::validate_archive<T>(saved.data(), bytes - 1, dims.x, dims.y, dims.z); }
+        catch (const std::runtime_error&) { truncated = true; }
+        require(truncated,"truncated archive accepted");
         size_t section_offset=align8(sizeof(header));
         const size_t lengths[]={size_t(header.mag_comp_bytes),header.pwe_encoding()==WALTZ::PweEncoding::Native?size_t(header.n_pwe)*4U:0U,
             size_t(header.pwe_bytes),size_t(header.n_qo)*4U,size_t(header.n_qo)*4U};
@@ -85,11 +89,11 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         ck(hipMemsetAsync(archive,0,capacity,stream));
         ck(hipMemsetAsync(decoded,0xff,n*sizeof(T),stream));
         ck(hipMemcpyAsync(archive,saved.data(),bytes,hipMemcpyHostToDevice,stream));
-        WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream);
+        WALTZ::d_decompress_checked<T>(config,archive,bytes,decoded,nullptr,stream);
         ck(hipMemcpy(again.data(),decoded,n*sizeof(T),hipMemcpyDeviceToHost));
         require(std::memcmp(again.data(),output.data(),n*sizeof(T))==0,"archive round-trip mismatch");
         auto invalid=header;
-        invalid.flags |= 0x20U; // Nonportable plane-Z variant.
+        invalid.flags = 0xd8U | (header.flags & 7U); // Previous transform format.
         ck(hipMemcpyAsync(archive,&invalid,sizeof(invalid),hipMemcpyHostToDevice,stream));
         bool rejected=false;
         try { WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream); }

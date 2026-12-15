@@ -1,0 +1,68 @@
+# Sparse bitplane stream
+
+CUDA, HIP and CPU use the same little-endian format. A transform archive
+has a 32-byte header. Byte zero has tag `0x90` in bits 7–3. Bits 2, 1 and 0
+select FP64, packed pointwise repairs and dyadic lifting respectively. Bytes
+1–3 contain the XY and Z level counts and the reorder depth. The header
+also contains the repair byte count (offset 4), binary64 quantum (8),
+lossless stream length (16), repair count (24) and outlier count (28).
+See [Blob.hpp](../utils/Blob.hpp) for exact field types. Constant records
+have a separate tag and no additional sections.
+
+## Directory and chunk payloads
+
+The magnitude/sign stream begins at byte 32. It partitions the Morton-ordered
+sequence into chunks of 8,192 unsigned 16-bit magnitudes, then into groups
+of 16 chunks. The last chunk or group can be partial.
+
+1. A directory holds one little-endian 32-bit offset per group, relative to
+   the end of the directory. An empty group uses `UINT32_MAX` and has no body.
+2. Each nonempty group starts with a 16-bit chunk mask. One 24-bit record
+   follows per set bit, in increasing chunk order. The low 14 bits give
+   the magnitude byte count. Code `0x3fff` means raw magnitudes. The upper
+   10 bits give the sign byte count, with zero representing 1,024 bytes.
+3. The records are followed by the active chunks in order. Each chunk
+   contains its magnitudes followed by one sign bit per nonzero value, in
+   sample order, least significant bit first. A set bit indicates negative.
+   Unused high bits in the last sign byte are zero.
+
+## Coded magnitudes
+
+A 32-bit mask identifies active 256-sample tiles. A four-bit width minus
+one follows for each active tile, packed low nibble first and padded to
+a byte. Each tile contributes that many bitplanes in ascending order.
+Values outside a partial tile are zero. A plane consists of 32 bytes,
+one bit per magnitude. Each byte covers eight consecutive samples.
+
+The next part contains two-bit tags for all planes followed immediately
+by one two-bit side code per tag 2. This combined sequence is padded to
+a byte. All descriptors follow in order, then all literals.
+
+| Tag | Descriptor | Literals |
+|---|---|---|
+| 0 | None | None, all zero |
+| 1 | None | 32 original bytes |
+| 2 | 16-bit short descriptor | Selected bytes or a repeated-bit mask |
+| 3 | 32-bit byte occupancy mask | Selected bytes |
+
+For tag 2, side codes 0 and 1 place the 16-bit descriptor in the low
+or high half of the byte mask. Code 3 repeats it in both halves.
+Code 2 stores two byte positions in the descriptor. Its reserved value
+`0x8000` consumes a 32-bit literal mask whose set bits each expand to
+`0xff`. Ordinary selected bytes appear in ascending position order.
+
+Encoding uses fixed rules. A nonzero plane with at least 28 occupied
+bytes is stored verbatim. The repeated-bit form covers 5–27 occupied bytes
+when all are `0xff`. Other planes use a short descriptor when possible
+and the full byte mask otherwise. A chunk whose coded magnitudes would
+reach the raw length or the reserved length code uses raw storage.
+
+## Reader contract
+
+The outer archive aligns each section to eight bytes. Following the
+lossless stream are native repair indices (absent for packed repairs),
+repair data, quantization outlier indices and their values. The shape
+and sample type must be supplied by the caller. The CLI checks the
+directory, descriptors, literal extents, sign counts and repair/outlier
+bounds before device decode. See [Archive.hpp](../utils/Archive.hpp)
+and [Bitplanes.hpp](../utils/Bitplanes.hpp).

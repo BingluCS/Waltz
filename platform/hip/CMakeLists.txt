@@ -28,7 +28,7 @@ endif()
 add_library(waltz_hip SHARED src/waltz.hip src/lossless/wzp.hip)
 target_include_directories(waltz_hip
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
-  PRIVATE src include/lossless/lc)
+  PRIVATE src)
 target_compile_definitions(waltz_hip PUBLIC WALTZ_DCU_TUNED=$<BOOL:${WALTZ_DCU_TUNED}>)
 target_compile_options(waltz_hip PRIVATE -O3 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee)
 
@@ -64,6 +64,8 @@ install(TARGETS waltz_hip waltz waltz_cpu waltz_cpu_cli
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
   RUNTIME DESTINATION bin)
-install(DIRECTORY include/ DESTINATION include PATTERN "Blob.hpp" EXCLUDE)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../include/utils/Blob.hpp" DESTINATION include/utils)
+install(DIRECTORY include/ DESTINATION include PATTERN "Blob.hpp" EXCLUDE PATTERN "PackedPwe.hpp" EXCLUDE PATTERN "Archive.hpp" EXCLUDE)
+foreach(header Blob PackedPwe Archive Constant Bitplanes)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../include/utils/${header}.hpp" DESTINATION include/utils)
+endforeach()
 install(FILES "${WALTZ_CPU_DIR}/include/waltz_cpu.h" DESTINATION include)

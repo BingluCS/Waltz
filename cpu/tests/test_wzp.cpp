@@ -9,18 +9,6 @@
 #include <stdexcept>
 #include <vector>
 
-// Optional byte-for-byte oracle from the original scalar LC components:
-// -DWALTZ_TEST_LC_REFERENCE -I/path/to/LC-framework/components
-// No external LC source is needed to build or use the CPU library.
-#if defined(WALTZ_TEST_LC_REFERENCE)
-#include <cassert>
-using byte = unsigned char;
-static constexpr int CS = 16384;
-#include "h_BIT_2.h"
-#include "include/h_RZE.h"
-#undef swp
-#endif
-
 namespace {
 
 using waltz_cpu_detail::wzp_decode;
@@ -69,87 +57,6 @@ std::vector<std::uint8_t> encode(const std::vector<std::uint16_t>& mag,
     return archive;
 }
 
-#if defined(WALTZ_TEST_LC_REFERENCE)
-std::vector<std::uint8_t> reference_encode(const std::vector<std::uint16_t>& mag,
-                                         const std::vector<std::uint32_t>& signs) {
-    const std::uint32_t n = static_cast<std::uint32_t>(mag.size());
-    const std::uint32_t chunks = (n + 8191u) / 8192u;
-    const std::uint32_t groups = (chunks + 15u) / 16u;
-    const std::size_t header = std::size_t(groups) * 4u + std::size_t(chunks) * 3u;
-    std::vector<std::uint8_t> archive(wzp_max_bytes(n), 0);
-    std::size_t cursor = header;
-    alignas(16) std::uint8_t raw[CS];
-    alignas(16) std::uint8_t bit[CS];
-    alignas(16) std::uint8_t rze[CS];
-    for (std::uint32_t group = 0; group != groups; ++group) {
-        bool nonzero_group = false;
-        for (std::uint32_t chunk = group * 16u; chunk != std::min(chunks, group * 16u + 16u); ++chunk) {
-            const std::uint32_t base = chunk * 8192u;
-            const std::uint32_t count = std::min(8192u, n - base);
-            std::uint32_t nnz = 0;
-            for (std::uint32_t i = 0; i != count; ++i) {
-                raw[i * 2u] = static_cast<std::uint8_t>(mag[base + i]);
-                raw[i * 2u + 1u] = static_cast<std::uint8_t>(mag[base + i] >> 8u);
-                nnz += mag[base + i] != 0;
-            }
-            if (nnz == 0)
-                continue;
-            if (!nonzero_group) {
-                put32(archive.data() + group * 4u, static_cast<std::uint32_t>(cursor - header));
-                nonzero_group = true;
-            }
-            int compressed = static_cast<int>(count * 2u);
-            h_BIT_2(compressed, raw, bit);
-            const bool good = h_RZE<byte>(compressed, bit, rze);
-            const bool store_raw = !good || compressed >= static_cast<int>(count * 2u);
-            const std::uint32_t stored = store_raw ? count * 2u : static_cast<std::uint32_t>(compressed - 2);
-            if (store_raw) {
-                for (std::uint32_t i = 0; i != count; ++i) {
-                    archive[cursor + i * 2u] = static_cast<std::uint8_t>(mag[base + i]);
-                    archive[cursor + i * 2u + 1u] = static_cast<std::uint8_t>(mag[base + i] >> 8u);
-                }
-            } else {
-                std::memcpy(archive.data() + cursor, rze, stored);
-            }
-            const std::uint32_t sign_bytes = (nnz + 7u) / 8u;
-            std::uint32_t rank = 0;
-            for (std::uint32_t i = 0; i != count; ++i) {
-                if (mag[base + i] == 0)
-                    continue;
-                const std::uint32_t global = base + i;
-                if ((signs[global >> 5u] >> (global & 31u)) & 1u)
-                    archive[cursor + stored + (rank >> 3u)] |= static_cast<std::uint8_t>(1u << (rank & 7u));
-                ++rank;
-            }
-            put24(archive.data() + groups * 4u + chunk * 3u,
-                  (store_raw ? 0x3fffu : stored) | ((sign_bytes == 1024u ? 0u : sign_bytes) << 14u));
-            cursor += stored + sign_bytes;
-        }
-    }
-    archive.resize(cursor);
-    std::vector<uint8_t> compact(groups*4);
-    for(unsigned g=0;g<groups;++g) {
-        const unsigned first=g*16,last=std::min(chunks,first+16);
-        uint16_t mask=0;uint32_t len=0;
-        for(unsigned c=first;c<last;++c) {
-            uint32_t m=get24(archive.data()+4*groups+3*c),v=m&0x3fff;
-            if(!v)continue;
-            mask|=1u<<(c-first);
-            len+=(v==0x3fff?2u*std::min(8192u,n-8192*c):v)+(m>>14?m>>14:1024u);
-        }
-        put32(compact.data()+4*g,mask?uint32_t(compact.size()-groups*4):UINT32_MAX);
-        if(!mask)continue;
-        compact.push_back(uint8_t(mask));compact.push_back(uint8_t(mask>>8));
-        for(unsigned c=first;c<last;++c)if(mask&(1u<<(c-first))) {
-            const uint8_t* p=archive.data()+4*groups+3*c;compact.insert(compact.end(),p,p+3);
-        }
-        const uint8_t* p=archive.data()+header+get32(archive.data()+4*g);
-        compact.insert(compact.end(),p,p+len);
-    }
-    return compact;
-
-}
-#endif
 
 void check_decode(const std::vector<std::uint8_t>& archive,
                   const std::vector<std::uint16_t>& expected,
@@ -236,9 +143,6 @@ void round_trips() {
             require(archive.size() <= wzp_max_bytes(n), "maximum size bound is wrong");
             check_decode(archive, mag, signs);
             check_decode(archive, mag, signs, false);
-#if defined(WALTZ_TEST_LC_REFERENCE)
-            require(archive == reference_encode(mag, signs), "encoded bytes differ from scalar LC reference");
-#endif
             if (n > 16u * 8192u)
                 check_decode(reverse_groups(archive, n), mag, signs);
             if (n != 0) {
@@ -251,9 +155,6 @@ void round_trips() {
         }
     }
     std::printf("WZP: %u scalar/AVX2 byte-identical pattern/size round trips passed", cases);
-#if defined(WALTZ_TEST_LC_REFERENCE)
-    std::printf(" (exact scalar LC byte comparison enabled)");
-#endif
     std::printf("\n");
 }
 
@@ -279,7 +180,7 @@ void malformed_tests() {
     malformed(bad, 8192);
     bad = valid;
     const std::uint32_t stored = get24(bad.data() + 6) & 0x3fffu;
-    std::memset(bad.data() + 9u + stored - 4u, 0xff, 4);
+    std::memset(bad.data() + 9u + stored - 4u, 0, 4);
     malformed(bad, 8192);
     bad = valid;
     bad[9] = 0;

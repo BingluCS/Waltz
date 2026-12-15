@@ -28,7 +28,7 @@ template<class T> struct Device {
 
 void run(unsigned n, unsigned pattern) {
     using namespace WALTZ::lossless;
-    std::vector<uint16_t> mag(n), codes(n), escapes(n);
+    std::vector<uint16_t> mag(n);
     std::vector<uint32_t> signs((n+31)/32);
     uint32_t state=19;
     for (unsigned i=0; i<n; ++i) {
@@ -44,8 +44,6 @@ void run(unsigned n, unsigned pattern) {
         mag[i]=uint16_t(value);
         const unsigned neg=value ? state>>31 : 0;
         signs[i>>5]|=neg<<(i&31);
-        codes[i]=uint16_t(std::min(value,32767u)|(neg<<15));
-        if (value>=32767) escapes[i]=uint16_t(value);
     }
     std::vector<uint8_t> expected(waltz_cpu_detail::wzp_max_bytes(n));
     const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size(),false);
@@ -63,13 +61,6 @@ void run(unsigned n, unsigned pattern) {
     };
     wzp_encode_archive(in.data,bits.data,n,0,result.data);
     compare();
-#if WALTZ_TEST_PACKED
-    Device<uint32_t> escape_words((n+1)/2);
-    check(hipMemcpy(escape_words.data,escapes.data(),n*sizeof(uint16_t),hipMemcpyHostToDevice));
-    in.load(codes);
-    wzp_encode_packed_archive(in.data,escape_words.data,n,0,result.data);
-    compare();
-#endif
     Device<uint8_t> archive(size);
     archive.load(expected);
     check(hipMemset(bits.data,0xcd,signs.size()*sizeof(uint32_t)));

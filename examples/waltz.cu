@@ -61,14 +61,14 @@ void Waltz_decompress(const char* cmpPath, const char* decPath, const WALTZ::Con
     if (!file || file.tellg() < static_cast<std::streamoff>(sizeof(WALTZ::WaltzBlobHeader)))
         throw std::runtime_error("Cannot read compressed file or header is incomplete");
     const size_t cmp_size = static_cast<size_t>(file.tellg());
+    if (cmp_size > WALTZ::compressed_buffer_capacity<T>(conf.num))
+        throw std::runtime_error("Archive exceeds capacity for this shape");
     std::unique_ptr<char[]> h_cmpdata(new char[cmp_size]);
     file.seekg(0);
     if (!file.read(h_cmpdata.get(), cmp_size))
         throw std::runtime_error("Cannot read compressed file");
 
-    if (WALTZ::constant::tagged(static_cast<unsigned char>(h_cmpdata[0])) &&
-        cmp_size != WALTZ::constant::size)
-        throw std::runtime_error("Invalid constant archive length");
+    WALTZ::validate_archive<T>(h_cmpdata.get(), cmp_size, conf.dimx, conf.dimy, conf.dimz);
 
     char* d_cmpdata = nullptr;
     T* d_decdata = nullptr;

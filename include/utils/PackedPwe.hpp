@@ -10,7 +10,7 @@
 // Gap bits, optional signed byte codes (zero = exception), and exact exception
 // bits follow. Bits are least-significant first. All padding is zero.
 namespace WALTZ::packed_pwe {
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define PW_HD __host__ __device__
 #else
 #define PW_HD
@@ -20,7 +20,7 @@ PW_HD inline unsigned groups(unsigned n) { return n / block + (n % block != 0); 
 PW_HD inline unsigned bitbytes(unsigned n, unsigned w) { return (n * w + 7) / 8; }
 PW_HD inline unsigned align4(unsigned n) { return (n + 3) & ~3u; }
 PW_HD inline unsigned width(uint64_t x) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return x ? 64 - __clzll(x) : 0;
 #else
     return x ? 64 - __builtin_clzll(x) : 0;
@@ -100,7 +100,7 @@ template<class U> PW_HD inline uint8_t packed_byte(const U* tokens,unsigned n,un
 }
 PW_HD inline uint64_t unpack(const uint8_t* p,unsigned i,unsigned w) {
     if (!w) return 0;
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     // Record ends are 4-byte aligned. Read only words intersecting this token.
     const unsigned bit=i*w;
     const uintptr_t addr=reinterpret_cast<uintptr_t>(p+bit/8);

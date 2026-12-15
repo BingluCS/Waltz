@@ -1,7 +1,11 @@
 # Waltz on Hygon DCU
 
 The HIP backend supports 2D and 3D fields in FP32 and FP64. It shares
-the archive format, CLI parser and CPU implementation with the CUDA build.
+the [sparse bitplane format](../../include/lossless/README.md), CLI parser and
+CPU implementation with the CUDA build. The native wave64 path separates
+depth and plane lifting when the grid and alignment permit. Compression
+writes the group payload directly into the final archive. The standard
+32-byte constant record is unchanged.
 
 ## Build with DTK 26.04
 

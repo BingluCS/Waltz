@@ -185,17 +185,22 @@ inline U encode_planes(const H *x, U ac, B *dst) {
     memcpy(dst + 4 + nw + nt + nd, literal, nv);
     return len;
 }
-inline void decode_planes(const B *p, H *x, U *m) {
+inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
+    if (bytes < 4) return false;
+    const B *end = p + bytes;
     U ac = rd<U>(p), na = pc(ac), np = 0, nd = 0;
+    if (!ac || (ac >> ((count - 1) / 256)) > 1 || bytes < 4 + (na + 1) / 2) return false;
     const B *widths = p + 4;
     for (U i = 0; i < na; i++) np += 1 + ((widths[i / 2] >> (4 * (i % 2))) & 15);
     const B *tags = widths + (na + 1) / 2;
+    if (U(end - tags) < (np + 3) / 4) return false;
     U ns = 0, si = np;
     for (U i = 0; i < np; i++) {
         U t = tags[i / 4] >> (2 * (i % 4)) & 3;
         nd += t >= 2 ? 2 * (t - 1) : 0;
         ns += t == 2;
     }
+    if (U(end - tags) < (np + ns + 3) / 4 + nd) return false;
     const B *desc = tags + (np + ns + 3) / 4;
     const B *lit = desc + nd;
     U r = 0, j = 0;
@@ -214,6 +219,7 @@ inline void decode_planes(const B *p, H *x, U *m) {
 #endif
         for (U b = 0; b < w; b++, j++) {
             U t = tags[j / 4] >> (2 * (j % 4)) & 3;
+            if ((!t && b + 1 == w) || (t == 1 && end - lit < 32)) return false;
 #if WALTZ_VECTOR
             if (t == 1) {
                 wr(planes[b], rd<V>(lit));
@@ -232,11 +238,15 @@ inline void decode_planes(const B *p, H *x, U *m) {
                 memset(planes[b], 0, 32);
 #endif
                 U mask = 0;
+                bool implicit_ones = false;
                 if (t == 2) {
                     U side = (tags[si / 4] >> (2 * (si % 4))) & 3, d = rd<H>(desc);
                     si++;
-                    if (side == 2 && (d >> 15)) {
+                    if (side == 2 && d == 0x8000) {
+                        if (end - lit < 4) return false;
                         U bits = rd<U>(lit);
+                        if (!bits) return false;
+                        implicit_ones = true;
                         lit += 4;
 #if WALTZ_VECTOR
                         for (int k = 0; k < 4; k++) {
@@ -246,17 +256,20 @@ inline void decode_planes(const B *p, H *x, U *m) {
 #else
                         for (int k = 0; k < 32; k++) ((B *)planes[b])[k] = ((bits >> k) & 1) * 255;
 #endif
-                    } else
+                    } else {
+                        if (side == 2 && (desc[0] >= 32 || desc[1] >= 32)) return false;
                         mask = side == 0   ? d
                                : side == 1 ? d << 16
                                : side == 2 ? ((1u << desc[0]) | (1u << desc[1]))
                                            : d * 65537u;
+                    }
                     desc += 2;
                 }
                 if (t == 3) {
                     mask = rd<U>(desc);
                     desc += 4;
                 }
+                if (t && !implicit_ones && (!mask || U(end - lit) < pc(mask))) return false;
                 for (; mask; mask &= mask - 1) ((B *)planes[b])[low(mask)] = *lit++;
             }
 #if WALTZ_VECTOR
@@ -285,6 +298,7 @@ inline void decode_planes(const B *p, H *x, U *m) {
         }
 #endif
     }
+    return lit == end;
 }
 static size_t encode_groups(const H *mag, const U *sg, U n, B *out) {
     U groups = (n + 131071) / 131072;
@@ -350,11 +364,12 @@ static size_t encode_groups(const H *mag, const U *sg, U n, B *out) {
     }
     return p - out;
 }
-void decode(const B *in, U n, H *mag, U *sg) {
+bool decode(const B *in, U n, H *mag, U *sg) {
+    int invalid = 0;
     U groups = (n + 131071) / 131072;
     alignas(32) H tail[8192];
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) private(tail)
+#pragma omp parallel for schedule(static) private(tail) reduction(| : invalid)
 #endif
     for (U g = 0; g < groups; g++) {
         U off = rd<U>(in + 4 * g), g0 = g * 131072, num = std::min(n - g0, 131072u);
@@ -379,9 +394,17 @@ void decode(const B *in, U n, H *mag, U *sg) {
                 len = sz * 2;
                 memcpy(x, p, len);
                 active(x, m);
-            } else
-                decode_planes(p, x, m);
-            if (sz < 8192) memcpy(mag + b, x, sz * 2);
+            } else if (!decode_planes(p, len, sz, x, m)) {
+                invalid = 1;
+                break;
+            }
+            if (sz < 8192) {
+                const U rem = sz % 32;
+                if (rem && (m[sz / 32] >> rem)) invalid = 1;
+                for (U i = (sz + 31) / 32; i < 256; ++i)
+                    if (m[i]) invalid = 1;
+                memcpy(mag + b, x, sz * 2);
+            }
             p += len;
             U bits = 0;
             L z = 0;
@@ -399,6 +422,10 @@ void decode(const B *in, U n, H *mag, U *sg) {
                         z |= L(u) << bits;
                         bits += 8 * size;
                         q += size;
+                        if (bits < cnt) {
+                            invalid = 1;
+                            break;
+                        }
                     }
 #if WALTZ_VECTOR
                     sg[b / 32 + i] = _pdep_u32(z, m[i]);
@@ -410,8 +437,11 @@ void decode(const B *in, U n, H *mag, U *sg) {
                     bits -= cnt;
 #endif
                 }
+            // The decoder must consume exactly ceil(nnz/8) sign bytes.
+            if (q != p || bits >= 8 || z != 0) invalid = 1;
         }
     }
+    return !invalid;
 }
 
 // Each worker emits complete groups. A deterministic byte prefix fixes placement

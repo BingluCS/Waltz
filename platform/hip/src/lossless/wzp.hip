@@ -1093,7 +1093,13 @@ size_t wzp_encode_with_sign(const uint16_t* input,
 }
 
 void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
-                 hipStream_t stream,uint32_t* payload_bytes,byte* archive,size_t capacity){
+                 hipStream_t stream, uint32_t* payload_bytes, byte* archive, size_t capacity) {
+    encode_into(input, sign_bitmap, n, stream, payload_bytes, archive, capacity, nullptr, nullptr);
+}
+
+void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
+                 hipStream_t stream, uint32_t* payload_bytes, byte* archive, size_t capacity,
+                 hipStream_t producer, hipEvent_t ready){
     const size_t bound=wzp_maxsize(n);
     if (!n || bound>UINT32_MAX || (archive && ((uintptr_t(archive)&7) || bound>capacity)))
         throw std::invalid_argument("invalid WZP archive capacity or alignment");
@@ -1113,8 +1119,16 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
     WZPConfig::signed_payload_offset = metadata_offset;
     const byte* const raw = reinterpret_cast<const byte*>(input);
     byte* const metadata = WZPConfig::cmpdata + ((WZPConfig::blob_capacity+255u)&~size_t(255));
+    // Reset and clear on the producer queue before handing off the input.
+    const hipStream_t prep = ready ? producer : stream;
+    reset_counter_kernel<<<1, 1, 0, prep>>>();
+    check_hip(hipGetLastError());
+    check_hip(hipMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), prep));
+    if (ready) {
+        check_hip(hipEventRecord(ready, producer));
+        check_hip(hipStreamWaitEvent(stream, ready, 0));
+    }
     check_hip(hipEventRecord(WZPConfig::timing_begin, stream));
-    check_hip(hipMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), stream));
     const unsigned workers = WALTZ_DCU_TUNED
         ? std::min<unsigned>(chunks, WZPConfig::workers) : 512;
     encode_kernel<<<workers, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
@@ -1126,7 +1140,6 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
         check_hip(hipMemcpyFromSymbolAsync(WZPConfig::host_results + 1, nnz_counter, sizeof(uint32_t), 0, hipMemcpyDeviceToHost, stream));
     }
     check_hip(hipEventRecord(WZPConfig::timing_end, stream));
-    reset_counter_kernel<<<1, 1, 0, stream>>>();
     check_hip(hipGetLastError());
 }
 

@@ -1,4 +1,5 @@
 #include "../src/wzp_cpu.hpp"
+#include "../../include/utils/Bitplanes.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -255,6 +256,8 @@ void mutation_tests() {
             } catch (const std::runtime_error&) {
             }
         }
+        require(accepted[0] == WALTZ::planes::valid(archive.data(), archive.size(), n),
+                "fused decoder and archive validator disagree");
         require(accepted[0] == accepted[1], "scalar/AVX2 mutation acceptance differs");
         if (accepted[0])
             require(output == scalar_output && output_sign == scalar_sign,

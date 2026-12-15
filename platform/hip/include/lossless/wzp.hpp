@@ -16,6 +16,11 @@ namespace WALTZ::lossless {
 void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
                  hipStream_t stream, uint32_t* payload_bytes, unsigned char* archive,
                  size_t capacity);
+// Overlap with work submitted after the hand-off on producer. Both queues
+// must have completed before workspace reuse. The caller owns ready.
+void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
+                 hipStream_t stream, uint32_t* payload_bytes, unsigned char* archive,
+                 size_t capacity, hipStream_t producer, hipEvent_t ready);
 void wzp_prealloc(uint32_t n, hipStream_t stream = 0);
 size_t wzp_maxsize(uint32_t n);
 size_t wzp_encode_with_sign(const uint16_t* input,

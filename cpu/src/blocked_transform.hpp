@@ -552,6 +552,7 @@ template <class T> struct Block : Wide<T> {
     const Activity *const mask = &activity;
     const T *src;
     T *dst;
+    T *low = nullptr;
     int nx, ny, nz;
     size_t stride, plane;
     Block(const T *in, T *out, Shape d, Shape ac)
@@ -612,7 +613,10 @@ template <class T> struct Block : Wide<T> {
 #else
                 int pitch = X + 16, area = X * Y;
 #endif
-        T *rows = buf + L * area;
+        constexpr int strip = 8;
+        constexpr int depth = Z + 8;
+        if constexpr (XYZ) area = X * strip + 64 / sizeof(T);
+        T *rows = buf + (XYZ ? depth : L) * area;
 #if WALTZ_WIDE
         int ix[512];
         for (int x = 0; x < X + 2 * W; x += W) {
@@ -622,10 +626,10 @@ template <class T> struct Block : Wide<T> {
 #endif
         size_t ys[136];
         for (int j = 0; j < Y + 8; j++) ys[j] = stride * mirror(r.y + j - 4, ny);
-        for (int t = 0; t < L; t++) {
+        auto produce = [&](int t, int y0, int height) {
             int z = XYZ ? mirror(r.z + t - 4, nz) : r.z + t;
             auto base = src + plane * z;
-            for (int h = 0; h < Y; h += 8) {
+            for (int h = y0; h < y0 + height; h += 8) {
 #if WALTZ_WIDE
                 for (int x = 0; x < X + 2 * W; x += W) {
 #else
@@ -653,32 +657,46 @@ template <class T> struct Block : Wide<T> {
                             });
                 }
                 for (int j = 0; j < 8; j++)
-                    S::template horizontal<false>(rows + j * pitch, buf + t * area + (h + j) * X, X);
+                    S::template horizontal<false>(rows + j * pitch, buf + (XYZ ? t % depth : t) * area + (h - y0 + j) * X, X);
             }
-        }
-        for (int y = 0; y < r.h; y++) {
+        };
+        auto consume = [&](int y, int y0, int t) {
             int oy = band(r.y + y, ny);
             for (int side = 0; side < 2; side++) {
                 int x0 = r.x / 2 + side * half(nx), w = (r.w + 1 - side) / 2;
-                auto base = buf + X * y + side * (X / 2);
+                auto base = buf + X * (y - y0) + side * (X / 2);
+                auto low_dst = low && !side && !((r.y + y) & 1) ? low : dst;
                 if constexpr (!XYZ) {
-                    for (int t = 0; t < r.l; t++)
-                        if (w) memcpy(dst + at(x0, oy, r.z + t), base + t * area, w * sizeof(T));
-                } else
-                    for (int t = 0; t < r.l; t += Z) {
-                        for (int x = 0; x < w; x += W) {
-                            auto p = base + t * area + x;
-                            S::template vertical<false, Z>(
-                                [&](int j) { return S::load(p + j * area); },
-                                [&](int j, V a, V b) {
-                                    int z = r.z + t + j;
-                                    if (z >= nz) return;
-                                    S::put(dst + at(x0 + x, oy, z / 2), a, w - x);
-                                    if (z + 1 < nz) S::put(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
-                                });
-                        }
+                    if (w) memcpy(low_dst + at(x0, oy, r.z + t), base + t * area, w * sizeof(T));
+                } else {
+                    for (int x = 0; x < w; x += W) {
+                        auto p = base + x;
+                        S::template vertical<false, Z>(
+                            [&](int j) { return S::load(p + ((t + j) % depth) * area); },
+                            [&](int j, V a, V b) {
+                                int z = r.z + t + j;
+                                if (z >= nz) return;
+                                S::put(low_dst + at(x0 + x, oy, z / 2), a, w - x);
+                                if (z + 1 < nz) S::put(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
+                            });
                     }
+                }
             }
+        };
+        if constexpr (XYZ) {
+            // The ring retains all eight overlapping planes while Z advances
+            // by one numerical tile. Each XY plane is produced only once.
+            for (int y0 = 0; y0 < Y; y0 += strip) {
+                int height = min(Y - y0, strip);
+                for (int t = 0; t < r.l; t += Z) {
+                    for (int j = t ? 8 : 0; j < depth; ++j) produce(t + j, y0, height);
+                    for (int y = y0; y < min(y0 + height, r.h); ++y) consume(y, y0, t);
+                }
+            }
+        } else {
+            for (int t = 0; t < L; ++t) produce(t, 0, Y);
+            for (int y = 0; y < r.h; ++y)
+                for (int t = 0; t < r.l; ++t) consume(y, 0, t);
         }
     }
     template <bool XYZ, bool Sparse = false> void synthesis(Region r, T *buf) const {
@@ -776,9 +794,11 @@ template <class T> struct Block : Wide<T> {
                                 qbits = 17;
                         }
                         auto load = [&](int j) {
-                            if (regular[x]) return S::load(p + off[j] + col[x]);
+                            auto line = low && !(y & 1) && x < pitch / 2 && !(j & 1)
+                                          ? low + ys[y] : p;
+                            if (regular[x]) return S::load(line + off[j] + col[x]);
 #if WALTZ_WIDE
-                            return gather_edge(p + off[j], col + x);
+                            return gather_edge(line + off[j], col + x);
 #else
                                     T q[W];
                                     for (int l = 0; l < W; l++) q[l] = p[off[j] + col[x + l]];
@@ -864,6 +884,7 @@ template <class T> struct Block : Wide<T> {
                         for (int y = 0; y < Y + 8; y++) {
 #endif
                     auto p = src + ys[y] + plane * (r.z + t);
+                    auto pl = (low && !(y & 1)) ? low + ys[y] + plane * (r.z + t) : p;
                     if constexpr (Sparse) {
                         unsigned k = bands >> (2 * (y & 1));
                         if (!(k & 3)) {
@@ -871,25 +892,25 @@ template <class T> struct Block : Wide<T> {
                             continue;
                         }
                         if (!(k & 2) && start >= 0 && start + X / 2 + W <= nx / 2) {
-                            S::template horizontal<true, true>(p + start, rows + y * X, X);
+                            S::template horizontal<true, true>(pl + start, rows + y * X, X);
                             continue;
                         }
                     }
                     if (start >= 0 && start + X / 2 + W <= nx / 2)
-                        S::template horizontal<true>(p + start, rows + y * X, X, p + start + n0);
+                        S::template horizontal<true>(pl + start, rows + y * X, X, p + start + n0);
                     else {
                         int j = 0;
                         for (; j < lo; j++) {
-                            buf[j] = p[col[j]];
+                            buf[j] = pl[col[j]];
                             buf[j + count] = p[col[j + count]];
                         }
                         if (end > lo) {
-                            memcpy(buf + lo, p + (start + lo), sizeof(T) * (end - lo));
+                            memcpy(buf + lo, pl + (start + lo), sizeof(T) * (end - lo));
                             memcpy(buf + count + lo, p + (start + lo + n0), sizeof(T) * (end - lo));
                             j = end;
                         }
                         for (; j < count; j++) {
-                            buf[j] = p[col[j]];
+                            buf[j] = pl[col[j]];
                             buf[j + count] = p[col[j + count]];
                         }
                         S::template horizontal<true>(buf, rows + y * X, X);
@@ -916,7 +937,7 @@ struct NoHook {
     void operator()(Region) const {}
 };
 template <class T, bool I, class Hook = NoHook>
-void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, Hook hook = {}) {
+void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, Hook hook = {}, T *low = nullptr) {
     constexpr int Z = sizeof(T) == 4 ? 16 : 8;
     int bx = opt.bx, by = opt.by, bz = mode == XY ? 1 : mode == Zonly || I ? std::max(Z, opt.bz) : opt.bz;
     if (mode == Zonly || I) bz = ceildiv(bz, Z) * Z;
@@ -939,12 +960,15 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
 #endif
     int sx = ceildiv(ac.nx, bx), sy = ceildiv(ac.ny, by), sz = ceildiv(ac.nz, bz);
     Block<T> b(src, dst, full, ac);
+    b.low = low;
     int count = sx * sy * sz;
 #pragma omp parallel if (count > 1)
     {
         static thread_local std::vector<T> pool;
 #if WALTZ_WIDE
         size_t need = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
+        if constexpr (!I)
+            if (mode == XYZ) need = size_t(bx * 8 + 64 / sizeof(T)) * (Z / 2 + 8) + 8 * (bx + 2 * Wide<T>::W);
         if (mode != Zonly && pool.size() < need + 64 / sizeof(T)) pool.resize(need + 64 / sizeof(T));
         T *buf = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63));
 #else
@@ -1084,7 +1108,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
 }
 template <class T, bool I, class Hook = NoHook>
 void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, Hook hook = {},
-         T *final = nullptr) {
+         T *final = nullptr, T *bands = nullptr) {
     if (!final) final = tmp;
     Shape shape = full, sz[10];
     Pass kind[10];
@@ -1119,13 +1143,19 @@ void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, 
         hook({0, 0, 0, int(full.nx), int(full.ny), int(full.nz)});
         return;
     }
+    // Two disjoint X ranges at the full pitch hold alternating low bands.
+    // Each detail is written only at its final location.
+    T *prior = nullptr;
+    // The wide kernel aligns each inverse X half to a vector. Keep the
+    // contiguous input for narrower kernels whose vectors can straddle it.
+    if (!WALTZ_WIDE || n < 2) bands = nullptr;
     for (int k = 0; k < n; k++) {
         int j = I ? n - 1 - k : k;
         Shape s = sz[j];
         if constexpr (I) {
             if (j == 0) {
                 if (!dyadic && lz) {
-                    apply<T, true>(data, tmp, full, s, kind[j], opt);
+                    apply<T, true>(data, tmp, full, s, kind[j], opt, NoHook{}, prior);
                     if (final != tmp) {
                         zstack<T, true>(tmp, final, full, lz, opt.bx, hook);
                         break;
@@ -1141,9 +1171,18 @@ void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, 
                             hook({x, y, 0, min(opt.bx, int(full.nx) - x), 1, int(full.nz)});
                     }
                 } else
-                    apply<T, true>(data, final, full, s, kind[j], opt, hook);
+                    apply<T, true>(data, final, full, s, kind[j], opt, hook, prior);
                 break;
             }
+        }
+        if (bands) {
+            T *next = bands + (((I ? j - 1 : j) & 1) ? half(full.nx) : 0);
+            if constexpr (I)
+                apply<T, true>(data, next, full, s, kind[j], opt, NoHook{}, prior);
+            else
+                apply<T, false>(k ? prior : in, data, full, s, kind[j], opt, NoHook{}, k + 1 < n ? next : nullptr);
+            prior = next;
+            continue;
         }
         bool first = !I && k == 0;
         apply<T, I>(first ? in : data, first ? data : tmp, full, s, kind[j], opt);

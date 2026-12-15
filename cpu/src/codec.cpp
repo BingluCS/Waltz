@@ -490,6 +490,7 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
             if (!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
+    bool direct = false;
     if (backend.inverse) {
         // Write directly only if the synthesis cannot overflow. Each inverse
         // axis (scaling and four lifting steps) grows the infinity norm by
@@ -497,7 +498,7 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
         // for rounding and the final repair. Keep suspect streams in scratch
         // so the caller's output remains unchanged on failure.
         const T largest = std::numeric_limits<T>::max();
-        bool direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
+        direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
         for (uint32_t i = 0; direct && i < np; i++) direct = std::fabs(b.errors[i]) <= largest / 2;
         T *dst = direct ? out : (!dyadic && lz && lx ? b.data : b.scratch);
         backend.inverse(b, s, lx, lz, dyadic, dst);
@@ -505,6 +506,9 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
     } else
         transform(b.data, b.scratch, s, lx, lz, dyadic, false, true);
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
+    // The direct path proved bounded synthesis and at most one bounded
+    // correction per output. Only unproven reconstructions need a scan.
+    if (direct) return;
     if (avx) {
         bool finite;
         if constexpr (sizeof(T) == 4)

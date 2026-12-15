@@ -9,7 +9,7 @@ namespace waltz_cpu_detail {
 #if WALTZ_X86
 namespace vector_planes {
 size_t encode(const uint16_t *, const uint32_t *, uint32_t, uint8_t *);
-void decode(const uint8_t *, uint32_t, uint16_t *, uint32_t *);
+bool decode(const uint8_t *, uint32_t, uint16_t *, uint32_t *);
 }
 #endif
 
@@ -37,7 +37,7 @@ size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out
 }
 void wzp_decode(const uint8_t *in, size_t bytes, uint32_t n, uint16_t *x, uint32_t *s, bool vector) {
     if (!n && !bytes) return;
-    if (!n || !in || !x || !s || bytes > wzp_max_bytes(n) || !WALTZ::planes::valid(in, bytes, n))
+    if (!n || !in || !x || !s || bytes > wzp_max_bytes(n) || !WALTZ::planes::valid_directory(in, bytes, n))
         throw std::runtime_error("invalid sparse bitplane stream");
     auto fn = scalar_planes::decode;
 #if WALTZ_X86
@@ -45,6 +45,6 @@ void wzp_decode(const uint8_t *in, size_t bytes, uint32_t n, uint16_t *x, uint32
 #else
     (void)vector;
 #endif
-    fn(in, n, x, s);
+    if (!fn(in, n, x, s)) throw std::runtime_error("invalid sparse bitplane payload");
 }
 }

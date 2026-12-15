@@ -361,11 +361,12 @@ void forward(waltz_cpu_workspace &w, Buffers<T> b, Shape s, U bz, int lx, int lz
              T q, T inv, double bound, U &nq, U &np) {
     U n = s.nx * s.ny * s.nz;
     validate_input(input, n);
-    tile::run<T, false>(input, b.data, b.scratch, s, lx, lz, dyadic);
+    // Repair values are collected only after both transforms finish.
+    tile::run<T, false>(input, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
     tile::activity.init(s, bz);
     nq = pack_q(w, b, n, s, bz, q, inv);
     T *target = (!dyadic && lz && lx) ? b.data : b.scratch;
-    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, target);
+    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, target, b.errors);
     constexpr U chunk = 65536;
     Repair<T> r(input, target, bound, b, n, chunk);
 #pragma omp parallel for schedule(static)
@@ -377,7 +378,10 @@ template <class T> void restore(waltz_cpu_workspace &w, Buffers<T> b, Shape s, U
     inverse_reorder(w, s, bz, b.mag, b.sign, b.data, q);
 }
 template <class T> void inverse(Buffers<T> b, Shape s, int lx, int lz, bool dyadic, T *out) {
-    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, out);
+    // During decompression the two consecutive n * sizeof(uint32_t)
+    // outlier slots in the aligned slab are unused, even for FP64.
+    auto *bands = reinterpret_cast<T *>(b.qidx);
+    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, out, bands);
 }
 template <class T> Backend<T> kernels() {
     return {forward<T>, restore<T>, inverse<T>};

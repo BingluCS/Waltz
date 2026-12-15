@@ -380,7 +380,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     const uint32_t pout_cap = std::min(datasize, 1U << 22U);
     const size_t mag_bytes = static_cast<size_t>(datasize) * sizeof(uint16_t);
     const size_t sb_bytes = ((static_cast<size_t>(datasize) + 8191) / 8192) * 1024;
-    static thread_local GPUTimerCache<2> timer_cache;
+    static thread_local GPUTimerCache<3> timer_cache;
     GPUTimer* const timers = timer_cache.get();
     GPUTimer& block_rank_timer = timers[0];
 
@@ -454,35 +454,32 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     check_hip(hipGetLastError());
     timer.record_stop(stream);
 
-    // Error-bounded compression: lossless magnitude/sign runs on the main
-    // stream while reconstruction runs on an independent stream.
+    // Keep the chain of inverse levels on the caller queue. Only the
+    // independent, single-kernel encoder runs on the auxiliary queue.
     const double t_quant = 0.0;
     compression_overlap.ensure();
-    const hipStream_t repair_stream=compression_overlap.stream;
-    const hipEvent_t overlap_done=compression_overlap.done, overlap_begin=compression_overlap.begin;
+    const hipStream_t encoder = compression_overlap.stream;
+    const hipEvent_t overlap_done = compression_overlap.done, overlap_begin = compression_overlap.begin;
     long long magc;
     double t_mag;
 
-    WALTZ::lossless::encode_into(d_q_abs, d_q_sign, datasize, main_stream, d_cnt + 3,
+    lossless::encode_into(d_q_abs, d_q_sign, datasize, encoder, d_cnt + 3,
         reinterpret_cast<unsigned char*>(d_cmpData) + BlobSize,
-        compressed_buffer_capacity<T>(datasize) - BlobSize);
-
-    check_hip(hipStreamWaitEvent(repair_stream, timer.end, 0));
-    if (Waltz_report_enabled) check_hip(hipEventRecord(overlap_begin, repair_stream));
+        compressed_buffer_capacity<T>(datasize) - BlobSize, main_stream, overlap_begin);
+    check_hip(hipEventRecord(overlap_done, encoder));
+    if (Waltz_report_enabled) timers[2].start(stream);
     allhalo::inverse_layout<allhalo::CoefficientLayout::Compression>(d_q,d_data,tmp_data,data_dims,levels_xy,levels_z,use_dyadic,
         native_repairs::Emit<T>{d_oridata,real_error,T(real_error),d_cnt,d_poi,d_poe,pout_cap,packed_counter},
-        repair_stream);
+        main_stream);
     check_hip(hipGetLastError());
-    check_hip(hipEventRecord(overlap_done, repair_stream));
-
-    // One pinned copy joins both queues and publishes the three counters and WZP payload length.
-    check_hip(hipStreamWaitEvent(main_stream,overlap_done,0));
+    if (Waltz_report_enabled) timers[2].record_stop(stream);
+    check_hip(hipStreamWaitEvent(main_stream, overlap_done, 0));
     check_hip(hipMemcpyAsync(g_host_outlier_counts,d_cnt,4U*sizeof(unsigned int),hipMemcpyDeviceToHost,main_stream));
     check_hip(hipStreamSynchronize(main_stream));
     magc = lossless::wzp_encoded_size(g_host_outlier_counts[3]);
     t_mag = Waltz_report_enabled ? lossless::wzp_elapsed() : 0;
     float overlap_ms = 0.0f;
-    if (Waltz_report_enabled) check_hip(hipEventElapsedTime(&overlap_ms, overlap_begin, overlap_done));
+    if (Waltz_report_enabled) overlap_ms = timers[2].elapsed_ready();
     const double t_idwt = overlap_ms;
     float pack_ms=0.0f;
     const uint32_t pwe_count = g_host_outlier_counts[0];

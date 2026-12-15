@@ -90,7 +90,10 @@ inline bool count_signs(const uint8_t *p, size_t bytes, uint32_t count, unsigned
     return lit == end;
 }
 
-inline bool valid(const uint8_t *in, size_t bytes, uint32_t n) {
+// CPU decode validates plane literals and sign usage during expansion. File
+// readers and device callers also need a full check before launching work.
+template <bool CheckPayload>
+inline bool check(const uint8_t *in, size_t bytes, uint32_t n) {
     if (!n) return bytes == 0;
     if (!in || n > UINT32_MAX / 2 || bytes > UINT32_MAX) return false;
     const auto groups = (n + 131071u) / 131072u;
@@ -136,6 +139,10 @@ inline bool valid(const uint8_t *in, size_t bytes, uint32_t n) {
             else if (!length || length >= count * 2)
                 return false;
             if (size_t(end - p) < length + sign) return false;
+            if constexpr (!CheckPayload) {
+                p += length + sign;
+                continue;
+            }
             unsigned nnz = 0;
             if (raw) {
                 for (unsigned i = 0; i < count; i++) nnz += read<uint16_t>(p + 2 * i) != 0;
@@ -147,4 +154,7 @@ inline bool valid(const uint8_t *in, size_t bytes, uint32_t n) {
     }
     return p == end;
 }
+
+inline bool valid(const uint8_t *in, size_t bytes, uint32_t n) { return check<true>(in, bytes, n); }
+inline bool valid_directory(const uint8_t *in, size_t bytes, uint32_t n) { return check<false>(in, bytes, n); }
 }

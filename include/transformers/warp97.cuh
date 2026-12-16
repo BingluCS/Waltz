@@ -43,10 +43,14 @@ template<class T> __device__ __forceinline__ void synthesis_x(T& e, T& o) {
 }
 
 template<class T> __device__ __forceinline__ void synthesis_y(T (&e)[8], T (&o)[8]) {
+    const T first=o[0],last=o[7];
     #pragma unroll
     for (int j=0; j<8; ++j) { e[j]*=Constants<T>::IK; o[j]*=-Constants<T>::K; }
     #pragma unroll
-    for (int j=1; j<8; ++j) e[j]=madd(-Constants<T>::D,o[j-1]+o[j],e[j]);
+    for (int j=1; j<8; ++j) {
+        const T sum=j==1?madd(first,-Constants<T>::K,o[1]):j==7?madd(last,-Constants<T>::K,o[6]):o[j-1]+o[j];
+        e[j]=madd(-Constants<T>::D,sum,e[j]);
+    }
     #pragma unroll
     for (int j=1; j<7; ++j) o[j]=madd(-Constants<T>::G,e[j]+e[j+1],o[j]);
     #pragma unroll

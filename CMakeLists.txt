@@ -36,7 +36,7 @@ target_compile_definitions(
     PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,Clang>:__STRICT_ANSI__>)
 target_compile_options(
     waltz_shared
-    PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr>
+    PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>
             $<$<COMPILE_LANGUAGE:CUDA>:-O3>
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
 target_include_directories(
@@ -73,7 +73,7 @@ if(WALTZ_BUILD_TESTS)
         add_executable(${name}_test ${source})
         target_include_directories(${name}_test PRIVATE src)
         target_compile_options(${name}_test PRIVATE
-            $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr>)
+            $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
         target_link_libraries(${name}_test PRIVATE Waltz::waltz)
         add_test(NAME ${name} COMMAND ${name}_test)
     endfunction()

@@ -50,10 +50,14 @@ template<int P, class T> __device__ __forceinline__ void az(T (&e)[P],T (&o)[P])
     for(int j=2;j<P-2;++j) {e[j]*=Constants<T>::K; o[j]*=-Constants<T>::IK;}
 }
 template<int P, class T> __device__ __forceinline__ void sz(T (&e)[P],T (&o)[P]) {
+    const T first=o[0],last=o[P-1];
     #pragma unroll
     for(int j=0;j<P;++j) {e[j]*=Constants<T>::IK; o[j]*=-Constants<T>::K;}
     #pragma unroll
-    for(int j=1;j<P;++j) e[j]=madd(-Constants<T>::D,o[j-1]+o[j],e[j]);
+    for(int j=1;j<P;++j) {
+        const T sum=j==1?madd(first,-Constants<T>::K,o[1]):j==P-1?madd(last,-Constants<T>::K,o[P-2]):o[j-1]+o[j];
+        e[j]=madd(-Constants<T>::D,sum,e[j]);
+    }
     #pragma unroll
     for(int j=1;j<P-1;++j) o[j]=madd(-Constants<T>::G,e[j]+e[j+1],o[j]);
     #pragma unroll

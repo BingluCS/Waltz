@@ -3,7 +3,9 @@
 #include "utils/Config.hpp"
 #include "utils/Archive.hpp"
 #include <vector>
-#include "utils/def.hpp"
+#if WALTZ_HIP
+#include "utils/wave.hpp"
+#endif
 #include "utils/io.hpp"
 #include "utils/Statistics.hpp"
 
@@ -85,9 +87,9 @@ size_t d_decompress_checked(const Config& config, char* archive, size_t bytes,
     if(!archive || !output || bytes < BlobSize || bytes > compressed_buffer_capacity<T>(config.num))
         throw std::runtime_error("Invalid Waltz input buffer");
     std::vector<unsigned char> host(bytes);
-    auto queue = static_cast<cudaStream_t>(stream);
-    if (cudaMemcpyAsync(host.data(), archive, bytes, cudaMemcpyDeviceToHost, queue) != cudaSuccess ||
-        cudaStreamSynchronize(queue) != cudaSuccess)
+    auto queue = static_cast<WALTZ::gpu::Stream>(stream);
+    if (WALTZ_GPU(MemcpyAsync)(host.data(), archive, bytes, WALTZ_GPU(MemcpyDeviceToHost), queue) != WALTZ_GPU(Success) ||
+        WALTZ_GPU(StreamSynchronize)(queue) != WALTZ_GPU(Success))
         throw std::runtime_error("Cannot read Waltz input");
     validate_archive<T>(host.data(),bytes,config.dimx,config.dimy,config.dimz);
     return d_decompress<T>(config,archive,output,path,stream);

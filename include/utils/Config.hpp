@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "def.hpp"
+#include "utils/gpu_compat.cuh"
 
 #include <cstdint>
 #include <initializer_list>
@@ -15,7 +15,15 @@ namespace WALTZ {
 
 enum EB { EB_ABS, EB_REL };
 
+// Disabling reports suppresses measurement only, never stream dependencies.
+inline thread_local bool Waltz_report_enabled = true;
+
 struct WZPConfig {
+#if WALTZ_HIP
+    static inline uint32_t workers = 0;
+#else
+    static inline uint32_t* host_payload = nullptr;
+#endif
     static inline int device = -1;
     static inline uint32_t capacity_n = 0;
     static inline unsigned char* slots = nullptr;
@@ -24,11 +32,16 @@ struct WZPConfig {
     static inline uint32_t* group_done = nullptr;
     static inline unsigned long long* group_carry = nullptr;
     static inline size_t blob_capacity = 0;
-    static inline uint32_t* host_results = nullptr;
     // Shared by serialized WZP operations; finish signed encode before reuse.
-    static inline cudaEvent_t timing_begin = nullptr;
-    static inline cudaEvent_t timing_end = nullptr;
+    static inline WALTZ::gpu::Event timing_begin = nullptr;
+    static inline WALTZ::gpu::Event timing_end = nullptr;
     static inline size_t signed_payload_offset = 0;
+
+    static double elapsed() {
+        float ms;
+        gpu::check(WALTZ_GPU(EventElapsedTime)(&ms, timing_begin, timing_end));
+        return ms;
+    }
 };
 
 class Config {

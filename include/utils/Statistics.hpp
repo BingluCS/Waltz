@@ -11,11 +11,11 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
-#include <cuda_runtime.h>
+#include "utils/Config.hpp"
 #include <limits>
 #include <stdexcept>
 
-#ifdef __CUDACC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 namespace waltz {
 namespace detail {
 
@@ -52,7 +52,11 @@ template <typename T> __device__ __forceinline__ T atomicMaxFp(T* addr, T value)
 }
 
 template <typename T>
-__global__ void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int R) {
+__global__
+#if WALTZ_HIP
+__launch_bounds__(512)
+#endif
+void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int R) {
     __shared__ T shared_minv, shared_maxv;
     const T failsafe = in[0];
     const uint64_t entry =
@@ -85,7 +89,7 @@ __global__ void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, in
 
 // Compute min/max of d_in[0..len) on the GPU.  result is a host array of 2: {min, max}.
 template <typename T>
-inline void extrema_scan(const T* d_in, uint64_t len, T* result, cudaStream_t stream = 0) {
+inline void extrema_scan(const T* d_in, uint64_t len, T* result, WALTZ::gpu::Stream stream = 0) {
     if (len == 0)
         throw std::invalid_argument("extrema_scan requires at least one element");
     constexpr int nworker = 512;
@@ -97,25 +101,22 @@ inline void extrema_scan(const T* d_in, uint64_t len, T* result, cudaStream_t st
     const uint32_t grid = static_cast<uint32_t>(grid64);
 
     T* d_minel = nullptr;
-    cudaMalloc(reinterpret_cast<void**>(&d_minel), 2U * sizeof(T));
+    WALTZ::gpu::check(WALTZ_GPU(Malloc)(reinterpret_cast<void**>(&d_minel), 2U * sizeof(T)));
     T* d_maxel = d_minel + 1;
-    cudaMemcpyAsync(d_minel, d_in, sizeof(T), cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(d_maxel, d_in, sizeof(T), cudaMemcpyDeviceToDevice, stream);
+    WALTZ::gpu::check(WALTZ_GPU(MemcpyAsync)(d_minel, d_in, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
+    WALTZ::gpu::check(WALTZ_GPU(MemcpyAsync)(d_maxel, d_in, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
     detail::extrema_kernel<T>
         <<<grid, nworker, 0, stream>>>(d_in, len, d_minel, d_maxel, R);
-    cudaMemcpyAsync(result, d_minel, 2U * sizeof(T), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    cudaFree(d_minel);
+    WALTZ::gpu::check(WALTZ_GPU(MemcpyAsync)(result, d_minel, 2U * sizeof(T), WALTZ_GPU(MemcpyDeviceToHost), stream));
+    WALTZ::gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
+    WALTZ::gpu::check(WALTZ_GPU(Free)(d_minel));
 }
 
 } // namespace waltz
-#endif // __CUDACC__
+#endif
 
 // Host-side reporting shared by the compression and decompression pipelines.
 namespace WALTZ {
-
-// The CLI hides the untimed warm-up call's stage report.
-inline thread_local bool Waltz_report_enabled = true;
 
 struct CompressionTimes {
     double block_rank, dwt, quant, wzp, idwt, outlier;
@@ -138,7 +139,7 @@ class WaltzE2ETimer {
     void report(const char* operation, size_t bytes, void* stream) const {
         if (!enabled)
             return;
-        cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream));
+        WALTZ::gpu::check(WALTZ_GPU(StreamSynchronize)(reinterpret_cast<WALTZ::gpu::Stream>(stream)));
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - begin).count();
         std::printf("  [WALTZ-CE2E] %s_ms=%.6f throughput_GBs=%.6f\n", operation, ms, Waltz_throughput(bytes, ms));

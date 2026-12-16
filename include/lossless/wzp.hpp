@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "utils/gpu_compat.cuh"
 
 namespace WALTZ::lossless {
 
@@ -13,57 +13,30 @@ namespace WALTZ::lossless {
 // hierarchy.  All metadata and payload remain device resident.
 // Encode into a caller-owned, 8-byte aligned archive payload or use
 // the internal slab when archive is null.
+#if WALTZ_HIP
+// HIP joins the payload length with the caller's other device counters.
+// When ready is provided, the producer signals after preparing the input.
 void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
-                 cudaStream_t stream, uint32_t* payload_bytes, unsigned char* archive,
-                 size_t capacity);
-void wzp_prealloc(uint32_t n, cudaStream_t stream = 0);
+                 gpu::Stream stream, uint32_t* payload_bytes, unsigned char* archive,
+                 size_t capacity, gpu::Stream producer = nullptr, gpu::Event ready = nullptr);
+size_t wzp_encoded_size(uint32_t payload_bytes);
+#else
+void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
+                 gpu::Stream stream, unsigned char* archive, size_t capacity);
+// Finish host readback before another operation reuses the events.
+size_t finish_encode(double* ms = nullptr);
+#endif
 size_t wzp_maxsize(uint32_t n);
-size_t wzp_encode_with_sign(const uint16_t* input,
-                            const uint32_t* sign_bitmap,
-                            uint32_t n,
-                            uint32_t* nnz,
-                            double* ms,
-                            cudaStream_t stream = 0);
-// Call finish before another WZP operation reuses the workspace/timing events.
-void wzp_encode(const uint16_t* input,
-                                 const uint32_t* sign_bitmap,
-                                 uint32_t n,
-                                 cudaStream_t stream = 0);
-size_t wzp_encode_with_sign_finish(uint32_t* nnz, double* ms);
-const void* wzp_encoded_buf();
-// Requires completion of the decode stream, before reusing WZP's timing events.
-double wzp_decode_elapsed();
-// Decoders enqueue on stream. If ms is non-null they wait and return elapsed
-// time; otherwise the caller must order output consumers on the same stream
-// or synchronize before host access/workspace reuse.
-void wzp_decode_with_sign(const void* cmpdata,
-                          uint32_t n,
-                          uint16_t* output,
-                          uint32_t* sign_bitmap,
-                          double* ms,
-                          cudaStream_t stream = 0);
+
+// Decode magnitudes and signs directly into dequantized coefficients.
+// A non-null ms waits for completion. Otherwise the caller orders consumers.
 // offset_table is rank -> row-major offset: slot 0 for regular bricks, slots
 // 1..7 for short X/Y/Z combinations, each with stride 256*block_z entries.
 // Edge-capable calls require the matching edge slots to have been built.
-void wzp_decode_reordered_float(const void* cmpdata,
-                                uint32_t n,
-                                float* output,
-                                const uint32_t* offset_table,
-                                float q,
-                                dim3 dims,
-                                uint32_t block_z,
-                                double* ms,
-                                cudaStream_t stream = 0);
-void wzp_decode_reordered_double(const void* cmpdata,
-                                 uint32_t n,
-                                 double* output,
-                                 const uint32_t* offset_table,
-                                 double q,
-                                 dim3 dims,
-                                 uint32_t block_z,
-                                 double* ms,
-                                 cudaStream_t stream = 0);
-
+template<class T>
+void wzp_decode_reordered(const void* archive, uint32_t n, T* output,
+                          const uint32_t* offsets, T q, dim3 dims, uint32_t bz,
+                          double* ms, gpu::Stream stream = 0);
 
 // Select the original coefficient workspace for the low octant. Keeping the
 // remaining details in the fine buffer permits out-of-place coarse synthesis.
@@ -76,6 +49,6 @@ template<class T> __device__ __forceinline__ T* dyadic_coefficient(
 // workspace contains two adjacent n-element arrays, for fine and coarse bands.
 template<class T>
 void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
-                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, cudaStream_t stream);
+                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, gpu::Stream stream);
 
 } // namespace WALTZ::lossless

@@ -1,116 +1,34 @@
 cmake_minimum_required(VERSION 3.21)
+project(Waltz VERSION 0.1.0 LANGUAGES CXX)
 
-project(
-    Waltz
-    VERSION 0.1.0
-    DESCRIPTION "GPU lossy compression for 2D and 3D scientific floating-point fields"
-    LANGUAGES CXX CUDA)
+option(WALTZ_BUILD_CUDA "Build the CUDA backend" ON)
+option(WALTZ_BUILD_HIP "Build the HIP backend" OFF)
+option(WALTZ_BUILD_CPU "Build the CPU codec and CLI" ON)
+option(WALTZ_BUILD_TESTS "Build regression tests for enabled backends" OFF)
+if(NOT DEFINED WALTZ_CPU_BUILD_TESTS)
+  set(WALTZ_CPU_BUILD_TESTS ${WALTZ_BUILD_TESTS})
+endif()
+option(WALTZ_BUILD_EXAMPLES "Build GPU command-line drivers" ON)
+option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
-
-option(BUILD_SHARED_LIBS "Build Waltz as a shared library" ON)
-option(WALTZ_BUILD_EXAMPLES "Build the command-line driver" ON)
-option(WALTZ_BUILD_TOOLS "Build optional research/diagnostic tools" OFF)
-option(WALTZ_BUILD_TESTS "Build CUDA regression tests (requires a GPU to run)" OFF)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
+if(NOT WALTZ_BUILD_CPU AND NOT WALTZ_BUILD_CUDA AND NOT WALTZ_BUILD_HIP)
+  message(FATAL_ERROR "Enable at least one Waltz backend")
+endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-
-find_package(CUDAToolkit REQUIRED)
-
-add_library(waltz_shared src/waltz.cu src/lossless/wzp.cu)
-add_library(Waltz::waltz ALIAS waltz_shared)
-
-set_target_properties(waltz_shared PROPERTIES OUTPUT_NAME waltz EXPORT_NAME waltz)
-target_compile_features(waltz_shared PUBLIC cxx_std_17 PRIVATE cuda_std_17)
-target_compile_definitions(
-    waltz_shared
-    PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,Clang>:__STRICT_ANSI__>)
-target_compile_options(
-    waltz_shared
-    PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>
-            $<$<COMPILE_LANGUAGE:CUDA>:-O3>
-            $<$<COMPILE_LANGUAGE:CXX>:-O3>)
-target_include_directories(
-    waltz_shared
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(
-    waltz_shared
-    PUBLIC CUDA::cudart
-    PRIVATE CUDA::cuda_driver)
-
-if(WALTZ_BUILD_EXAMPLES)
-    add_subdirectory(examples)
+enable_testing()
+if(WALTZ_BUILD_CUDA)
+  enable_language(CUDA)
+  add_subdirectory(platform/cuda)
+  if(NOT DEFINED WALTZ_CPU_BUILD_GPU_INTEROP)
+    set(WALTZ_CPU_BUILD_GPU_INTEROP ${WALTZ_BUILD_TESTS})
+  endif()
 endif()
-
-if(WALTZ_BUILD_TOOLS)
-    add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)
-    target_link_libraries(wzp_gpu_bench PRIVATE Waltz::waltz CUDA::cudart)
+if(WALTZ_BUILD_CPU)
+  add_subdirectory(platform/cpu)
 endif()
-
-if(WALTZ_BUILD_TESTS)
-    enable_testing()
-    add_executable(wzp_single_kernel_test tools/wzp_single_kernel_test.cu)
-    target_link_libraries(wzp_single_kernel_test PRIVATE Waltz::waltz CUDA::cudart)
-    add_test(NAME wzp_roundtrip COMMAND wzp_single_kernel_test)
-    set_tests_properties(wzp_roundtrip PROPERTIES TIMEOUT 180)
-    add_executable(wzp_fused_decode_test tools/wzp_fused_decode_test.cu)
-    target_link_libraries(wzp_fused_decode_test PRIVATE Waltz::waltz CUDA::cudart)
-    add_test(NAME wzp_fused_decode COMMAND wzp_fused_decode_test)
-    set_tests_properties(wzp_fused_decode PROPERTIES TIMEOUT 180)
-
-    function(waltz_cuda_regression name source)
-        add_executable(${name}_test ${source})
-        target_include_directories(${name}_test PRIVATE src)
-        target_compile_options(${name}_test PRIVATE
-            $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
-        target_link_libraries(${name}_test PRIVATE Waltz::waltz)
-        add_test(NAME ${name} COMMAND ${name}_test)
-    endfunction()
-    waltz_cuda_regression(small_pwe_unit tests/small_pwe.cu)
-    waltz_cuda_regression(pwe_roundtrip tests/pwe_roundtrip.cu)
-    waltz_cuda_regression(halo3d_roundtrip tests/halo3d_roundtrip.cu)
-    waltz_cuda_regression(halo3d_address tests/halo3d_address.cu)
-    waltz_cuda_regression(all_halo_transform tests/all_halo_transform.cu)
-    set_tests_properties(
-        wzp_roundtrip wzp_fused_decode small_pwe_unit pwe_roundtrip
-        halo3d_roundtrip halo3d_address all_halo_transform
-        PROPERTIES LABELS GPU RUN_SERIAL TRUE)
+if(WALTZ_BUILD_HIP)
+  enable_language(HIP)
+  add_subdirectory(platform/hip)
 endif()
-
-install(
-    TARGETS waltz_shared
-    EXPORT WaltzTargets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-
-configure_package_config_file(
-    cmake/WaltzConfig.cmake.in
-    ${CMAKE_CURRENT_BINARY_DIR}/WaltzConfig.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Waltz)
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/WaltzConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion)
-
-install(
-    EXPORT WaltzTargets
-    FILE WaltzTargets.cmake
-    NAMESPACE Waltz::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Waltz)
-install(
-    FILES ${CMAKE_CURRENT_BINARY_DIR}/WaltzConfig.cmake
-          ${CMAKE_CURRENT_BINARY_DIR}/WaltzConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Waltz)

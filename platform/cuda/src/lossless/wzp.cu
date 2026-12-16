@@ -1,0 +1,1030 @@
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include <cuda/atomic>
+#include <type_traits>
+
+#include "transformers/sparse_map.cuh"
+using byte = unsigned char;
+static const int CS = 1024 * 16;
+static const int TPB = 512;
+static constexpr int WS = 32;
+
+#include "lossless/wzp.hpp"
+#include "utils/Config.hpp"
+
+namespace WALTZ::lossless {
+namespace {
+constexpr uint32_t ELEMS_PER_CHUNK = CS / sizeof(uint16_t);
+constexpr uint32_t GROUP_CHUNKS = 16;
+constexpr uint32_t SIGN_SLOT_BYTES = ELEMS_PER_CHUNK / 8;
+#include "bitplanes.cuh"
+constexpr uint32_t TEMP_BYTES = 3u * 1024u;
+constexpr uint32_t STORAGE_BYTES = 2u * CS + TEMP_BYTES;
+
+__device__ unsigned int payload_size;  // Set by the final group, not an allocator.
+__device__ unsigned long long chunk_counter;
+
+__global__ void reset_counter_kernel() {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        payload_size = 0;
+        chunk_counter = 0;
+    }
+}
+
+// Decoupled lookback, at WZP group granularity. A single atomic
+// descriptor publishes both tag and value (including zero-length groups).
+// Dynamic chunk tickets are issued by running CTAs in increasing order:
+// before group g can finish, every predecessor chunk has a running producer
+// or has already published. Never wait for a higher numbered group.
+__device__ __forceinline__ uint32_t group_lookback(unsigned long long* desc,
+        uint32_t g, uint32_t length) {
+    using Ref = cuda::atomic_ref<unsigned long long, cuda::thread_scope_device>;
+    constexpr unsigned long long partial = 1ull << 32, complete = 2ull << 32;
+    uint32_t base = 0;
+    if (g) {
+        Ref(desc[g]).store(partial | length, cuda::memory_order_release);
+        for (uint32_t i = g; i != 0;) {
+            Ref prev(desc[--i]);
+            unsigned long long word;
+            do { word = prev.load(cuda::memory_order_acquire); } while (!word);
+            base += static_cast<uint32_t>(word);
+            if (word & complete) break;
+        }
+    }
+    Ref(desc[g]).store(complete | (base + length), cuda::memory_order_release);
+    return base;
+}
+
+__device__ __forceinline__ uint32_t load_meta24(const byte* meta, uint32_t chunk) {
+    meta += static_cast<size_t>(chunk) * 3u;
+    return static_cast<uint32_t>(meta[0]) | (static_cast<uint32_t>(meta[1]) << 8u) |
+           (static_cast<uint32_t>(meta[2]) << 16u);
+}
+
+__device__ __forceinline__ uint32_t decode_mag_bytes(uint32_t meta, uint32_t raw_bytes) {
+    const uint32_t code = meta & 0x3fffu;
+    return code == 0x3fffu ? raw_bytes : code;
+}
+
+__device__ __forceinline__ uint32_t decode_sign_bytes(uint32_t meta) {
+    const uint32_t mag_code = meta & 0x3fffu;
+    const uint32_t sign_code = meta >> 14u;
+    return mag_code == 0 ? 0u : (sign_code == 0 ? SIGN_SLOT_BYTES : sign_code);
+}
+
+// In a 16x16x2 brick the recursive octants put the four interleaved XY bits in
+// rank bits [0,7] and the single Z bit in bit 8.
+__device__ __forceinline__ uint32_t rank_16x16x2(uint32_t natural) {
+    // Interleave packed X/Y nibbles by swapping two-bit groups, then
+    // individual bits. The existing Z rank bit stays in position 8.
+    uint32_t v = natural;
+    const uint32_t pairs = (v ^ (v >> 2U)) & 0x0cU;
+    v ^= pairs | (pairs << 2U);
+    const uint32_t singles = (v ^ (v >> 1U)) & 0x22U;
+    return v ^ singles ^ (singles << 1U);
+}
+
+// Row-major local index -> recursive Morton rank for a complete 16x16xBz
+// brick, where Bz is a power of two no greater than 16.  Z participates only
+// in the coarsest log2(Bz) octree levels, matching the recursive ceil-half Z-order exactly.
+__device__ __forceinline__ uint32_t
+rank_16x16_power2_z(uint32_t natural, uint32_t block_z) {
+    const uint32_t x = natural & 15U;
+    const uint32_t y = (natural >> 4U) & 15U;
+    const uint32_t z = natural >> 8U;
+    const uint32_t z_bits = 31U - __clz(block_z);
+    const uint32_t z_begin = 4U - z_bits;
+    uint32_t rank = 0, position = 0;
+#pragma unroll
+    for (uint32_t bit = 0; bit < 4U; ++bit) {
+        rank |= ((x >> bit) & 1U) << position++;
+        rank |= ((y >> bit) & 1U) << position++;
+        if (bit >= z_begin)
+            rank |= ((z >> (bit - z_begin)) & 1U) << position++;
+    }
+    return rank;
+}
+
+struct ReorderRun {
+    size_t origin;
+    uint32_t rank;
+    uint32_t bdx, bdy, bdz;
+    bool full;
+};
+
+__device__ __forceinline__ ReorderRun
+reorder_run(uint32_t zpos, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z) {
+    constexpr uint32_t BX = 16U, BY = 16U;
+    const size_t nxy = static_cast<size_t>(nx) * ny;
+    const size_t band = nxy * block_z;
+    // zpos is 32-bit: a band larger than UINT32_MAX can only have quotient 0.
+    // Otherwise use a 32-bit division without narrowing the global offsets.
+    const uint32_t z0 =
+        (band > 0xffffffffULL ? 0U : zpos / static_cast<uint32_t>(band)) * block_z;
+    const uint32_t bdz = min(block_z, nz - z0);
+    uint32_t rem = static_cast<uint32_t>(zpos - static_cast<size_t>(z0) * nxy);
+    const uint32_t max_by = (ny - 1U) / BY;
+    const uint32_t y0 = min(rem / (nx * bdz * BY), max_by) * BY;
+    const uint32_t bdy = min(BY, ny - y0);
+    rem -= nx * bdz * y0;
+    const uint32_t max_bx = (nx - 1U) / BX;
+    const uint32_t x0 = min(rem / (bdy * bdz * BX), max_bx) * BX;
+    const uint32_t bdx = min(BX, nx - x0);
+    const uint32_t rank = rem - bdy * bdz * x0;
+    const size_t origin = static_cast<size_t>(x0) + static_cast<size_t>(y0) * nx +
+                          static_cast<size_t>(z0) * nxy;
+    return {origin, rank, bdx, bdy, bdz, bdx == BX && bdy == BY && bdz == block_z};
+}
+
+__device__ __forceinline__ size_t reordered_natural_index(
+    uint32_t zpos,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    uint32_t block_z,
+    const uint32_t* __restrict__ offset_table) {
+    const ReorderRun run = reorder_run(zpos, nx, ny, nz, block_z);
+    const uint32_t shape = static_cast<uint32_t>(run.bdx != 16U) |
+        (static_cast<uint32_t>(run.bdy != 16U) << 1U) |
+        (static_cast<uint32_t>(run.bdz != block_z) << 2U);
+    return run.origin + offset_table[shape * 256U * block_z + run.rank];
+}
+
+__device__ __forceinline__ size_t
+full_brick_origin(uint32_t bi, uint32_t nx, uint32_t ny, uint32_t block_z) {
+    const uint32_t nbx = nx / 16U;
+    const uint32_t nby = ny / 16U;
+    const uint32_t bx = bi % nbx;
+    const uint32_t byz = bi / nbx;
+    const uint32_t by = byz % nby;
+    const uint32_t bz = byz / nby;
+    return static_cast<size_t>(bx * 16U) + static_cast<size_t>(by * 16U) * nx +
+           static_cast<size_t>(bz * block_z) * nx * ny;
+}
+
+struct ReorderWarp {
+    size_t origin;
+    uint32_t table_rank;
+    uint32_t span;
+};
+static_assert(((ELEMS_PER_CHUNK + 31U) / 32U) * sizeof(ReorderWarp) <= CS);
+static_assert((ELEMS_PER_CHUNK + 31U) / 32U <= TPB);
+
+// Decode has finished with expanded, so reuse that shared buffer for mapping
+// descriptors. One thread resolves each 32-rank run once, in parallel, instead
+// of repeatedly evaluating divisions inside each warp's store loop.
+template <bool Zero = false>
+__device__ __forceinline__ void build_reorder_warps(
+    ReorderWarp* runs, uint32_t elem_base, uint32_t elements,
+    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z) {
+    const uint32_t i = threadIdx.x * 32U;
+    if (i < elements) {
+        const ReorderRun run = reorder_run(elem_base + i, nx, ny, nz, block_z);
+        const uint32_t shape = static_cast<uint32_t>(run.bdx != 16U) |
+            (static_cast<uint32_t>(run.bdy != 16U) << 1U) |
+            (static_cast<uint32_t>(run.bdz != block_z) << 2U);
+        uint32_t span = run.bdx * run.bdy * run.bdz - run.rank;
+        // A whole regular brick contained in a zero chunk can be cleared in
+        // row-major order. Partial bricks at either chunk end retain Morton order.
+        if constexpr (Zero) {
+            if (shape == 0U && run.rank <= i && span <= elements - i)
+                span |= 0x80000000U;
+        }
+        runs[threadIdx.x] = {run.origin, shape * 256U * block_z + run.rank, span};
+    }
+    __syncthreads();
+}
+
+template <bool Zero = false>
+__device__ __forceinline__ size_t reordered_warp_index(
+    const ReorderWarp& run, uint32_t warp_pos, uint32_t valid,
+    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z,
+    const uint32_t* __restrict__ table, uint32_t chunk_base = 0U, uint32_t elements = 0U) {
+    const uint32_t lane = threadIdx.x & 31U;
+    if (lane >= valid) return 0;
+    const uint32_t span = Zero ? run.span & 0x7fffffffU : run.span;
+    if (valid <= span) {
+        if constexpr (Zero) {
+            if (run.span & 0x80000000U) {
+                const uint32_t natural = run.table_rank + lane;
+                return run.origin + (natural & 15U) +
+                    static_cast<size_t>((natural >> 4U) & 15U) * nx +
+                    static_cast<size_t>(natural >> 8U) * nx * ny;
+            }
+        }
+        return run.origin + table[run.table_rank + lane];
+    }
+    if constexpr (Zero) {
+        const uint32_t pos = warp_pos + lane;
+        const ReorderRun r = reorder_run(pos, nx, ny, nz, block_z);
+        const uint32_t i = pos - chunk_base;
+        const uint32_t shape = static_cast<uint32_t>(r.bdx != 16U) |
+            (static_cast<uint32_t>(r.bdy != 16U) << 1U) |
+            (static_cast<uint32_t>(r.bdz != block_z) << 2U);
+        if (shape == 0U && r.rank <= i && 256U * block_z - r.rank <= elements - i)
+            return r.origin + (r.rank & 15U) +
+                static_cast<size_t>((r.rank >> 4U) & 15U) * nx +
+                static_cast<size_t>(r.rank >> 8U) * nx * ny;
+        return r.origin + table[shape * 256U * block_z + r.rank];
+    }
+    return reordered_natural_index(warp_pos + lane, nx, ny, nz, block_z, table);
+}
+
+__global__
+__launch_bounds__(TPB, 3)
+void encode_kernel(const byte* __restrict__ input,
+    uint32_t input_bytes, const uint32_t* __restrict__ sign_bitmap, byte* __restrict__ slots,
+    byte* __restrict__ sign_slots, byte* __restrict__ meta,
+    byte* __restrict__ cmpdata, unsigned int* __restrict__ group_done,
+    unsigned long long* __restrict__ group_carry) {
+    const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0U);
+    __shared__ __align__(16) long long storage[(CS + TEMP_BYTES) / sizeof(long long)];
+    constexpr int counter_slot = (CS + TEMP_BYTES) / sizeof(long long) - 2 - WS;
+    byte* const raw = reinterpret_cast<byte*>(storage);
+    byte* const transformed = raw;
+    byte* const temp = raw + CS;
+
+    __shared__ bool pack_ready;
+    while (true) {
+        if (threadIdx.x == 0)
+            storage[counter_slot] = static_cast<long long>(atomicAdd(&chunk_counter, 1ull));
+        __syncthreads();
+        const uint32_t chunk = static_cast<uint32_t>(storage[counter_slot]);
+        if (chunk >= chunks) return;
+
+        const uint32_t base = chunk * CS;
+        const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), input_bytes - base);
+        uint32_t any = 0;
+        if ((reinterpret_cast<uintptr_t>(input) & 15U) == 0U) {
+            const auto* source128 = reinterpret_cast<const uint4*>(input + base);
+            auto* shared128 = reinterpret_cast<uint4*>(raw);
+            for (uint32_t i = threadIdx.x; i < raw_bytes / 16u; i += blockDim.x) {
+                const uint4 value = source128[i];
+                shared128[i] = value;
+                any |= value.x | value.y | value.z | value.w;
+            }
+            const uint32_t extra = raw_bytes & 15u;
+            if (threadIdx.x < extra) {
+                const byte value = input[base + raw_bytes - extra + threadIdx.x];
+                raw[raw_bytes - extra + threadIdx.x] = value;
+                any |= value;
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < raw_bytes; i += blockDim.x) {
+                const byte value = input[base + i];
+                raw[i] = value;
+                any |= value;
+            }
+        }
+        if(raw_bytes<CS) for(U i=raw_bytes+threadIdx.x;i<CS;i+=TPB)raw[i]=0;
+        const bool zero = __syncthreads_or(any != 0) == 0;
+
+        uint32_t chunk_nnz = 0;
+        uint32_t local_nnz = 0;
+        uint32_t local_negative = 0;
+        long long sign_exclusive = 0;
+        byte* const chunk_sign_slot = sign_slots + static_cast<size_t>(chunk) * SIGN_SLOT_BYTES;
+
+        if (!zero) {
+            auto* sign_stage = reinterpret_cast<uint32_t*>(temp + 512);
+            for (uint32_t i = threadIdx.x; i < SIGN_SLOT_BYTES / sizeof(uint32_t);
+                 i += blockDim.x)
+                sign_stage[i] = 0;
+            __syncthreads();
+
+            const U t=threadIdx.x;
+            const auto* words=reinterpret_cast<const U*>(raw)+t*8;
+            U nz=0;
+            #pragma unroll
+            for(int j=0;j<8;j++){
+                U a=words[j];nz|=__vsetne2(a,0)<<(2*j);
+            }
+            nz=(nz&65535)|(nz>>15);
+            local_nnz=__popc(nz);
+            if(nz){
+                U neg=(sign_bitmap[base/64+t/2]>>((t%2)*16)) & nz;
+                if(nz==65535)local_negative=neg;
+                else for(;neg;neg&=neg-1)local_negative|=1u<<__popc(nz&((neg&-neg)-1));
+            }
+            sign_exclusive=prefix(local_nnz,temp,chunk_nnz);
+            if (local_negative != 0) {
+                const uint32_t word = static_cast<uint32_t>(sign_exclusive) >> 5u;
+                const uint32_t shift = static_cast<uint32_t>(sign_exclusive) & 31u;
+                atomicOr(sign_stage + word, local_negative << shift);
+                if (shift + local_nnz > 32u)
+                    atomicOr(sign_stage + word + 1u, local_negative >> (32u - shift));
+            }
+            __syncthreads();
+            const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
+            if (threadIdx.x*4 < sign_bytes)
+                ((U*)chunk_sign_slot)[threadIdx.x] = sign_stage[threadIdx.x];
+            __syncthreads();
+        }
+
+        uint32_t stored_bytes = 0;
+        const byte* encoded = raw;
+        bool stored_raw = false;
+        if (!zero) {
+            stored_bytes=pack_planes(raw,transformed,temp);
+            if(stored_bytes>=raw_bytes||stored_bytes>=16383){
+                stored_raw=true; stored_bytes=raw_bytes; encoded=input+base;
+            }
+        }
+        byte* const destination = slots + static_cast<size_t>(chunk) * CS;
+        if(!stored_raw){
+            for(U i=threadIdx.x;i<stored_bytes/4;i+=512)((U*)destination)[i]=((const U*)encoded)[i];
+            if((stored_bytes&3) && threadIdx.x<4)
+                destination[(stored_bytes&~3u)+threadIdx.x]=threadIdx.x<(stored_bytes&3)?encoded[(stored_bytes&~3u)+threadIdx.x]:0;
+        }else for(U i=threadIdx.x;i<((stored_bytes+3)&~3u);i+=512)destination[i]=i<stored_bytes?encoded[i]:0;
+        if (threadIdx.x == 0) {
+            const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
+            const uint32_t mag_code = stored_raw ? 0x3fffu : stored_bytes;
+            const uint32_t sign_code = sign_bytes == SIGN_SLOT_BYTES ? 0u : sign_bytes;
+            const uint32_t value = mag_code | (sign_code << 14u);
+            byte* m = meta + static_cast<size_t>(chunk) * 3u;
+            m[0] = static_cast<byte>(value);
+            m[1] = static_cast<byte>(value >> 8u);
+            m[2] = static_cast<byte>(value >> 16u);
+        }
+        if (!zero)
+            __syncthreads();
+        // Publish the slot/metadata writes. Only the last block in a group
+        // acquires the other chunks and packs that group.
+        if (threadIdx.x == 0) {
+            const uint32_t group = chunk / GROUP_CHUNKS;
+            const uint32_t count = min(GROUP_CHUNKS, chunks - group * GROUP_CHUNKS);
+            cuda::atomic_ref<unsigned int, cuda::thread_scope_device> completed(group_done[group]);
+            pack_ready = completed.fetch_add(1U, cuda::memory_order_release) + 1U == count;
+            if (pack_ready)
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+        }
+        __syncthreads();
+        if (pack_ready) {
+            __shared__ uint32_t group_prefix[GROUP_CHUNKS + 1];
+            __shared__ uint32_t group_offset;
+            auto* const group_offsets = reinterpret_cast<uint32_t*>(cmpdata);
+            byte* const metadata = meta;
+            __shared__ unsigned group_mask;
+            byte* const payload = cmpdata + sizeof(uint32_t) * ((chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS);
+            const uint32_t group = chunk / GROUP_CHUNKS;
+            const uint32_t first = group * GROUP_CHUNKS;
+            const uint32_t group_count = min(GROUP_CHUNKS, chunks - first);
+
+            // One warp scans the group's lengths to obtain chunk offsets.
+            if (threadIdx.x < 32) {
+                const uint32_t lane = threadIdx.x;
+                uint32_t bytes = 0;
+                if (lane < group_count) {
+                    const uint32_t m = load_meta24(metadata, first + lane);
+                    bytes = decode_mag_bytes(m, min(static_cast<uint32_t>(CS),
+                        input_bytes - (first + lane) * CS)) + decode_sign_bytes(m);
+                }
+                const uint32_t mask = __ballot_sync(0xffffffffU, bytes != 0);
+                uint32_t inclusive = bytes;
+#pragma unroll
+                for (uint32_t delta = 1; delta < GROUP_CHUNKS; delta <<= 1u) {
+                    const uint32_t prior = __shfl_up_sync(0xffffffffu, inclusive, delta);
+                    if (lane >= delta)
+                        inclusive += prior;
+                }
+                if (lane == 0)
+                    group_prefix[0] = 0;
+                if (lane < group_count)
+                    group_prefix[lane + 1u] = inclusive;
+                if (lane + 1u == group_count) {
+                    group_mask = mask;
+                    const unsigned header = mask ? 2 + 3 * __popc(mask) : 0;
+                    group_offset = group_lookback(group_carry, group, inclusive + header);
+                    group_offsets[group] = mask ? group_offset : UINT32_MAX;
+                    if (first + group_count == chunks)
+                        payload_size = group_offset + inclusive + header;
+                }
+            }
+            __syncthreads();
+
+            // Each warp copies one chunk's magnitudes and signs.
+            const uint32_t local = threadIdx.x >> 5u;
+            const uint32_t lane = threadIdx.x & 31u;
+            if (group_prefix[group_count] != 0U && local < group_count) {
+                const uint32_t chunk = first + local;
+                const uint32_t m = load_meta24(metadata, chunk);
+                const uint32_t mag_bytes = decode_mag_bytes(m, min(static_cast<uint32_t>(CS),
+                    input_bytes - chunk * CS));
+                const uint32_t sign_bytes = decode_sign_bytes(m);
+                byte* rec = payload + group_offset;
+                if (local == 0 && lane < 2)
+                    rec[lane] = byte(group_mask >> (8 * lane));
+                const unsigned rank = __popc(group_mask & ((1u << local) - 1));
+                if (mag_bytes && lane < 3)
+                    rec[2 + rank * 3 + lane] = byte(m >> (8 * lane));
+                byte* destination = rec + 2 + 3 * __popc(group_mask) + group_prefix[local];
+                const byte* mag_source = slots + static_cast<size_t>(chunk) * CS;
+                const byte* sign_source = sign_slots + static_cast<size_t>(chunk) * SIGN_SLOT_BYTES;
+                #pragma unroll
+                for (U k=0;k<2;k++){
+                    const U count=k?sign_bytes:mag_bytes;
+                    const byte* src=k?sign_source:mag_source;
+                    byte* dst=destination+(k?mag_bytes:0);
+                    U h=min(count,U(-uintptr_t(dst))&3u);
+                    if(lane<h)dst[lane]=src[lane];
+                    U body=(count-h)&~3u;
+                    for(U i=4*lane;i<body;i+=128){
+                        U v=((const U*)src)[i/4];
+                        if(h)v=__funnelshift_r(v,((const U*)src)[i/4+1],h*8);
+                        *(U*)(dst+h+i)=v;
+                    }
+                    if(h+body+lane<count)dst[h+body+lane]=src[h+body+lane];
+                }
+            }
+            __syncthreads();
+            // All publishers for this group have finished. Reuse the counter
+            // on the next encode without another per-call memset/launch.
+            if (threadIdx.x == 0) {
+                cuda::atomic_ref<unsigned int, cuda::thread_scope_device> completed(group_done[group]);
+                completed.store(0U, cuda::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+enum class LowRouting { Linear, PerElement, PerBrick };
+
+template<class T> struct CoefficientTarget {
+    T* fine;
+    T* coarse;
+    dim3 n;
+    LowRouting route;
+    __device__ __forceinline__ size_t origin(uint32_t bi,uint32_t nx,uint32_t ny,uint32_t bz) const {
+        if (route != LowRouting::PerBrick) return full_brick_origin(bi,nx,ny,bz);
+        const uint32_t nbx=nx/16U,nby=ny/16U;
+        const uint32_t yz=bi/nbx,bx=bi-yz*nbx,iz=yz/nby,by=yz-iz*nby;
+        const size_t logical=bx*16U+size_t(by*16U)*nx+size_t(iz*bz)*nx*ny;
+        const bool low=bx<nbx/2U && by<nby/2U && iz<(n.z/bz)/2U;
+        return logical+(low?size_t(coarse-fine):0U);
+    }
+    __device__ __forceinline__ T& operator[](size_t pos) const {
+        if (route == LowRouting::PerElement) return *dyadic_coefficient(fine,coarse,n,static_cast<uint32_t>(pos));
+        return fine[pos];
+    }
+    __device__ __forceinline__ void clear_vector(size_t pos) const {
+        constexpr unsigned width=16/sizeof(T);
+        bool scalar = (reinterpret_cast<uintptr_t>(fine) & 15U) != 0;
+        if (route == LowRouting::PerElement) {
+            scalar |= (reinterpret_cast<uintptr_t>(coarse) & 15U) != 0 ||
+                      ((n.x | (n.x - n.x / 2U)) & (width - 1U)) != 0;
+        }
+        if (scalar) {
+            #pragma unroll
+            for (unsigned i = 0; i < width; ++i) (*this)[pos + i] = T(0);
+            return;
+        }
+        *reinterpret_cast<uint4*>(&(*this)[pos])=make_uint4(0,0,0,0);
+    }
+};
+
+template <typename DirectT>
+__global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
+    const byte* __restrict__ cmpdata,
+    uint32_t chunks,
+    uint32_t groups,
+    uint32_t output_bytes,
+    DirectT* __restrict__ direct_coeff,
+    const uint32_t* __restrict__ direct_offset,
+    DirectT direct_q,
+    uint32_t direct_nx, uint32_t direct_ny, uint32_t direct_nz,
+    uint32_t direct_block_z, DirectT* coarse=nullptr, LowRouting route=LowRouting::Linear, unsigned store_layout=1,WALTZ::sparse::Map proof={}) {
+    CoefficientTarget<DirectT> target{direct_coeff,coarse,dim3(direct_nx,direct_ny,direct_nz),route};
+    __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
+    byte* const encoded = reinterpret_cast<byte*>(storage);
+    byte* const expanded = encoded + CS;
+    byte* const temp = expanded + CS;
+    const uint32_t chunk = blockIdx.x;
+    if (chunk >= chunks)
+        return;
+
+    const auto* group_offsets = reinterpret_cast<const uint32_t*>(cmpdata);
+    const uint32_t group = chunk / GROUP_CHUNKS, local = chunk % GROUP_CHUNKS;
+    const uint32_t off = group_offsets[group];
+    const byte* body = reinterpret_cast<const byte*>(group_offsets + groups);
+    const byte* rec = off == UINT32_MAX ? cmpdata : body + off;
+    const unsigned mask = off == UINT32_MAX ? 0 : uint32_t(rec[0]) | (uint32_t(rec[1]) << 8);
+    const byte* metadata = rec + 2;
+    const byte* payload = metadata + 3 * __popc(mask);
+    const uint32_t base = chunk * CS;
+    const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), output_bytes - base);
+
+    const unsigned active_before = __popc(mask & ((1u << local) - 1));
+    uint32_t stored_bytes = 0;
+    {
+        const uint32_t m = (mask & (1u << local)) ? load_meta24(metadata, active_before) : 0;
+        stored_bytes = decode_mag_bytes(m, raw_bytes);
+    }
+
+    auto* const shared_begin = reinterpret_cast<uint32_t*>(storage);
+    // Decode blocks used to make lane 0 serially walk every preceding chunk in
+    // the group.  A warp-wide metadata scan computes the same local byte
+    // offset in four shuffle steps.
+    uint32_t chunk_begin = 0;
+    if (stored_bytes != 0U) {
+        if (threadIdx.x < 32) {
+            const uint32_t lane = threadIdx.x;
+            uint32_t bytes = 0;
+            if (lane < active_before) {
+                const uint32_t m = load_meta24(metadata, lane);
+                // All predecessors of this chunk are complete.
+                bytes = decode_mag_bytes(m, CS) + decode_sign_bytes(m);
+            }
+#if __CUDA_ARCH__ >= 800
+            bytes = __reduce_add_sync(0xffffffffU, bytes);
+#else
+            for (int d = 16; d; d >>= 1) bytes += __shfl_xor_sync(0xffffffffU, bytes, d);
+#endif
+            if (lane == 0) *shared_begin = bytes;
+        }
+        __syncthreads();
+        chunk_begin = *shared_begin;
+        __syncthreads();
+    }
+
+    if (stored_bytes == 0) {
+        const uint32_t elements = raw_bytes / sizeof(uint16_t);
+        const uint32_t elem_base = base / sizeof(uint16_t);
+        if (store_layout == 2) {
+            constexpr uint32_t BN = 16U * 16U * 2U;
+            const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
+            const uint32_t first_bi = elem_base / BN;
+            const uint32_t bricks = elements / BN;
+            auto* const origins = reinterpret_cast<size_t*>(expanded);
+            if (threadIdx.x < bricks)
+                origins[threadIdx.x] = target.origin(
+                    first_bi + threadIdx.x, direct_nx, direct_ny, 2U);
+            __syncthreads();
+            // The layout contract guarantees complete 16x16x2 bricks.
+            // A zero chunk needs no Morton permutation; store 16 bytes
+            // per lane, with each brick origin evaluated only once.
+            constexpr uint32_t width = sizeof(uint4) / sizeof(DirectT);
+            if ((reinterpret_cast<uintptr_t>(direct_coeff) & 15U) == 0U) {
+                for (uint32_t i = threadIdx.x * width; i < elements;
+                     i += blockDim.x * width) {
+                    const uint32_t natural = i & (BN - 1U);
+                    const size_t local = (natural & 15U) +
+                        static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
+                        static_cast<size_t>(natural >> 8U) * nxy;
+                    target.clear_vector(origins[i / BN] + local);
+                }
+            } else {
+                // The caller may pass a naturally aligned T subview, not
+                // a 16-byte-aligned allocation base. No permutation is
+                // needed here either, but its stores must remain scalar.
+                for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
+                    const uint32_t natural = i & (BN - 1U);
+                    const size_t local = (natural & 15U) +
+                        static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
+                        static_cast<size_t>(natural >> 8U) * nxy;
+                    target[origins[i / BN] + local] = static_cast<DirectT>(0);
+                }
+            }
+        } else if (store_layout == 3) {
+            const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
+            const uint32_t first_bi = elem_base >> 12U;
+            const size_t origin0 = target.origin(first_bi, direct_nx, direct_ny, 16U);
+            const size_t origin1 = target.origin(first_bi + 1U, direct_nx, direct_ny, 16U);
+            for (uint32_t i = threadIdx.x * 4U; i < elements; i += blockDim.x * 4U) {
+                const uint32_t natural = i & 4095U;
+                const uint32_t x = natural & 15U;
+                const uint32_t y = (natural >> 4U) & 15U;
+                const uint32_t z = natural >> 8U;
+                target.clear_vector((i < 4096U ? origin0 : origin1) +
+                             x + static_cast<size_t>(y) * direct_nx +
+                             static_cast<size_t>(z) * nxy);
+            }
+        } else {
+            const bool full_layout = direct_nx % 16U == 0U && direct_ny % 16U == 0U &&
+                                     direct_nz % direct_block_z == 0U;
+            if (full_layout) {
+                const uint32_t block_n = 16U * 16U * direct_block_z;
+                if ((ELEMS_PER_CHUNK % block_n) == 0U) {
+                    auto* const origins = reinterpret_cast<size_t*>(expanded);
+                    const uint32_t first_bi = elem_base / block_n;
+                    const uint32_t bricks = (elements + block_n - 1U) / block_n;
+                    if (threadIdx.x < bricks)
+                        origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
+                            direct_nx, direct_ny, direct_block_z);
+                    __syncthreads();
+                    constexpr uint32_t width = sizeof(uint4) / sizeof(DirectT);
+                    for (uint32_t i = threadIdx.x * width; i < elements; i += blockDim.x * width) {
+                        const uint32_t pos = elem_base + i;
+                        const uint32_t bi = pos / block_n;
+                        const uint32_t natural = pos - bi * block_n;
+                        const size_t offset = origins[bi - first_bi] +
+                            (natural & 15U) + static_cast<size_t>((natural >> 4U) & 15U) * direct_nx +
+                            static_cast<size_t>(natural >> 8U) * direct_nx * direct_ny;
+                        target.clear_vector(offset);
+                    }
+                    return;
+                }
+                for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
+                    const uint32_t pos = elem_base + i;
+                    const uint32_t bi = pos / block_n;
+                    const uint32_t rank = pos - bi * block_n;
+                    target[target.origin(
+                        bi, direct_nx, direct_ny, direct_block_z) +
+                        direct_offset[rank]] = static_cast<DirectT>(0);
+                }
+            } else {
+                auto* const runs = reinterpret_cast<ReorderWarp*>(expanded);
+                build_reorder_warps<true>(runs, elem_base, elements,
+                    direct_nx, direct_ny, direct_nz, direct_block_z);
+                const uint32_t lane = threadIdx.x & 31U;
+                for (uint32_t warp_i = threadIdx.x & ~31U; warp_i < elements;
+                     warp_i += blockDim.x) {
+                    const uint32_t valid = min(32U, elements - warp_i);
+                    const auto& run=runs[warp_i >> 5U];
+                    constexpr unsigned width=16/sizeof(DirectT);
+                    if((run.span&0x80000000U) && (run.span&0x7fffffffU)>=32 && valid==32 &&
+                       ((direct_nx|run.table_rank)&(width-1U))==0 &&
+                       (reinterpret_cast<uintptr_t>(direct_coeff+run.origin)&15U)==0) {
+                        if(lane<32U/width) {
+                            unsigned local=run.table_rank+lane*width;
+                            size_t at=run.origin+(local&15U)+size_t((local>>4U)&15U)*direct_nx+size_t(local>>8U)*direct_nx*direct_ny;
+                            target.clear_vector(at);
+                        }
+                        continue;
+                    }
+                    const size_t destination = reordered_warp_index<true>(
+                        runs[warp_i >> 5U], elem_base + warp_i,
+                        valid, direct_nx, direct_ny, direct_nz, direct_block_z, direct_offset,
+                        elem_base, elements);
+                    if (lane < valid) target[destination] = static_cast<DirectT>(0);
+                }
+            }
+        }
+        return;
+    }
+
+    const byte* source = payload + chunk_begin;
+    for (uint32_t i = threadIdx.x; i < stored_bytes; i += blockDim.x)
+        encoded[i] = source[i];
+    __syncthreads();
+    if(proof.live && threadIdx.x<32){
+         const unsigned u=threadIdx.x;
+         const unsigned support=stored_bytes==raw_bytes?~0u:*reinterpret_cast<const unsigned*>(encoded);
+         unsigned pos=u*256, n=raw_bytes/2;
+         if(pos<n && ((support>>u)&1))
+           proof.unpack(base/2+pos,base/2+min(n,pos+256u)-1,direct_nz);
+    }
+    const byte* const decoded = encoded;
+    U support=0;
+    if(stored_bytes < raw_bytes){
+        support=unpack_planes(encoded,expanded,temp);
+    }else{
+        for(U j=0;j<16;j++){
+            U i=16*threadIdx.x+j;
+            support|=U(i<raw_bytes/2&&((H*)encoded)[i])<<j;
+        }
+    }
+
+    {
+        __syncthreads();
+        const auto* mag=(const H*)decoded;
+        const U elements=raw_bytes/2; [[maybe_unused]] const U lane=threadIdx.x%32;
+        const byte* packed_sign=source+stored_bytes;
+        U nn=__popc(support),total,off=prefix(nn,expanded,total);
+        U bits=0;
+        if(nn){
+            U j=off/8,sh=off%8;
+            U v=packed_sign[j];
+            if(sh+nn>8)v|=U(packed_sign[j+1])<<8;
+            if(sh+nn>16)v|=U(packed_sign[j+2])<<16;
+            v>>=sh;
+            if(support==65535)bits=v&65535;
+            else for(U m=support;m;m&=m-1){if(v&1)bits|=m&-m;v>>=1;}
+        }
+        ((H*)temp)[threadIdx.x]=bits;
+        __syncthreads();
+        const uint32_t elem_base = base / sizeof(uint16_t);
+        if (store_layout == 2) {
+            // A 16x16x2 brick has exactly one thread per natural element.
+            // Invert the access direction so stores are row-major for every
+            // aligned volume, independent of its global dimensions.
+            auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
+            constexpr uint32_t BN = 16U * 16U * 2U;
+            const uint32_t natural = threadIdx.x;
+            const uint32_t source_rank = rank_16x16x2(natural);
+            const uint32_t x = natural & 15U;
+            const uint32_t y = (natural >> 4U) & 15U;
+            const uint32_t z = natural >> 8U;
+            const size_t natural_offset = x + static_cast<size_t>(y) * direct_nx +
+                                          static_cast<size_t>(z) * direct_nx * direct_ny;
+            uint32_t source_i = source_rank;
+            const uint32_t nbx = direct_nx >> 4U;
+            const uint32_t nby = direct_ny >> 4U;
+            const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
+            const uint32_t first_bi = elem_base / BN;
+            uint32_t bx = first_bi % nbx;
+            const uint32_t byz = first_bi / nbx;
+            uint32_t by = byz % nby;
+            size_t brick_origin = static_cast<size_t>(bx * 16U) +
+                                  static_cast<size_t>(by * 16U) * direct_nx +
+                                  static_cast<size_t>(byz / nby * 2U) * nxy;
+            for (uint32_t i = threadIdx.x; i < elements;
+                 i += blockDim.x, source_i += BN) {
+                const uint32_t source_word = negative_words[source_i >> 4U];
+                const bool negative = ((source_word >> (source_i & 15U)) & 1U) != 0U;
+                const size_t destination = (route == LowRouting::PerBrick ? target.origin((elem_base+i)/BN,direct_nx,direct_ny,2U) : brick_origin) + natural_offset;
+                const DirectT value = static_cast<DirectT>(mag[source_i]) * direct_q;
+                target[destination] = negative ? -value : value;
+                if (++bx < nbx) {
+                    brick_origin += 16U;
+                } else {
+                    bx = 0U;
+                    if (++by < nby) {
+                        brick_origin += static_cast<size_t>(16U) * direct_nx -
+                                        static_cast<size_t>(nbx - 1U) * 16U;
+                    } else {
+                        by = 0U;
+                        brick_origin += 2U * nxy -
+                                        static_cast<size_t>(nby - 1U) * 16U * direct_nx -
+                                        static_cast<size_t>(nbx - 1U) * 16U;
+                    }
+                }
+            }
+        } else if (store_layout == 3) {
+            // Decode/sign extraction naturally owns Morton-contiguous data.
+            // Re-index the shared-memory reads instead so each warp writes
+            // row-major XYZ coefficients.  This trades a few integer bit
+            // operations for fully coalesced output stores and removes the
+            // global rank->offset table read on complete deep bricks.
+            auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
+            const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
+            const uint32_t first_bi = elem_base >> 12U;
+            const size_t origin0 = target.origin(first_bi, direct_nx, direct_ny, 16U);
+            const size_t origin1 = target.origin(first_bi + 1U, direct_nx, direct_ny, 16U);
+            for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
+                const uint32_t natural = i & 4095U;
+                const uint32_t source_rank =
+                    rank_16x16_power2_z(natural, 16U);
+                const uint32_t source_i = (i & ~4095U) + source_rank;
+                const uint32_t sign_word = negative_words[source_i >> 4U];
+                const bool negative = ((sign_word >> (source_i & 15U)) & 1U) != 0U;
+                const DirectT value = static_cast<DirectT>(mag[source_i]) * direct_q;
+                const uint32_t x = natural & 15U;
+                const uint32_t y = (natural >> 4U) & 15U;
+                const uint32_t z = natural >> 8U;
+                const size_t destination =
+                    (i < 4096U ? origin0 : origin1) + x +
+                    static_cast<size_t>(y) * direct_nx + static_cast<size_t>(z) * nxy;
+                target[destination] = negative ? -value : value;
+            }
+        } else {
+            const bool full_layout = direct_nx % 16U == 0U && direct_ny % 16U == 0U &&
+                                     direct_nz % direct_block_z == 0U;
+            if (full_layout) {
+                // Adjacent lanes handle adjacent Morton ranks. Cache each
+                // brick origin once, independently of the rank-offset table.
+                auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
+                const uint32_t block_n = 16U * 16U * direct_block_z;
+                auto* const origins = reinterpret_cast<size_t*>(expanded);
+                const uint32_t first_bi = elem_base / block_n;
+                const uint32_t bricks = (elem_base + elements - 1U) / block_n - first_bi + 1U;
+                if (threadIdx.x < bricks)
+                    origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
+                        direct_nx, direct_ny, direct_block_z);
+                __syncthreads();
+                for (uint32_t i = threadIdx.x; i < elements; i += blockDim.x) {
+                    const uint32_t pos = elem_base + i;
+                    const uint32_t bi = pos / block_n;
+                    const uint32_t rank = pos - bi * block_n;
+                    const uint32_t sign_word = negative_words[i >> 4U];
+                    const bool negative = ((sign_word >> (i & 15U)) & 1U) != 0U;
+                    const DirectT value = static_cast<DirectT>(mag[i]) * direct_q;
+                    const size_t origin = origins[bi - first_bi];
+                    target[origin + direct_offset[rank]] = negative ? -value : value;
+                }
+            } else {
+                // Unpack signs locally, then redistribute stores so adjacent
+                // lanes own adjacent ranks, for regular and short edge bricks.
+                auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
+                const uint32_t lane = threadIdx.x & 31U;
+                auto* const runs = reinterpret_cast<ReorderWarp*>(expanded);
+                build_reorder_warps(runs, elem_base, elements,
+                    direct_nx, direct_ny, direct_nz, direct_block_z);
+                for (uint32_t warp_i = threadIdx.x & ~31U; warp_i < elements;
+                     warp_i += blockDim.x) {
+                    const uint32_t valid = min(32U, elements - warp_i);
+                    const size_t destination = reordered_warp_index(
+                        runs[warp_i >> 5U], elem_base + warp_i,
+                        valid, direct_nx, direct_ny, direct_nz, direct_block_z, direct_offset);
+                    if (lane < valid) {
+                        const uint32_t i = warp_i + lane;
+                        const uint32_t sign_word = negative_words[i >> 4U];
+                        const DirectT value = static_cast<DirectT>(mag[i]) * direct_q;
+                        target[destination] =
+                            ((sign_word >> (i & 15U)) & 1U) ? -value : value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void release() {
+    if (WZPConfig::device >= 0) {
+        int previous = 0;
+        gpu::check(cudaGetDevice(&previous));
+        gpu::check(cudaSetDevice(WZPConfig::device));
+        // slots owns the allocation. The four other device pointers are views.
+        gpu::check(cudaFree(WZPConfig::slots));
+        if (WZPConfig::timing_begin)
+            gpu::check(cudaEventDestroy(WZPConfig::timing_begin));
+        if (WZPConfig::timing_end)
+            gpu::check(cudaEventDestroy(WZPConfig::timing_end));
+        gpu::check(cudaSetDevice(previous));
+    }
+    if (WZPConfig::host_payload)
+        gpu::check(cudaFreeHost(WZPConfig::host_payload));
+    WZPConfig::device = -1;
+    WZPConfig::capacity_n = 0;
+    WZPConfig::slots = WZPConfig::sign_slots = WZPConfig::cmpdata = nullptr;
+    WZPConfig::blob_capacity = 0;
+    WZPConfig::group_done = nullptr;
+    WZPConfig::group_carry = nullptr;
+    WZPConfig::host_payload = nullptr;
+    WZPConfig::timing_begin = WZPConfig::timing_end = nullptr;
+    WZPConfig::signed_payload_offset = 0;
+}
+
+void reserve(uint32_t n, cudaStream_t stream) {
+    int device = -1;
+    const auto device_status = cudaGetDevice(&device);
+    if (device_status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(device_status));
+    if (!n || (WZPConfig::device == device && WZPConfig::capacity_n >= n)) return;
+    release();
+    WZPConfig::device = device;
+    const size_t chunks = 1 + (size_t(n) - 1) / ELEMS_PER_CHUNK;
+    const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+    const auto aligned = [](size_t bytes) { return (bytes + 255U) & ~size_t(255U); };
+    const size_t signs_at = chunks * CS;
+    const size_t blob_at = signs_at + chunks * SIGN_SLOT_BYTES;
+    const size_t blob_bytes = groups * (sizeof(uint32_t)+2) + chunks * 3 + size_t(n) * 2 + (size_t(n) + 7) / 8;
+    const size_t done_at = blob_at + aligned(blob_bytes) + aligned(chunks*3);
+    const size_t carry_at = done_at + aligned(groups * sizeof(uint32_t));
+    const size_t total = carry_at + groups * sizeof(unsigned long long);
+    auto check = [](cudaError_t status) {
+        if (status != cudaSuccess) {
+            release();
+            throw std::runtime_error(cudaGetErrorString(status));
+        }
+    };
+    check(cudaMalloc(&WZPConfig::slots, total));
+    WZPConfig::sign_slots = WZPConfig::slots + signs_at;
+    WZPConfig::cmpdata = WZPConfig::slots + blob_at;
+    WZPConfig::blob_capacity = blob_bytes;
+    WZPConfig::group_done = reinterpret_cast<uint32_t*>(WZPConfig::slots + done_at);
+    WZPConfig::group_carry = reinterpret_cast<unsigned long long*>(WZPConfig::slots + carry_at);
+    check(cudaMallocHost(&WZPConfig::host_payload, sizeof(uint32_t)));
+    check(cudaEventCreate(&WZPConfig::timing_begin));
+    check(cudaEventCreate(&WZPConfig::timing_end));
+    check(cudaMemsetAsync(WZPConfig::group_done, 0, groups * sizeof(uint32_t), stream));
+    reset_counter_kernel<<<1, 1, 0, stream>>>();
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    WZPConfig::capacity_n = n;
+}
+
+template <LowRouting Route = LowRouting::Linear, typename DirectT>
+void decode_reordered_impl(const void* cmpdata,
+                           uint32_t n,
+                           DirectT* output,
+                           const uint32_t* offset_table,
+                           DirectT q,
+                           dim3 dims,
+                           uint32_t block_z,
+                           double* ms,
+                           cudaStream_t stream,DirectT* coarse=nullptr) {
+    reserve(n, stream);
+    const uint32_t output_bytes = n * sizeof(uint16_t);
+    const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
+    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
+    const bool measure = ms || Waltz_report_enabled;
+    if (measure) gpu::check(cudaEventRecord(WZPConfig::timing_begin, stream));
+    const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
+                             dims.z % 2U == 0U;
+    const bool full_layout = dims.x % 16U == 0U && dims.y % 16U == 0U &&
+                             dims.z % block_z == 0U;
+    const bool natural_store = full_layout && block_z == 16U;
+    if (aligned_bz2)
+        decode_kernel<DirectT><<<chunks, TPB, 0, stream>>>(static_cast<const byte*>(cmpdata),
+                                                           chunks,
+                                                           groups,
+                                                           output_bytes,
+                                                           output,
+                                                           offset_table,
+                                                           q,
+                                                           dims.x,
+                                                           dims.y,
+                                                           dims.z,
+                                                           block_z,coarse,Route,2,WALTZ::sparse::input);
+    else {
+        bool launched = false;
+        if constexpr (std::is_same_v<DirectT, float>) {
+            if (natural_store) {
+                decode_kernel<DirectT><<<chunks, TPB, 0, stream>>>(
+                    static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
+                    output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,3,WALTZ::sparse::input);
+                launched = true;
+            }
+        }
+        if (!launched)
+            decode_kernel<DirectT><<<chunks, TPB, 0, stream>>>(
+                static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
+                output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,1,WALTZ::sparse::input);
+    }
+    if (measure) gpu::check(cudaEventRecord(WZPConfig::timing_end, stream));
+    if (ms) {
+        gpu::check(cudaEventSynchronize(WZPConfig::timing_end));
+        *ms = WZPConfig::elapsed();
+    }
+    gpu::check(cudaGetLastError());
+}
+
+} // namespace
+
+size_t wzp_maxsize(uint32_t n) {
+    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1u) / ELEMS_PER_CHUNK;
+    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
+    return static_cast<size_t>(groups) * (sizeof(uint32_t) + 2u) + static_cast<size_t>(chunks) * 3u +
+           static_cast<size_t>(n) * sizeof(uint16_t) + (static_cast<size_t>(n) + 7u) / 8u;
+}
+
+void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
+                 cudaStream_t stream, byte* archive, size_t capacity) {
+    const size_t bound=wzp_maxsize(n);
+    if (!n || bound>UINT32_MAX || (archive && ((uintptr_t(archive)&7) || bound>capacity)))
+        throw std::invalid_argument("invalid WZP archive capacity or alignment");
+    reserve(n, stream);
+    // Scratch and temporary records stay inside the codec-owned slab.
+    if(archive){
+        const auto b=uintptr_t(archive), start=uintptr_t(WZPConfig::slots);
+        const size_t groups_max=(size_t(WZPConfig::capacity_n)+131071)/131072;
+        const auto end=uintptr_t(WZPConfig::group_carry)+groups_max*8;
+        if(b<end && start<uintptr_t(archive)+capacity)
+            throw std::invalid_argument("WZP target aliases scratch");
+    }
+    const uint32_t input_bytes = n * sizeof(uint16_t);
+    const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0);
+    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
+    const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
+    WZPConfig::signed_payload_offset = metadata_offset;
+    const byte* const raw = reinterpret_cast<const byte*>(input);
+    byte* const metadata = WZPConfig::cmpdata + ((WZPConfig::blob_capacity+255u)&~size_t(255));
+    gpu::check(cudaEventRecord(WZPConfig::timing_begin, stream));
+    gpu::check(cudaMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), stream));
+    encode_kernel<<<512, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
+        WZPConfig::slots, WZPConfig::sign_slots, metadata, archive?archive:WZPConfig::cmpdata,
+        WZPConfig::group_done, WZPConfig::group_carry);
+
+    gpu::check(cudaMemcpyFromSymbolAsync(WZPConfig::host_payload, payload_size, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream));
+    gpu::check(cudaEventRecord(WZPConfig::timing_end, stream));
+    reset_counter_kernel<<<1, 1, 0, stream>>>();
+    gpu::check(cudaGetLastError());
+}
+
+size_t finish_encode(double* ms) {
+    gpu::check(cudaEventSynchronize(WZPConfig::timing_end));
+    if (ms) *ms = WZPConfig::elapsed();
+    return WZPConfig::signed_payload_offset + static_cast<size_t>(WZPConfig::host_payload[0]);
+}
+
+template<class T>
+void wzp_decode_reordered(const void* archive, uint32_t n, T* output,
+                          const uint32_t* offsets, T q, dim3 dims, uint32_t bz,
+                          double* ms, gpu::Stream stream) {
+    decode_reordered_impl(archive, n, output, offsets, q, dims, bz, ms, stream);
+}
+template void wzp_decode_reordered<float>(const void*, uint32_t, float*, const uint32_t*,
+                                          float, dim3, uint32_t, double*, gpu::Stream);
+template void wzp_decode_reordered<double>(const void*, uint32_t, double*, const uint32_t*,
+                                           double, dim3, uint32_t, double*, gpu::Stream);
+
+template<class T>
+void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
+                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, cudaStream_t stream) {
+    // Route once per brick when no brick straddles a face of the low octant.
+    const bool whole_bricks = dims.x % 32U == 0 && dims.y % 32U == 0 && dims.z % (2U * bz) == 0;
+    if (whole_bricks)
+        decode_reordered_impl<LowRouting::PerBrick>(archive, n, workspace, offsets, q, dims, bz,
+            nullptr, stream, workspace + n);
+    else
+        decode_reordered_impl<LowRouting::PerElement>(archive, n, workspace, offsets, q, dims, bz,
+            nullptr, stream, workspace + n);
+}
+template void wzp_decode_dyadic<float>(const void*, uint32_t, float*, const uint32_t*, float,
+                                      dim3, uint32_t, cudaStream_t);
+template void wzp_decode_dyadic<double>(const void*, uint32_t, double*, const uint32_t*, double,
+                                       dim3, uint32_t, cudaStream_t);
+
+} // namespace WALTZ::lossless

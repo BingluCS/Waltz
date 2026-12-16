@@ -1,4 +1,3 @@
-#include "utils/HipError.hpp"
 #include "lossless/reorder.hpp"
 #include "lossless/wzp.hpp"
 #include "transformers/all_halo.cuh"
@@ -6,10 +5,9 @@
 #include "utils/Blob.hpp"
 #include "utils/Timer.hpp"
 #include "utils/Statistics.hpp"
-#include "utils/def.hpp"
 #include "packed_pwe.cuh"
 #include "native_repairs.cuh"
-#include "../../../src/constant.cuh"
+#include "constant.cuh"
 #include <cfenv>
 
 #include <algorithm>
@@ -49,13 +47,13 @@ class CompressionWorkspace {
 
     char* reserve(size_t bytes, bool* reallocated = nullptr) {
         int current = 0;
-        check_hip(hipGetDevice(&current));
+        gpu::check(hipGetDevice(&current));
         const bool grow = device != current || capacity < bytes;
         if (reallocated) *reallocated = grow;
         if (grow) {
             release();
             device = current;
-            check_hip(hipMalloc(&data, bytes));
+            gpu::check(hipMalloc(&data, bytes));
             capacity = bytes;
         }
         return data;
@@ -155,12 +153,12 @@ struct CompressionOverlap {
     }
     ~CompressionOverlap(){release();}
     void ensure() {
-        int current=-1;check_hip(hipGetDevice(&current));
+        int current=-1;gpu::check(hipGetDevice(&current));
         if(current==device && stream && begin && done) return;
         release();device=current;
-        check_hip(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
-        check_hip(hipEventCreate(&begin));
-        check_hip(hipEventCreate(&done));
+        gpu::check(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+        gpu::check(hipEventCreate(&begin));
+        gpu::check(hipEventCreate(&done));
     }
 };
 static thread_local CompressionOverlap compression_overlap;
@@ -199,7 +197,7 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
         auto* work=reinterpret_cast<uint8_t*>(packed_scratch.reserve(scratch_bytes));
         auto* keys=reinterpret_cast<unsigned*>(work+keys_at);
         auto* vals=reinterpret_cast<T*>(work);
-        check_hip(native_repairs::write_pairs(pwe_index,pwe_error,pwe_count,element_count,
+        gpu::check(native_repairs::write_pairs(pwe_index,pwe_error,pwe_count,element_count,
             work+keys_at,work,sort_scratch,stream));
         pwe_index=keys;
         pwe_error=vals;
@@ -207,16 +205,16 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
             slots=work+slots_at;
             auto* sizes=reinterpret_cast<unsigned*>(work+sizes_at);
             offsets=sizes+ng;
-            if (Waltz_report_enabled) check_hip(hipEventRecord(compression_overlap.begin,stream));
+            if (Waltz_report_enabled) gpu::check(hipEventRecord(compression_overlap.begin,stream));
             packed_pwe::encode_groups<T><<<ng,128,0,stream>>>(keys,vals,pwe_count,repair_step,slots,sizes);
             packed_pwe::directory<<<1,256,0,stream>>>(sizes,offsets,ng);
-            if (Waltz_report_enabled) check_hip(hipEventRecord(compression_overlap.done,stream));
+            if (Waltz_report_enabled) gpu::check(hipEventRecord(compression_overlap.done,stream));
         }
     }
     if(qout_count>1) {
         const size_t span=blob_align(size_t(qout_count)*4);
         auto* q=reinterpret_cast<uint8_t*>(quant_scratch.reserve(2*span));
-        check_hip(native_repairs::write_pairs(quant_index,quant_value,qout_count,element_count,
+        gpu::check(native_repairs::write_pairs(quant_index,quant_value,qout_count,element_count,
             q,q+span,sort_scratch,stream));
         quant_index=reinterpret_cast<const unsigned*>(q);
         quant_value=reinterpret_cast<const int*>(q+span);
@@ -226,10 +224,10 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
         pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>,repair_step};
     gather_sections<<<1+ng+(qout_count+255)/256,256,0,stream>>>(
         static_cast<unsigned char*>(output),hdr,sources,ng);
-    check_hip(hipGetLastError());
-    if(offsets)check_hip(hipMemcpyAsync(&packed_bytes,offsets+ng,4,hipMemcpyDeviceToHost,stream));
-    check_hip(hipStreamSynchronize(stream));
-    if(offsets && Waltz_report_enabled)check_hip(hipEventElapsedTime(&pack_ms,compression_overlap.begin,compression_overlap.done));
+    gpu::check(hipGetLastError());
+    if(offsets)gpu::check(hipMemcpyAsync(&packed_bytes,offsets+ng,4,hipMemcpyDeviceToHost,stream));
+    gpu::check(hipStreamSynchronize(stream));
+    if(offsets && Waltz_report_enabled)gpu::check(hipEventElapsedTime(&pack_ms,compression_overlap.begin,compression_overlap.done));
     const size_t repair_bytes=offsets && blob_align(packed_bytes)<native_bytes?blob_align(packed_bytes):native_bytes;
     const size_t offset=sizeof(hdr)+blob_align(mag_bytes)+repair_bytes+2*blob_align(size_t(qout_count)*4);
     return offset;
@@ -336,13 +334,13 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
         // Separate scratch: do not invalidate the cached transform offsets.
         static thread_local CompressionWorkspace constant_status;
         auto* invalid = reinterpret_cast<unsigned*>(constant_status.reserve(sizeof(unsigned)));
-        check_hip(hipMemsetAsync(invalid, 0, sizeof(unsigned), st));
+        gpu::check(hipMemsetAsync(invalid, 0, sizeof(unsigned), st));
         constant::encode<<<constant::blocks(datasize), 256, 0, st>>>(
             d_oridata, reinterpret_cast<unsigned char*>(d_cmpData), datasize, data_dims, invalid);
-        check_hip(hipGetLastError());
+        gpu::check(hipGetLastError());
         unsigned bad;
-        check_hip(hipMemcpyAsync(&bad, invalid, sizeof(bad), hipMemcpyDeviceToHost, st));
-        check_hip(hipStreamSynchronize(st));
+        gpu::check(hipMemcpyAsync(&bad, invalid, sizeof(bad), hipMemcpyDeviceToHost, st));
+        gpu::check(hipStreamSynchronize(st));
         if (bad) throw std::invalid_argument("Waltz: zero bound requires a finite constant field");
         return constant::size;
     }
@@ -353,7 +351,7 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
 
     const hipStream_t main_stream = reinterpret_cast<hipStream_t>(stream);
     if (g_host_outlier_counts == nullptr)
-        check_hip(hipHostMalloc(reinterpret_cast<void**>(&g_host_outlier_counts), 4U * sizeof(unsigned int)));
+        gpu::check(hipHostMalloc(reinterpret_cast<void**>(&g_host_outlier_counts), 4U * sizeof(unsigned int)));
 
     uint8_t levels_xy = 0, levels_z = 0;
     calculate_dwt_levels(data_dims, levels_xy, levels_z);
@@ -434,11 +432,11 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
 
     // The sparse emitter skips zero magnitudes; reconstructed coefficients are
     // still written at every finalized position. Sign bits use atomic OR.
-    check_hip(hipMemsetAsync(d_q_abs, 0, mag_bytes, main_stream));
-    check_hip(hipMemsetAsync(d_q_sign, 0, sb_bytes, main_stream));
-    check_hip(hipMemsetAsync(d_cnt, 0, 3U * sizeof(unsigned int), main_stream));
+    gpu::check(hipMemsetAsync(d_q_abs, 0, mag_bytes, main_stream));
+    gpu::check(hipMemsetAsync(d_q_sign, 0, sb_bytes, main_stream));
+    gpu::check(hipMemsetAsync(d_cnt, 0, 3U * sizeof(unsigned int), main_stream));
 
-    check_hip(CDF97::set_quant_params<T>(d_q_abs, d_q_sign, d_q, d_tb,
+    gpu::check(CDF97::set_quant_params<T>(d_q_abs, d_q_sign, d_q, d_tb,
         data_dims, reorder_bz, quantity, d_qoi, d_qov, d_qoc, qout_cap, main_stream));
     double gpu_predict_ms;
     size_t blob_bytes = 0; // assembled compressed-cmpdata size (returned)
@@ -451,8 +449,8 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
         (data_dims.x&15U)==0 && (data_dims.y&15U)==0 && data_dims.z%reorder_bz==0;
     if(regular) allhalo::forward<T,true,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,main_stream);
     else allhalo::forward<T,false,true>(d_oridata,d_data,tmp_data,d_q,data_dims,levels_xy,levels_z,use_dyadic,main_stream);
-    check_hip(hipGetLastError());
-    timer.record_stop(stream);
+    gpu::check(hipGetLastError());
+    if (Waltz_report_enabled) timer.record_stop(stream);
 
     // Keep the chain of inverse levels on the caller queue. Only the
     // independent, single-kernel encoder runs on the auxiliary queue.
@@ -466,18 +464,18 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     lossless::encode_into(d_q_abs, d_q_sign, datasize, encoder, d_cnt + 3,
         reinterpret_cast<unsigned char*>(d_cmpData) + BlobSize,
         compressed_buffer_capacity<T>(datasize) - BlobSize, main_stream, overlap_begin);
-    check_hip(hipEventRecord(overlap_done, encoder));
+    gpu::check(hipEventRecord(overlap_done, encoder));
     if (Waltz_report_enabled) timers[2].start(stream);
     allhalo::inverse_layout<allhalo::CoefficientLayout::Compression>(d_q,d_data,tmp_data,data_dims,levels_xy,levels_z,use_dyadic,
         native_repairs::Emit<T>{d_oridata,real_error,T(real_error),d_cnt,d_poi,d_poe,pout_cap,packed_counter},
         main_stream);
-    check_hip(hipGetLastError());
+    gpu::check(hipGetLastError());
     if (Waltz_report_enabled) timers[2].record_stop(stream);
-    check_hip(hipStreamWaitEvent(main_stream, overlap_done, 0));
-    check_hip(hipMemcpyAsync(g_host_outlier_counts,d_cnt,4U*sizeof(unsigned int),hipMemcpyDeviceToHost,main_stream));
-    check_hip(hipStreamSynchronize(main_stream));
+    gpu::check(hipStreamWaitEvent(main_stream, overlap_done, 0));
+    gpu::check(hipMemcpyAsync(g_host_outlier_counts,d_cnt,4U*sizeof(unsigned int),hipMemcpyDeviceToHost,main_stream));
+    gpu::check(hipStreamSynchronize(main_stream));
     magc = lossless::wzp_encoded_size(g_host_outlier_counts[3]);
-    t_mag = Waltz_report_enabled ? lossless::wzp_elapsed() : 0;
+    t_mag = Waltz_report_enabled ? WZPConfig::elapsed() : 0;
     float overlap_ms = 0.0f;
     if (Waltz_report_enabled) overlap_ms = timers[2].elapsed_ready();
     const double t_idwt = overlap_ms;
@@ -518,11 +516,11 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     const hipStream_t main_stream = reinterpret_cast<hipStream_t>(stream);
     WaltzBlobHeader hdr{};
     if (g_pipeline_host_header == nullptr)
-        check_hip(hipHostMalloc(reinterpret_cast<void**>(&g_pipeline_host_header),
+        gpu::check(hipHostMalloc(reinterpret_cast<void**>(&g_pipeline_host_header),
                                    sizeof(WaltzBlobHeader)));
-    check_hip(hipMemcpyAsync(g_pipeline_host_header, d_cmpData, sizeof(hdr),
+    gpu::check(hipMemcpyAsync(g_pipeline_host_header, d_cmpData, sizeof(hdr),
                                     hipMemcpyDeviceToHost, main_stream));
-    check_hip(hipStreamSynchronize(main_stream));
+    gpu::check(hipStreamSynchronize(main_stream));
     hdr = *g_pipeline_host_header;
     const uint32_t N = config.num;
     dim3 dims(config.dimx, config.dimy, config.dimz);
@@ -533,8 +531,8 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
         const T value = constant::unpack<T>(reinterpret_cast<const unsigned char*>(&hdr),
                                               dims.x, dims.y, dims.z);
         constant::fill<<<constant::blocks(N), 256, 0, main_stream>>>(d_decData, N, value);
-        check_hip(hipGetLastError());
-        check_hip(hipStreamSynchronize(main_stream));
+        gpu::check(hipGetLastError());
+        gpu::check(hipStreamSynchronize(main_stream));
         return size_t(N)*sizeof(T);
     }
     if ((reinterpret_cast<uintptr_t>(d_cmpData) & 7U) ||
@@ -581,7 +579,7 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     bool build_offsets = false;
     int current_device = -1;
     if (needs_offsets) {
-        check_hip(hipGetDevice(&current_device));
+        gpu::check(hipGetDevice(&current_device));
         d_tb = reinterpret_cast<uint32_t*>(offsets.storage.reserve(
             static_cast<size_t>(offset_shapes) * entries * sizeof(uint32_t)));
         build_offsets = offsets.device != current_device || offsets.bz != dec_quant_bz ||
@@ -611,14 +609,9 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     if(routed) {
         lossless::wzp_decode_dyadic(sections.magnitude, N, d_coeff, d_tb,
             static_cast<T>(hdr.q),dims,dec_quant_bz,main_stream);
-    } else if constexpr (std::is_same_v<T, float>) {
-        WALTZ::lossless::wzp_decode_reordered_float(sections.magnitude,
-            N, d_coeff, d_tb, static_cast<float>(hdr.q), dims,
-            dec_quant_bz, nullptr, main_stream);
-    } else if constexpr (std::is_same_v<T, double>) {
-        WALTZ::lossless::wzp_decode_reordered_double(
-            sections.magnitude, N, d_coeff, d_tb,
-            hdr.q, dims, dec_quant_bz, nullptr, main_stream);
+    } else {
+        lossless::wzp_decode_reordered<T>(sections.magnitude, N, d_coeff, d_tb,
+            static_cast<T>(hdr.q), dims, dec_quant_bz, nullptr, main_stream);
     }
     if (hdr.n_qo) {
         if (Waltz_report_enabled) unquant_timer.start(stream); // Only quantization-outlier patches remain separate.
@@ -636,7 +629,7 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     allhalo::inverse_layout<allhalo::CoefficientLayout::Decode>(
         d_coeff,d_coeff+N,d_decData,dims,hdr.levels_xy,hdr.levels_z,dec_use_dyadic,
         allhalo::Store<T>{d_decData},main_stream);
-    check_hip(hipGetLastError());
+    gpu::check(hipGetLastError());
     if (Waltz_report_enabled) idwt_timer.record_stop(stream);
     if (Waltz_report_enabled) pwe_timer.start(stream); // 6) PWE outlier corrections
     if (hdr.n_pwe) {
@@ -651,18 +644,15 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
                                            hdr.n_pwe);
     }
     if (Waltz_report_enabled) pwe_timer.record_stop(stream);
-    check_hip(hipStreamSynchronize(main_stream));
-    // The final stream synchronization above is required by the public decode
-    // contract.  Read all interval events only now, so timing instrumentation
-    // adds no submission bubbles between decode stages.
-    const double t_offset = build_offsets && Waltz_report_enabled ? block_offset_timer.elapsed_ready() : 0.0;
-    const double t_wzp = Waltz_report_enabled ? WALTZ::lossless::wzp_decode_elapsed() : 0;
-    const double t_uq = hdr.n_qo && Waltz_report_enabled ? unquant_timer.elapsed_ready() : 0.0;
-    const double t_idwt = Waltz_report_enabled ? idwt_timer.elapsed_ready() : 0;
-    const double t_pw = Waltz_report_enabled ? pwe_timer.elapsed_ready() : 0;
+    gpu::check(hipStreamSynchronize(main_stream));
+    // The final stream sync also makes the optional stage events ready.
     const size_t orig = static_cast<size_t>(N) * sizeof(T);
-    Waltz_print_decompression(orig, sections.bytes, {t_offset, t_wzp, t_uq, t_idwt, t_pw});
-
+    if (Waltz_report_enabled) {
+        Waltz_print_decompression(orig, sections.bytes,
+            {build_offsets ? block_offset_timer.elapsed_ready() : 0.0,
+             WZPConfig::elapsed(), hdr.n_qo ? unquant_timer.elapsed_ready() : 0.0,
+             idwt_timer.elapsed_ready(), pwe_timer.elapsed_ready()});
+    }
     return orig;
 }
 
@@ -699,7 +689,7 @@ size_t d_WALTZ_decompress(char* archive, T* output, const Config& config, const 
     const size_t bytes = decompress_impl(archive, output, config, stream);
     if (path) { // Optional dump applies to constant and transformed fields alike.
         std::unique_ptr<T[]> host(new T[config.num]);
-        check_hip(hipMemcpy(host.get(), output, bytes, hipMemcpyDeviceToHost));
+        gpu::check(hipMemcpy(host.get(), output, bytes, hipMemcpyDeviceToHost));
         WALTZ::writefile(path, host.get(), config.num);
     }
     return bytes;

@@ -26,11 +26,11 @@ static __constant__ DwtQuantParams<double> double_quant_params;
 static __constant__ DwtQuantParams<float> float_quant_params;
 
 template <typename T>
-inline cudaError_t set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquant,
+inline WALTZ::gpu::Error set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquant,
                                     const uint16_t* rank_table, dim3 dims, uint32_t q_bz,
                                     double q, uint32_t* qout_idx, int32_t* qout_val,
                                     unsigned int* qout_cnt, uint32_t qout_cap,
-                                    cudaStream_t stream = 0) {
+                                    WALTZ::gpu::Stream stream = 0) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
                   "fused quantization supports float and double");
     const auto bz_shift = static_cast<uint32_t>(__builtin_ctz(q_bz));
@@ -40,11 +40,11 @@ inline cudaError_t set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iqua
                    static_cast<T>(1.0 / q), static_cast<T>(q),
                    qout_idx, qout_val, qout_cnt, qout_cap};
     if constexpr (std::is_same_v<T, double>)
-        return cudaMemcpyToSymbolAsync(
-            double_quant_params, &p, sizeof(p), 0, cudaMemcpyHostToDevice, stream);
+        return WALTZ_GPU(MemcpyToSymbolAsync)(
+            double_quant_params, &p, sizeof(p), 0, WALTZ_GPU(MemcpyHostToDevice), stream);
     else
-        return cudaMemcpyToSymbolAsync(
-            float_quant_params, &p, sizeof(p), 0, cudaMemcpyHostToDevice, stream);
+        return WALTZ_GPU(MemcpyToSymbolAsync)(
+            float_quant_params, &p, sizeof(p), 0, WALTZ_GPU(MemcpyHostToDevice), stream);
 }
 
 

@@ -2,7 +2,7 @@
 
 // Rounding and saturation helpers used by fused DWT quantization.
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "utils/gpu_compat.cuh"
 #include <limits>
 #include <type_traits>
 

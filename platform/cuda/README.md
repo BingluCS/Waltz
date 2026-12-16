@@ -1,0 +1,29 @@
+# Waltz CUDA
+
+The CUDA implementation keeps warp lifting and sparse synthesis in
+`include/transformers/`, the codec in `src/`, and CUDA-specific
+regression tests in `tests/`. It uses the shared [GPU API](../../include/waltz.hpp),
+[device code](../../common/), [interchange tests](../../common/tests/) and [CLI](../../examples/).
+
+## Standalone build
+
+Run from the repository root with a CUDA toolkit and a supported C++17 compiler.
+Replace `90` with your target architecture, for example `89` or `120`.
+
+```bash
+cmake -S platform/cuda -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=90 -DWALTZ_BUILD_TESTS=ON -DWALTZ_BUILD_TOOLS=ON
+cmake --build build-cuda -j4
+CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-cuda --output-on-failure
+cmake --install build-cuda --prefix "$PWD/install-cuda"
+```
+
+Use `-DBUILD_SHARED_LIBS=OFF` for a static CUDA library. The CLI is
+`build-cuda/waltz`. The optional `wzp_gpu_bench` reads uint16 magnitudes.
+It times encoding and **fused** reconstruction using a unit quantum and
+a one-row identity permutation. It verifies the decoded signs and magnitudes.
+Set `WZP_DUMP` to a filename to save the encoded stream.
+
+The standalone suite checks kernel round trips, repair packing and numerical
+tiles. Use the [combined build](../../README.md#cuda-and-cpu) for the full
+CPU/CUDA interchange tests.

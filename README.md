@@ -29,49 +29,73 @@ scalar, AVX2 and AVX-512 paths and a separate native AMD/DCU HIP backend.
 To migrate old transform archives, decode them with the matching earlier
 release before recompressing. The [32-byte constant record](#constant-fields)
 is unchanged. CPU, CUDA and HIP use the same representation.
-See the [interop tests](cpu/README.md) and [HIP build guide](platform/hip/README.md).
+See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
+
+## Layout
+
+| Directory | Contents |
+| --- | --- |
+| [include](include/) | GPU API `waltz.hpp`, C API `waltz_cpu.h`, archive definitions, statistics, quantization and Morton helpers |
+| [common](common/) | Shared GPU bitplanes, packed repairs, constant fields, device primitives and interchange tests |
+| [platform/cuda](platform/cuda/) | CUDA transforms, CUDA codec, tests and diagnostic tool |
+| [platform/hip](platform/hip/) | HIP transforms, wave64 execution, HIP codec and tests |
+| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, CLI and tests |
+| [examples](examples/) | GPU command-line driver and shared argument parser |
+| [cmake](cmake/) | Installed CUDA package configuration |
 
 ## Build
 
-Requires Linux, CMake 3.21+, a CUDA-supported C++17 compiler, and the NVIDIA
-CUDA Toolkit. This build was tested on H100 (sm_90) with CUDA 13.3.
-Select the architecture for your target GPU.
+Use CMake 3.21 or later and C++17. Each backend also has a standalone
+CMake entry point. Run the following commands from the repository root.
+Use a fresh build directory after switching from the old layout.
+
+### CUDA and CPU
+
+The default build enables CUDA and CPU. Select a CUDA architecture supported
+by your toolkit and GPU. The example targets sm_90.
 
 ```bash
-cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-  -DCMAKE_CUDA_ARCHITECTURES=90
-cmake --build build -j4
-./build/waltz -h
-```
-
-For example, use architecture `89` for RTX 4090 or `120` for RTX PRO 6000
-Blackwell with a toolkit supporting that target.
-
-The default build creates `build/libwaltz.so` and `build/waltz`.
-Use `-DBUILD_SHARED_LIBS=OFF` for a static library.
-
-Optional benchmark and regression targets:
-
-```bash
-cmake -S . -B build -DWALTZ_BUILD_TOOLS=ON -DWALTZ_BUILD_TESTS=ON
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=90 \
+  -DWALTZ_BUILD_TESTS=ON
 cmake --build build -j4
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$PWD/install"
 ```
 
-Install the library, headers, CLI and CMake package:
+This builds `build/libwaltz.so` and `build/waltz` on Linux. Tests include
+both 2D and 3D CPU/CUDA interchange. Use `-DWALTZ_BUILD_CPU=OFF` to omit
+the CPU library, or see the [standalone CUDA build](platform/cuda/README.md).
+The installed CUDA package supports `find_package(Waltz CONFIG REQUIRED)`
+and `target_link_libraries(myapp PRIVATE Waltz::waltz)`.
+
+### HIP and CPU
+
+Load DTK first. See the [HIP guide](platform/hip/README.md) for the compiler
+and GCC settings used on BW150 and for the standalone HIP build.
 
 ```bash
-cmake --install build --prefix /path/to/waltz-install
+source /opt/dtk/env.sh
+cmake -S . -B build-hip -DWALTZ_BUILD_CUDA=OFF -DWALTZ_BUILD_HIP=ON \
+  -DCMAKE_HIP_COMPILER=/opt/dtk/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/dtk -DCMAKE_PREFIX_PATH=/opt/dtk \
+  -DCMAKE_HIP_FLAGS="--gcc-install-dir=$(dirname "$(g++ -print-libgcc-file-name)")" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx936 -DWALTZ_BUILD_TESTS=ON
+cmake --build build-hip -j4
+HIP_VISIBLE_DEVICES=0 ctest --test-dir build-hip --output-on-failure
+cmake --install build-hip --prefix "$PWD/install-hip"
 ```
 
-Downstream projects can use `find_package(Waltz CONFIG REQUIRED)` and link
-`Waltz::waltz`.
+### CPU only
 
-The [standalone CPU build](cpu/README.md) does not need CUDA unless
-CPU↔CUDA tests are requested. The [native HIP build](platform/hip/README.md)
-uses the separate AMD/DCU toolchain.
+```bash
+cmake -S . -B build-cpu -DWALTZ_BUILD_CUDA=OFF -DWALTZ_BUILD_TESTS=ON
+cmake --build build-cpu -j4
+ctest --test-dir build-cpu --output-on-failure
+```
+
+The [CPU guide](platform/cpu/README.md) covers the standalone build,
+runtime dispatch, optional OpenMP support, and the CPU CLI.
 
 ## Usage
 

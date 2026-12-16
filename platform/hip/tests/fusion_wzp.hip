@@ -1,4 +1,4 @@
-#include "lossless/wzp.hpp"
+#include "fused_line.hpp"
 #include "wzp_cpu.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -48,24 +48,24 @@ void run(unsigned n, unsigned pattern) {
     std::vector<uint8_t> expected(waltz_cpu_detail::wzp_max_bytes(n));
     const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size(),false);
     expected.resize(size);
-    Device<uint16_t> in(n),decoded(n);
+    Device<uint16_t> in(n);
     Device<uint32_t> bits((n+31)/32), result(1);
     in.load(mag);
     bits.load(signs);
+    Device<uint8_t> wire_buffer(wzp_maxsize(n));
     auto compare=[&] {
         const size_t actual=wzp_encoded_size(result.read(1)[0]);
         if(actual!=size) throw std::runtime_error("archive length");
         std::vector<uint8_t> wire(size);
-        check(hipMemcpy(wire.data(),wzp_encoded_buf(),size,hipMemcpyDeviceToHost));
+        check(hipMemcpy(wire.data(),wire_buffer.data,size,hipMemcpyDeviceToHost));
         if(wire!=expected) throw std::runtime_error("archive bytes");
     };
-    wzp_encode_archive(in.data,bits.data,n,0,result.data);
+    encode_into(in.data,bits.data,n,0,result.data,wire_buffer.data,wzp_maxsize(n));
     compare();
     Device<uint8_t> archive(size);
     archive.load(expected);
-    check(hipMemset(bits.data,0xcd,signs.size()*sizeof(uint32_t)));
-    wzp_decode_with_sign(archive.data,n,decoded.data,bits.data,nullptr);
-    if(decoded.read(n)!=mag || bits.read(signs.size())!=signs) throw std::runtime_error("decoded magnitudes or signs");
+    if (!waltz_test::FusedLine(n).verify(archive.data, mag, signs))
+        throw std::runtime_error("decoded magnitudes or signs");
 }
 }
 

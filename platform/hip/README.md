@@ -7,7 +7,13 @@ depth and plane lifting when the grid and alignment permit. Compression
 writes the group payload directly into the final archive. The standard
 32-byte constant record is unchanged.
 
-## Build with DTK 26.04
+HIP-specific lifting and wave primitives live in `include/`. The HIP codec
+and tests are in `src/` and `tests/`. The [shared GPU kernels](../../common/),
+[CLI](../../examples/) and [CPU codec](../cpu/) are built from this same
+checkout. The [top-level build](../../README.md#hip-and-cpu) also enables
+CPU interoperability tests when both backends and tests are enabled.
+
+## Standalone build with DTK 26.04
 
 Run these commands from the Waltz repository root. The temporary directory must allow execution.
 
@@ -30,7 +36,8 @@ rm -r "$work"
 ```
 
 Use `WALTZ_DCU_TUNED=OFF` for the baseline wavefront schedule.
-`BUILD_TESTING` enables HIP tests and `WALTZ_CPU_BUILD_TESTS` enables CPU tests.
+`WALTZ_BUILD_TESTS` enables HIP tests and `WALTZ_CPU_BUILD_TESTS` enables CPU tests.
+Use `-DWALTZ_BUILD_CPU=OFF` to build HIP without CPU interchange tests.
 
 Some DTK Clang builds warn about missing returns in ordinary `void` functions.
 CMake probes for this diagnostic. Only on affected compilers, HIP targets

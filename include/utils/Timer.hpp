@@ -1,26 +1,30 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "utils/gpu_compat.cuh"
 
 struct GPUTimer {
-    cudaEvent_t beg, end;
+    WALTZ::gpu::Event beg, end;
     GPUTimer() {
-        cudaEventCreate(&beg);
-        cudaEventCreate(&end);
+        WALTZ::gpu::check(WALTZ_GPU(EventCreate)(&beg));
+        const auto status = WALTZ_GPU(EventCreate)(&end);
+        if (status != WALTZ_GPU(Success)) {
+            (void)WALTZ_GPU(EventDestroy)(beg);
+            WALTZ::gpu::check(status);
+        }
     }
     ~GPUTimer() {
-        cudaEventDestroy(beg);
-        cudaEventDestroy(end);
+        (void)WALTZ_GPU(EventDestroy)(beg);
+        (void)WALTZ_GPU(EventDestroy)(end);
     }
     void start(void* stream) {
-        cudaEventRecord(beg, (cudaStream_t)stream);
+        WALTZ::gpu::check(WALTZ_GPU(EventRecord)(beg, (WALTZ::gpu::Stream)stream));
     }
     void record_stop(void* stream) {
-        cudaEventRecord(end, (cudaStream_t)stream);
+        WALTZ::gpu::check(WALTZ_GPU(EventRecord)(end, (WALTZ::gpu::Stream)stream));
     }
     double elapsed_ready() {
         float ms;
-        cudaEventElapsedTime(&ms, beg, end);
+        WALTZ::gpu::check(WALTZ_GPU(EventElapsedTime)(&ms, beg, end));
         return ms;
     }
 
@@ -37,10 +41,10 @@ class GPUTimerCache {
         if (timers == nullptr)
             return;
         int previous = 0;
-        if (cudaGetDevice(&previous) == cudaSuccess) {
-            cudaSetDevice(device);
+        if (WALTZ_GPU(GetDevice)(&previous) == WALTZ_GPU(Success)) {
+            (void)WALTZ_GPU(SetDevice)(device);
             delete[] timers;
-            cudaSetDevice(previous);
+            (void)WALTZ_GPU(SetDevice)(previous);
         }
         timers = nullptr;
     }
@@ -52,7 +56,7 @@ class GPUTimerCache {
     ~GPUTimerCache() { release(); }
     GPUTimer* get() {
         int current = 0;
-        cudaGetDevice(&current);
+        WALTZ::gpu::check(WALTZ_GPU(GetDevice)(&current));
         if (timers == nullptr || device != current) {
             release();
             device = current;

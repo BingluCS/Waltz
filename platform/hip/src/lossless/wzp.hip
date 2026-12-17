@@ -16,7 +16,7 @@ static const int TPB = 512;
 #define WS 32
 #endif
 
-#include "lossless/wzp.hpp"
+#include "wzp.hpp"
 #include "utils/Config.hpp"
 
 namespace WALTZ::lossless {

@@ -15,7 +15,7 @@ scalar, AVX2 and AVX-512 paths and a separate native AMD/DCU HIP backend.
   transform uses the same arithmetic on all three backends.
 - The encoder splits reordered coefficients into groups of 16 chunks. Each
   chunk holds up to 8,192 magnitudes and a local stream of nonzero signs.
-  A bitmap skips zero tiles. The [bitplane format](include/lossless/README.md)
+  A bitmap skips zero tiles. The [bitplane format](docs/bitplanes.md)
   specifies plane descriptors and raw storage for incompressible chunks.
 - CUDA and HIP use group lookback to write the ordered stream directly after
   the archive header. Both fuse sign restoration, inverse Morton ordering and
@@ -35,13 +35,19 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 
 | Directory | Contents |
 | --- | --- |
-| [include](include/) | GPU API `waltz.hpp`, C API `waltz_cpu.h`, archive definitions, statistics, quantization and Morton helpers |
-| [common](common/) | Shared GPU bitplanes, packed repairs, constant fields, device primitives and interchange tests |
+| [include](include/) | Public GPU and CPU APIs, shared archive definitions and host utilities |
+| [common/gpu](common/gpu/) | Private CUDA/HIP code for quantization, Morton order, bitplanes, repairs and runtime calls |
+| [common/tests](common/tests/) | Shared GPU regression and interchange tests |
+| [docs](docs/) | Bitplane stream specification |
 | [platform/cuda](platform/cuda/) | CUDA transforms, CUDA codec, tests and diagnostic tool |
 | [platform/hip](platform/hip/) | HIP transforms, wave64 execution, HIP codec and tests |
 | [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, CLI and tests |
 | [examples](examples/) | GPU command-line driver and shared argument parser |
 | [cmake](cmake/) | Installed CUDA package configuration |
+
+Only the headers under `include/` form the installed API. A C++17 consumer can
+include `waltz.hpp` without GPU runtime headers. Include the CUDA or HIP runtime
+explicitly when calling its allocation, copy or stream functions.
 
 ## Build
 
@@ -213,6 +219,7 @@ The caller must resolve REL to an absolute bound before calling
 
 ```cpp
 #include <waltz.hpp>
+#include <cuda_runtime.h>
 
 WALTZ::Config conf(nx, ny, nz);
 conf.relErrorBound = 1e-3;  // Used here only to compute the absolute bound.

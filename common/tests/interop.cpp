@@ -1,3 +1,4 @@
+#include "gpu_compat.cuh"
 #include "waltz_cpu.h"
 #include "waltz.hpp"
 #include "utils/Blob.hpp"

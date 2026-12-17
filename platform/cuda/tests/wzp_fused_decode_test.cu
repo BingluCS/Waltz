@@ -1,7 +1,7 @@
 // Check fused inverse reorder/dequant against an independent CPU octree traversal.
-#include "lossless/wzp.hpp"
+#include "wzp.hpp"
 #include "utils/Config.hpp"
-#include "lossless/reorder.hpp"
+#include "reorder.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

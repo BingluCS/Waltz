@@ -43,9 +43,8 @@ target_compile_options(
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
 target_include_directories(
     waltz_shared
-    PRIVATE "${WALTZ_ROOT}/common"
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-           $<BUILD_INTERFACE:${WALTZ_ROOT}/include>
+    PRIVATE include "${WALTZ_ROOT}/common/gpu"
+    PUBLIC $<BUILD_INTERFACE:${WALTZ_ROOT}/include>
            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(
     waltz_shared
@@ -55,6 +54,7 @@ target_link_libraries(
 if(WALTZ_BUILD_EXAMPLES)
     set_source_files_properties("${WALTZ_ROOT}/examples/waltz.cpp" PROPERTIES LANGUAGE CUDA)
     add_executable(waltz "${WALTZ_ROOT}/examples/waltz.cpp")
+    target_include_directories(waltz PRIVATE "${WALTZ_ROOT}/common/gpu")
     target_link_libraries(waltz PRIVATE Waltz::waltz)
     set_target_properties(waltz PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
                           INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
@@ -63,7 +63,7 @@ endif()
 
 if(WALTZ_BUILD_TOOLS)
     add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)
-    target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common/tests")
+    target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests")
     target_link_libraries(wzp_gpu_bench PRIVATE Waltz::waltz)
 endif()
 
@@ -72,7 +72,7 @@ if(WALTZ_BUILD_TESTS)
     function(waltz_cuda_regression name target source)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)
         add_executable(${target} "${source}")
-        target_include_directories(${target} PRIVATE "${WALTZ_ROOT}/common"
+        target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common/gpu"
             "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/src")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
@@ -96,8 +96,8 @@ install(
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY "${WALTZ_ROOT}/include/" include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        PATTERN ".DS_Store" EXCLUDE)
+install(DIRECTORY "${WALTZ_ROOT}/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")
 
 configure_package_config_file(
     "${WALTZ_ROOT}/cmake/WaltzConfig.cmake.in"

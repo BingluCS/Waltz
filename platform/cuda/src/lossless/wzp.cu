@@ -12,7 +12,7 @@ static const int CS = 1024 * 16;
 static const int TPB = 512;
 static constexpr int WS = 32;
 
-#include "lossless/wzp.hpp"
+#include "wzp.hpp"
 #include "utils/Config.hpp"
 
 namespace WALTZ::lossless {

@@ -1,3 +1,5 @@
+#include "gpu_compat.cuh"
+#include "timer.cuh"
 #include "utils/Blob.hpp"
 #include "utils/Constant.hpp"
 #include "utils/io.hpp"

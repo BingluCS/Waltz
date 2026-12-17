@@ -2,7 +2,37 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "utils/gpu_compat.cuh"
+#include "gpu_compat.cuh"
+
+namespace WALTZ {
+
+struct WZPConfig {
+#if WALTZ_HIP
+    static inline uint32_t workers = 0;
+#else
+    static inline uint32_t* host_payload = nullptr;
+#endif
+    static inline int device = -1;
+    static inline uint32_t capacity_n = 0;
+    static inline unsigned char* slots = nullptr;
+    static inline unsigned char* sign_slots = nullptr;
+    static inline unsigned char* cmpdata = nullptr;
+    static inline uint32_t* group_done = nullptr;
+    static inline unsigned long long* group_carry = nullptr;
+    static inline size_t blob_capacity = 0;
+    // Shared by serialized WZP operations; finish signed encode before reuse.
+    static inline WALTZ::gpu::Event timing_begin = nullptr;
+    static inline WALTZ::gpu::Event timing_end = nullptr;
+    static inline size_t signed_payload_offset = 0;
+
+    static double elapsed() {
+        float ms;
+        gpu::check(WALTZ_GPU(EventElapsedTime)(&ms, timing_begin, timing_end));
+        return ms;
+    }
+};
+
+} // namespace WALTZ
 
 namespace WALTZ::lossless {
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "utils/gpu_compat.cuh"
+#include "gpu_compat.cuh"
 #if WALTZ_HIP
 #include "utils/wave.hpp"
 #endif

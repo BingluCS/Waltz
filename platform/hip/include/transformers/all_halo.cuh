@@ -1,7 +1,7 @@
 #pragma once
 #include <stdexcept>
 #include <type_traits>
-#include "transformers/quant_params.cuh"
+#include "quant_params.cuh"
 #include "halo3d.cuh"
 #include "dyadic_wave64.cuh"
 

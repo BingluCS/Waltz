@@ -1,5 +1,5 @@
 #pragma once
-#include "lossless/wzp.hpp"
+#include "wzp.hpp"
 #include <cstring>
 #include <vector>
 

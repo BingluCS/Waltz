@@ -1,3 +1,4 @@
+#include <cuda_runtime.h>
 #include "waltz.hpp"
 #include "utils/Blob.hpp"
 #include <algorithm>

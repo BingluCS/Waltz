@@ -32,27 +32,22 @@ if(CMAKE_HIP_COMPILER_ID STREQUAL "Clang")
   endif()
 endif()
 
-# When both GPU backends are installed, give HIP-specific lifting headers
-# their own include root. The public API and wire format are shared.
-set(hip_headers "${CMAKE_INSTALL_INCLUDEDIR}")
 set(hip_cli waltz)
 if(TARGET waltz_shared)
-  set(hip_headers "${CMAKE_INSTALL_INCLUDEDIR}/waltz-hip")
   set(hip_cli waltz_hip_cli)
 endif()
 add_library(waltz_hip SHARED src/waltz.hip src/lossless/wzp.hip)
 target_include_directories(waltz_hip
-  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-         $<BUILD_INTERFACE:${WALTZ_ROOT}/include>
-         $<INSTALL_INTERFACE:${hip_headers}>
-         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  PRIVATE "${WALTZ_ROOT}/common")
+  PRIVATE include "${WALTZ_ROOT}/common/gpu"
+  PUBLIC $<BUILD_INTERFACE:${WALTZ_ROOT}/include>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_definitions(waltz_hip PUBLIC WALTZ_USE_HIP=1 WALTZ_DCU_TUNED=$<BOOL:${WALTZ_DCU_TUNED}>)
 target_compile_options(waltz_hip PRIVATE -O3 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee)
 
 if(WALTZ_BUILD_EXAMPLES)
   set_source_files_properties("${WALTZ_ROOT}/examples/waltz.cpp" PROPERTIES LANGUAGE HIP)
   add_executable(${hip_cli} "${WALTZ_ROOT}/examples/waltz.cpp")
+  target_include_directories(${hip_cli} PRIVATE "${WALTZ_ROOT}/common/gpu")
   target_link_libraries(${hip_cli} PRIVATE waltz_hip)
   set_target_properties(${hip_cli} PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
                         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -73,7 +68,7 @@ if(WALTZ_BUILD_TESTS)
       set_source_files_properties("${source}" PROPERTIES LANGUAGE HIP)
       add_executable(${t} "${source}")
     endif()
-    target_include_directories(${t} PRIVATE "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/tests" "${WALTZ_CPU_DIR}/src")
+    target_include_directories(${t} PRIVATE include "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests" "${WALTZ_CPU_DIR}/src")
     target_compile_options(${t} PRIVATE -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee)
     target_link_libraries(${t} PRIVATE waltz_hip)
   endforeach()
@@ -94,5 +89,5 @@ if(WALTZ_BUILD_TESTS)
 endif()
 
 install(TARGETS waltz_hip LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(DIRECTORY include/ DESTINATION ${hip_headers} PATTERN ".DS_Store" EXCLUDE)
-install(DIRECTORY "${WALTZ_ROOT}/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} PATTERN ".DS_Store" EXCLUDE)
+install(DIRECTORY "${WALTZ_ROOT}/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")

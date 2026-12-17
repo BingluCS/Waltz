@@ -50,7 +50,7 @@ before starting the process. This can only disable faster paths.
 The optional `-DWALTZ_CPU_OPENMP=ON` enables parallel work on independent
 tiles and groups. Use `OMP_NUM_THREADS` to control the team size.
 Transform order, numerical boundaries and archive order are independent
-of thread count. See the [format specification](../../include/lossless/README.md).
+of thread count. See the [format specification](../../docs/bitplanes.md).
 
 ## GPU interchange
 

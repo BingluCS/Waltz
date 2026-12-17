@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "utils/gpu_compat.cuh"
+#include "gpu_compat.cuh"
 
 namespace WALTZ {
 namespace lossless {

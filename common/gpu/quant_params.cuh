@@ -1,5 +1,5 @@
 #pragma once
-#include "quantizer/quantize.hpp"
+#include "quantize.hpp"
 #include <type_traits>
 #define CDF97_MAX_LEVELS 5
 namespace CDF97 {

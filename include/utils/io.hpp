@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include "utils/gpu_compat.cuh"
 #include <fstream>
 #include <iostream>
 #include <iterator>

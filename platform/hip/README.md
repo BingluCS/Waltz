@@ -1,14 +1,14 @@
 # Waltz on Hygon DCU
 
 The HIP backend supports 2D and 3D fields in FP32 and FP64. It shares
-the [sparse bitplane format](../../include/lossless/README.md), CLI parser and
+the [sparse bitplane format](../../docs/bitplanes.md), CLI parser and
 CPU implementation with the CUDA build. The native wave64 path separates
 depth and plane lifting when the grid and alignment permit. Compression
 writes the group payload directly into the final archive. The standard
 32-byte constant record is unchanged.
 
 HIP-specific lifting and wave primitives live in `include/`. The HIP codec
-and tests are in `src/` and `tests/`. The [shared GPU kernels](../../common/),
+and tests are in `src/` and `tests/`. The [shared GPU kernels](../../common/gpu/),
 [CLI](../../examples/) and [CPU codec](../cpu/) are built from this same
 checkout. The [top-level build](../../README.md#hip-and-cpu) also enables
 CPU interoperability tests when both backends and tests are enabled.

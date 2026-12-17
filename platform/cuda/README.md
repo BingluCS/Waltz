@@ -3,7 +3,7 @@
 The CUDA implementation keeps warp lifting and sparse synthesis in
 `include/transformers/`, the codec in `src/`, and CUDA-specific
 regression tests in `tests/`. It uses the shared [GPU API](../../include/waltz.hpp),
-[device code](../../common/), [interchange tests](../../common/tests/) and [CLI](../../examples/).
+[device code](../../common/gpu/), [interchange tests](../../common/tests/) and [CLI](../../examples/).
 
 ## Standalone build
 

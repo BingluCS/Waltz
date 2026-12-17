@@ -13,6 +13,14 @@ and tests are in `src/` and `tests/`. The [shared GPU kernels](../../common/gpu/
 checkout. The [top-level build](../../README.md#hip-and-cpu) also enables
 CPU interoperability tests when both backends and tests are enabled.
 
+In Plane mode, the tuned Z transform assigns one column to each thread
+when there are at least two Z levels and the column count exceeds the
+device's compute unit count times its maximum resident threads per unit.
+Otherwise it keeps the Z-tiled schedule. The forward transform passes low
+samples directly to the next level. The inverse combines pairs of levels
+and uses the original single-level kernel for an odd final level. Neither
+schedule changes the coefficient layout or endpoint rounding.
+
 ## Standalone build with DTK 26.04
 
 Run these commands from the Waltz repository root. The temporary directory must allow execution.

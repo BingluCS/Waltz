@@ -4,6 +4,7 @@
 #include "quant_params.cuh"
 #include "halo3d.cuh"
 #include "dyadic_wave64.cuh"
+#include "plane_z.cuh"
 
 // All-level native halo/lifting implementation. The dyadic schedule transforms
 // XYZ at each level. Plane keeps all Z levels followed by all XY levels (and
@@ -640,14 +641,19 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
         // Persistent Z subbands live in a; two separate low-band workspaces
         // avoid any in-place halo reads/writes between CTAs.
         dim3 active=full;
-        for(int l=0;l<lz;++l) {
-            T* next=(l&1)?coefficients:b;
-            constexpr int Z=sizeof(T)==4?16:8;
-            constexpr int step = 32;
-            constexpr int threads = sizeof(T) == 4 ? 128 : 256;
-            zline<Z,T,false,ZSplit<T>,step><<<dim3((active.x*active.y + threads - 1) / threads,(active.z+step-1)/step),threads,0,stream>>>(
-                Read<T>{current,nullptr,full,dim3(0,0,0)},active,ZSplit<T>{a,next,int((active.z+1)/2),l+1==lz});
-            current=next;active=shrink(active,1);
+        if (plane_z::use_pipeline(full, lz)) {
+            constexpr int block = plane_z::threads;
+            plane_z::forward<<<(full.x*full.y+block-1)/block,block,0,stream>>>(input, full, lz, a);
+        } else {
+            for(int l=0;l<lz;++l) {
+                T* next=(l&1)?coefficients:b;
+                constexpr int Z=sizeof(T)==4?16:8;
+                constexpr int step = 32;
+                constexpr int threads = sizeof(T) == 4 ? 128 : 256;
+                zline<Z,T,false,ZSplit<T>,step><<<dim3((active.x*active.y + threads - 1) / threads,(active.z+step-1)/step),threads,0,stream>>>(
+                    Read<T>{current,nullptr,full,dim3(0,0,0)},active,ZSplit<T>{a,next,int((active.z+1)/2),l+1==lz});
+                current=next;active=shrink(active,1);
+            }
         }
         current=lz?a:input;active=full;
         for(int l=0;l<lxy;++l) {
@@ -746,7 +752,25 @@ template<CoefficientLayout Layout,class T,class Final> inline void inverse_layou
         T* aux=lxy?coefficients:a;
         active=full;for(int l=0;l<lz;++l){sizes[l]=active;active=shrink(active,1);}
         previous=nullptr;
+        const bool pipeline = plane_z::use_pipeline(full, lz);
         for(int l=lz-1;l>=0;--l) {
+            if (pipeline && l >= 1) {
+                constexpr int block = plane_z::threads;
+                const dim3 grid((full.x*full.y+block-1)/block);
+                const T* low = previous ? previous : zbase;
+                if (l == 1) {
+                    plane_z::inverse_pair<<<grid,block,0,stream>>>(zbase, low, sizes[l-1], final);
+                } else {
+                    // Count pairs from the output end: b may alias final.
+                    // The last intermediate must go to aux, including when
+                    // an odd number of levels leaves a single zline pass.
+                    T* dst = ((l/2) & 1) ? aux : b;
+                    plane_z::inverse_pair<<<grid,block,0,stream>>>(zbase, low, sizes[l-1], Store<T>{dst});
+                    previous = dst;
+                }
+                --l;
+                continue;
+            }
             const auto read=Read<T>{zbase,previous,full,l+1<lz?sizes[l+1]:dim3(0,0,0)};
             T* dst=(l&1)?aux:b;const dim3 n=sizes[l];
             constexpr int Z=sizeof(T)==4?16:8;

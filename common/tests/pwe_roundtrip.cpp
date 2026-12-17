@@ -1,5 +1,6 @@
-#include "gpu_compat.cuh"
+// Public headers must compile before either GPU runtime is included.
 #include "waltz.hpp"
+#include "gpu_compat.cuh"
 #include "utils/Blob.hpp"
 #include <algorithm>
 #include <cmath>

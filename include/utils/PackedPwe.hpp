@@ -20,7 +20,8 @@ PW_HD inline unsigned groups(unsigned n) { return n / block + (n % block != 0); 
 PW_HD inline unsigned bitbytes(unsigned n, unsigned w) { return (n * w + 7) / 8; }
 PW_HD inline unsigned align4(unsigned n) { return (n + 3) & ~3u; }
 PW_HD inline unsigned width(uint64_t x) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    // HIP Clang exposes the same bit count without a runtime header.
+#if defined(__CUDA_ARCH__)
     return x ? 64 - __clzll(x) : 0;
 #else
     return x ? 64 - __builtin_clzll(x) : 0;

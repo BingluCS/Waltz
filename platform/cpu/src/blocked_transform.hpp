@@ -707,7 +707,6 @@ template <class T> struct Block : Wide<T> {
 #else
                 int pitch = X + 8, area = pitch * (Y + 8);
 #endif
-        T *rows = buf + L * area;
         int col[480];
         for (int j = 0; j < pitch / 2; j++) {
             col[j] = load_index<true>(r.x - 4 + 2 * j, nx);
@@ -771,6 +770,202 @@ template <class T> struct Block : Wide<T> {
                 live[t / (XYZ ? Z : 1)] = bits;
             }
         }
+#if WALTZ_WIDE
+        // The last pair in each strip is n=1 mod 4 relative to its next
+        // output group. At this cut only (o_1, d_1, g_0, b_0) remain live.
+        // Evaluating the two edge FMAs for their own consumers is essential.
+        auto retire = [&](int first, int t, T *state, const T *rows) {
+            auto advance = [&](auto prime, auto finish) {
+                for (int x = 0; x < r.w; x += W) {
+                    V e[4], o[4], raw[4], d[4], g[4], b[4];
+                    T *edge = state + size_t(t) * (4 * X + W) + x;
+#pragma GCC unroll 4
+                    for (int i = 0; i < 4; i++) {
+                        raw[i] = S::load(rows + (2 * i + 1) * X + x);
+                        o[i] = raw[i] * (-S::k);
+                        e[i] = i == 0 && !first ? V{} : S::load(rows + 2 * i * X + x) * S::ik;
+                    }
+                    const V mid = S::fma(-S::d, o[1] + o[2], e[2]);
+                    if constexpr (!prime.value) {
+                        V lasto = S::load(edge), lastd = S::load(edge + X), lastg = S::load(edge + 2 * X),
+                          lastb = S::load(edge + 3 * X);
+#pragma GCC unroll 4
+                        for (int i = 0; i < 4; i++) {
+                            const V os = i == 3 ? S::fma(-S::k, raw[3], o[2]) : ((i ? o[i - 1] : lasto) + o[i]);
+                            d[i] = i == 2 ? mid : S::fma(-S::d, os, e[i]);
+                            g[i] = S::fma(-S::g, (i ? d[i - 1] : lastd) + d[i], i ? o[i - 1] : lasto);
+                            b[i] = S::fma(-S::b, (i ? g[i - 1] : lastg) + g[i], i ? d[i - 1] : lastd);
+                            const V low = i ? b[i - 1] : lastb;
+                            const V high = S::fma(-S::a, low + b[i], i ? g[i - 1] : lastg);
+                            const int y = r.y + first - 8 + 2 * i;
+                            if (y < ny)
+                                S::put(dst + at(r.x + x, y, r.z + t), low, r.w - x);
+                            if (y + 1 < ny)
+                                S::put(dst + at(r.x + x, y + 1, r.z + t), high, r.w - x);
+                        }
+                    }
+                    if constexpr (!finish.value) {
+                        // Recreate both receiving endpoints. Reusing an already rounded
+                        // scale product here can perturb b-1, b and b+1 at the seam.
+                        const V left = S::fma(-S::d, S::fma(-S::k, raw[0], o[1]), e[1]);
+                        const V right = S::fma(-S::d, o[2] + o[3], e[3]);
+                        const V l = S::fma(-S::g, left + mid, o[1]), h = S::fma(-S::g, mid + right, o[2]);
+                        S::store(edge, o[3]);
+                        S::store(edge + X, right);
+                        S::store(edge + 2 * X, h);
+                        S::store(edge + 3 * X, S::fma(-S::b, l + h, mid));
+                    }
+                }
+            };
+            if (!first)
+                advance(std::true_type{}, std::false_type{});
+            else if (first == Y)
+                advance(std::false_type{}, std::true_type{});
+            else
+                advance(std::false_type{}, std::false_type{});
+        };
+        if constexpr (XYZ)
+            if (L == Z) {
+                area = 8 * pitch + W;
+                T *state = buf + Z * area;
+                T *bank = state + Z * (4 * X + W);
+                for (int first = 0; first <= Y; first += 8) {
+                    for (int t = 0; t < r.l; t += Z) {
+                        size_t off[Z + 8];
+                        for (int j = 0; j < Z + 8; j++)
+                            off[j] = plane * load_index<true>(r.z + t + j - 4, nz);
+                        for (int y = std::max(1, first); y < first + 8; ++y) {
+                            const T *p = src + ys[y];
+                            for (int x = 0; x < pitch; x += W) {
+                                unsigned qbits = 3;
+                                if constexpr (Sparse) {
+                                    unsigned h = 2 * (y & 1) + (x >= pitch / 2);
+                                    if (x >= pitch / 2 || x + W <= pitch / 2)
+                                        qbits = (live[t / Z] >> h) & 17;
+                                    else
+                                        qbits = 17;
+                                }
+                                auto load = [&](int j) {
+                                    auto line = low && !(y & 1) && x < pitch / 2 && !(j & 1) ? low + ys[y] : p;
+                                    if (regular[x])
+                                        return S::load(line + off[j] + col[x]);
+                                    return gather_edge(line + off[j], col + x);
+                                };
+                                T *q = buf + (y - first) * pitch + x;
+                                if constexpr (Sparse) {
+                                    if (!qbits) {
+                                        // Each half is exactly W aligned. The X pass does not read
+                                        // missing detail; only missing low paired with live high needs zero.
+                                        unsigned high = 2 * (y & 1) + 1;
+                                        if (x >= pitch / 2 || !((live[t / Z] >> high) & 17))
+                                            continue;
+                                        for (int u = 0; u < Z; u++)
+                                            S::store(q + u * area, V{});
+                                        continue;
+                                    }
+                                    if (qbits == 1) {
+                                        S::template vertical<true, Z>(
+                                            [&](int j) { return (j & 1) ? V{} : load(j); },
+                                            [&](int j, V a, V b) {
+                                                S::store(q + j * area, a);
+                                                S::store(q + (j + 1) * area, b);
+                                            });
+                                        continue;
+                                    }
+                                }
+                                S::template vertical<true, Z>(load, [&](int j, V a, V b) {
+                                    S::store(q + j * area, a);
+                                    S::store(q + (j + 1) * area, b);
+                                });
+                            }
+                        }
+                    }
+                    for (int t = 0; t < r.l; t++) {
+                        T *rows = bank;
+                        unsigned bands = 15;
+                        if constexpr (Sparse) {
+                            unsigned q = live[t / Z];
+                            bands = (q | (q >> 4)) & 15;
+                        }
+                        {
+                            for (int y = first ? 0 : 1; y < 8; y++) {
+                                if constexpr (Sparse) {
+                                    unsigned k = bands >> (2 * (y & 1));
+                                    if (!(k & 3)) {
+                                        memset(rows + y * X, 0, sizeof(T) * X);
+                                        continue;
+                                    }
+                                    if (!(k & 2)) {
+                                        S::template horizontal<true, true>(
+                                            buf + t * area + y * pitch, rows + y * X, X,
+                                            buf + t * area + y * pitch + pitch / 2);
+                                        continue;
+                                    }
+                                }
+                                S::template horizontal<true>(buf + t * area + y * pitch, rows + y * X, X,
+                                                             buf + t * area + y * pitch + pitch / 2);
+                            }
+                        }
+                        // Pair index in the fresh stripe: i = 2..5 relative to the outgoing
+                        // 8-pixel tile; in the receiving tile it is -2..1.
+                        // Keep only the four values crossing the vertical lifting frontier.
+                        retire(first, t, state, rows);
+                    }
+                }
+                return;
+            }
+        if constexpr (!XYZ)
+            if (nz == 1) {
+                // No preceding Z step. Keep one X frontier per active slice.
+                T *state = buf + 2 * X + 2 * W;
+                T *rows = state + 4 * X + W;
+                constexpr int t = 0;
+                unsigned bands = 15;
+                if constexpr (Sparse)
+                    bands = live[0] & 15;
+                for (int first = 0; first <= Y; first += 8) {
+                    int start = r.x / 2 - 2, count = X / 2 + 4, n0 = half(nx);
+                    int lo = std::max(0, -start), end = min(count, nx / 2 - start);
+                    for (int y = first ? first : 1; y < first + 8; y++) {
+                        auto p = src + ys[y] + plane * (r.z + t);
+                        auto pl = (low && !(y & 1)) ? low + ys[y] + plane * (r.z + t) : p;
+                        if constexpr (Sparse) {
+                            unsigned k = bands >> (2 * (y & 1));
+                            if (!(k & 3)) {
+                                memset(rows + (y - first) * X, 0, sizeof(T) * X);
+                                continue;
+                            }
+                            if (!(k & 2) && start >= 0 && start + X / 2 + W <= nx / 2) {
+                                S::template horizontal<true, true>(pl + start, rows + (y - first) * X, X);
+                                continue;
+                            }
+                        }
+                        if (start >= 0 && start + X / 2 + W <= nx / 2)
+                            S::template horizontal<true>(pl + start, rows + (y - first) * X, X, p + start + n0);
+                        else {
+                            int j = 0;
+                            for (; j < lo; j++) {
+                                buf[j] = pl[col[j]];
+                                buf[j + count] = p[col[j + count]];
+                            }
+                            if (end > lo) {
+                                memcpy(buf + lo, pl + (start + lo), sizeof(T) * (end - lo));
+                                memcpy(buf + count + lo, p + (start + lo + n0), sizeof(T) * (end - lo));
+                                j = end;
+                            }
+                            for (; j < count; j++) {
+                                buf[j] = pl[col[j]];
+                                buf[j + count] = p[col[j + count]];
+                            }
+                            S::template horizontal<true>(buf, rows + (y - first) * X, X);
+                        }
+                    }
+                    retire(first, t, state, rows);
+                }
+                return;
+            }
+#endif
+        T *rows = buf + L * area;
         if constexpr (XYZ)
             for (int t = 0; t < r.l; t += Z) {
                 size_t off[Z + 8];
@@ -943,20 +1138,9 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
     if (mode == Zonly || I) bz = ceildiv(bz, Z) * Z;
     if (mode == XY) bz = 1;
 #if WALTZ_WIDE
-    if constexpr (I) {
-        if (mode == XYZ && omp_get_max_threads() == 1) {
-#if defined(_SC_LEVEL2_CACHE_SIZE) && defined(_SC_LEVEL3_CACHE_SIZE)
-            static const long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
-#else
-            constexpr long l2 = 0;
-#endif
-            // Independent numerical depth blocks. One inverse block at a time.
-            bz = Z;
-            if (l2 > 0)
-                while (by > 32 && size_t(bx + 128 / sizeof(T)) * (by + 8) * bz * sizeof(T) > size_t(l2))
-                    by /= 2;
-        }
-    }
+    // The 8-row Z producer and the 16-row Y window do not grow with by.
+    if constexpr (I)
+        if (mode == XYZ && omp_get_max_threads() == 1) bz = Z;
 #endif
     int sx = ceildiv(ac.nx, bx), sy = ceildiv(ac.ny, by), sz = ceildiv(ac.nz, bz);
     Block<T> b(src, dst, full, ac);
@@ -967,8 +1151,14 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
         static thread_local std::vector<T> pool;
 #if WALTZ_WIDE
         size_t need = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
+        if constexpr (I)
+            if (mode == XYZ && bz == Z)
+                need = size_t(12 * bx + 18 * Wide<T>::W) * Z + 8 * bx;
         if constexpr (!I)
             if (mode == XYZ) need = size_t(bx * 8 + 64 / sizeof(T)) * (Z / 2 + 8) + 8 * (bx + 2 * Wide<T>::W);
+        if constexpr (I)
+            if (mode == XY && ac.nz == 1)
+                need = size_t(14 * bx + 3 * Wide<T>::W);
         if (mode != Zonly && pool.size() < need + 64 / sizeof(T)) pool.resize(need + 64 / sizeof(T));
         T *buf = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63));
 #else
@@ -1032,7 +1222,17 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
 #endif
     constexpr int Z = sizeof(T) == 4 ? 16 : 8, W = S::W;
     size_t plane = size_t(s.nx) * s.ny;
-    int n[6] = {int(s.nz)}, cols = ceildiv(s.nx, bx);
+    constexpr bool linear=std::is_same_v<Hook,NoHook>;
+    int n[6]={int(s.nz)};
+    if constexpr(linear) {
+        // Treat XY as a single vector of independent Z columns. In
+        // serial execution pair two X cache strips without changing
+        // the microtile length along Z. Repeated (x,y) boundary tails
+        // collapse to a single masked vector for the full XY domain.
+        if (omp_get_max_threads()==1) bx*=2;
+
+    }
+    const size_t chunks=linear ? (plane+bx-1)/bx : size_t(s.ny)*ceildiv(s.nx,bx);
     for (int i = 0; i < levels; i++) n[i + 1] = half(n[i]);
 #pragma omp parallel
     {
@@ -1044,9 +1244,17 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
                 if (pool.size() < cap * 2) pool.resize(cap * 2);
 #endif
 #pragma omp for schedule(static)
-        for (int row = 0; row < int(s.ny) * cols; row++) {
-            int y = row / cols, x0 = row % cols * bx, w = min(bx, int(s.nx) - x0);
-            size_t base = size_t(y) * s.nx + x0;
+        for (size_t row=0;row<chunks;row++){
+            int x0=0,y=0,w;
+            size_t base;
+            if constexpr(linear){
+                base=row*bx;w=int(min(size_t(bx),plane-base));
+            } else {
+                int cols=ceildiv(s.nx,bx);
+                y=row/cols;x0=row%cols*bx;
+                w=min(bx,int(s.nx)-x0);
+                base=size_t(y)*s.nx+x0;
+            }
 #if WALTZ_WIDE
             T *prior = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63)),
               *next = prior + cap;
@@ -1102,7 +1310,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
                 }
                 std::swap(prior, next);
             }
-            if constexpr (I) hook({x0, y, 0, w, 1, int(s.nz)});
+            if constexpr (I && !linear) hook({x0, y, 0, w, 1, int(s.nz)});
         }
     }
 }

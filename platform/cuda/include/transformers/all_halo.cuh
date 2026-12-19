@@ -492,6 +492,87 @@ __global__ void pairz(const T* base,const T* low,T* band,dim3 n,Emit emit){
     }
 }
 
+// A complete, uncapped Z pyramid fits in two alternating low-pass strips.
+// Rows ceil(z/2) and ceil(z/4) suffice in either direction; terminal high
+// bands go directly to their final indices. Capped pyramids can be arbitrarily
+// long, so they retain the existing bounded-memory pair/line implementation.
+template<class T> inline bool on_chip_pyramid(int levels) {
+    // Only fuse if doing so removes a global low-pass round trip.
+    // The existing FP32 path already fuses two levels per launch.
+    constexpr int levels_per_pass = sizeof(T) == 4 ? 2 : 1;
+    return levels > levels_per_pass && levels < CDF97_MAX_LEVELS;
+}
+
+inline size_t pyramid_elements(unsigned z) {
+    return size_t(32) * ((z + 1) / 2 + (z + 3) / 4);
+}
+
+// All active axes have length >= 9. The largest sample in a strip is at
+// most length + 18. For lengths 9 and 10 it is at most 19, so in
+// every case |p| <= 3*(length-1) and two folds suffice.
+__device__ __forceinline__ int pyramid_mirror(int p, int length) {
+    const int u = abs(p);
+    return abs(min(u, 2 * (length - 1) - u));
+}
+
+template<bool Inverse, class T, class Emit>
+__global__ void plane_pyramid(const T* __restrict__ input, dim3 n, int levels, Emit emit) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    auto* low = reinterpret_cast<T (*)[32]>(storage);
+    constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+    constexpr int P = Z / 2 + 4;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned pitch = n.x * n.y, col = blockIdx.x * 32 + lane;
+    const int depth = (n.z + 1) / 2;
+    for (int step = 0; step < levels; ++step) {
+        const int level = Inverse ? levels - 1 - step : step;
+        const int length = (n.z + (1u << level) - 1) >> level;
+        const int parent = (level & 1) ? 0 : depth;
+        const int child = depth - parent;
+        // Inactive lanes still participate in the level barrier.
+        if (step) __syncthreads();
+        #pragma unroll 1
+        for (int start = Z * warp; start < length; start += Z * 2) {
+            if (col >= pitch) continue;
+            T e[P], o[P];
+            #pragma unroll
+            for (int j = 0; j < P; ++j) {
+                const int p = start + 2 * j - 4;
+                const int a = pyramid_mirror(p, length);
+                const int b = pyramid_mirror(p + 1, length);
+                if constexpr (Inverse) {
+                    e[j] = step ? low[child + a / 2][lane] : input[(a / 2) * pitch + col];
+                    o[j] = input[((length + 1) / 2 + b / 2) * pitch + col];
+                } else {
+                    e[j] = step ? low[parent + a][lane] : input[a * pitch + col];
+                    o[j] = step ? low[parent + b][lane] : input[b * pitch + col];
+                }
+            }
+            if constexpr (Inverse) halo3d::exact_sz(e, o);
+            else halo3d::az(e, o);
+            #pragma unroll
+            for (int j = 2; j < P - 2; ++j) {
+                const int z = start + 2 * j - 4;
+                if constexpr (Inverse) {
+                    if (level == 0) {
+                        if (z < length) emit(e[j], z * pitch + col);
+                        if (z + 1 < length) emit(o[j], (z + 1) * pitch + col);
+                    } else {
+                        if (z < length) low[parent + z][lane] = e[j];
+                        if (z + 1 < length) low[parent + z + 1][lane] = o[j];
+                    }
+                } else {
+                    if (z < length) {
+                        if (step + 1 == levels) emit(e[j], (z / 2) * pitch + col);
+                        else low[child + z / 2][lane] = e[j];
+                    }
+                    if (z + 1 < length) emit(o[j], ((length + 1) / 2 + z / 2) * pitch + col);
+                }
+            }
+        }
+    }
+}
+
 template<class T,class Emit> inline void launch_finest(const T* src,dim3 n,Emit emit,cudaStream_t stream) {
     // Same new halo arithmetic, specialized for contiguous finest-level input.
     constexpr int Z=sizeof(T)==4?16:8;
@@ -536,6 +617,190 @@ template<class T,class Emit> inline void launch_inverse_xyz(Read<T> src,dim3 n,E
     inverse_xyz<Z,T,Emit><<<grid,256,65536,stream>>>(src,n,emit);
 }
 
+// Warp XY, column-resident entire Z pyramid. No global XY-Z intermediate.
+// Forward does XY first. Inverse keeps the usual order and FP contraction sites.
+template<bool I,class T,class Emit>
+__global__ void __launch_bounds__(896,1) cascade(Read<T> src,dim3 n,int levels,Emit emit) {
+    constexpr int XY=56*8, Z=sizeof(T)==4?16:8, P=Z/2+4;
+    extern __shared__ __align__(16) unsigned char memory[];
+    T* tile=reinterpret_cast<T*>(memory);
+    const int tid=threadIdx.x, lane=tid&31;
+    const int bx=blockIdx.x*56, by=blockIdx.y*8;
+    const int x=bx+lane*2-4;
+    const int x0=plane_sample<64,I>(x,n.x), x1=plane_sample<64,I>(x+1,n.x);
+    const unsigned pitch=n.x*n.y;
+    __shared__ unsigned row[16];
+    if (tid<16) row[tid]=plane_sample<16,I>(by+tid-4,n.y)*n.x;
+    __syncthreads();
+    #pragma unroll 1
+    for(int z=tid/32;z<int(n.z);z+=blockDim.x/32) {
+        const T *p=src.base+pitch*z, *q=I&&src.low?src.low+pitch*z:p;
+        T e[8],o[8],u[8],v[8];
+        #pragma unroll
+        for(int i=0;i<8;++i) {
+            const unsigned a=row[2*i], b=row[2*i+1];
+            e[i]=(I&&!i)?T(0):q[a+x0]; u[i]=(I&&!i)?T(0):p[a+x1];
+            o[i]=p[b+x0];v[i]=p[b+x1];
+            if constexpr (I){synthesis_x(e[i],u[i]);synthesis_x(o[i],v[i]);}
+        }
+        int slot=z;
+        if constexpr(I) {
+            // A coefficient at scale j lives at an index with exactly j trailing zeros.
+            slot=z<<levels;
+            for(int j=0;j<levels;j++){
+                int low=(n.z+(1u<<(j+1))-1)>>(j+1);
+                if(z>=low){slot=(2*(z-low)+1)<<j;break;}
+            }
+            synthesis_y(e,o);synthesis_y(u,v);
+        }else {analysis_y(e,o);analysis_y(u,v);}
+        #pragma unroll
+        for(int j=2;j<6;++j){
+            if constexpr(I) {
+                if(lane>=2 && lane<30){
+                    int i=slot*XY+(2*j-4)*56+2*(lane-2);
+                    tile[i]=e[j];tile[i+1]=u[j];tile[i+56]=o[j];tile[i+57]=v[j];
+                }
+            }else{
+                T a=e[j]*Constants<T>::K, b=u[j]*Constants<T>::K;
+                T c=o[j]*(-Constants<T>::IK),d=v[j]*(-Constants<T>::IK);
+                analysis_x(a,b);analysis_x(c,d);
+                if(lane>=2&&lane<30){
+                    int i=slot*XY+(j-2)*56+lane-2;
+                    tile[i]=a;tile[i+28]=b;tile[i+224]=c;tile[i+252]=d;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // At level 0 split each column across two teams. For forward lifting
+    // keep raw support of the left team immutable until it is exhausted.
+    // Stage its low output in the first quarter, stage right output four
+    // samples into its own half (past left halo), then join at level 1.
+    int c=tid%XY,team=tid/XY;
+    const int rx=c%56,ry=c/56;
+    const int px=I?bx+rx:bx+2*(rx%28)+rx/28;
+    const int py=I?by+ry:by+2*(ry%4)+ry/4;
+    const int ox=I?px:px/2+(px%2?(n.x+1)/2:0);
+    const int oy=I?py:py/2+(py%2?(n.y+1)/2:0);
+    const unsigned col=oy*n.x+ox;
+    const int m=(n.z+3)/4;
+    const bool live=px<n.x&&py<n.y;
+    auto root=[&](){
+        const int length=n.z,cut=2*m;
+        if(!live)return;
+        const int first=I?team*Z:team*cut;
+        const int end=(I||team)?length:cut;
+        #pragma unroll 1
+        for(int start=first;start<end;start+=I?2*Z:Z){
+            T e[P],o[P];
+            #pragma unroll
+            for(int j=0;j<P;++j) {
+                const int z=start+2*j-4;
+                e[j]=tile[c+pyramid_mirror(I?z:min(z,end+3),length)*XY];
+                o[j]=tile[c+pyramid_mirror(I?z+1:min(z+1,end+3),length)*XY];
+            }
+            if constexpr(I)halo3d::exact_sz(e,o);else halo3d::az(e,o);
+            #pragma unroll
+            for(int j=2;j<P-2;++j){
+                const int z=start+2*j-4;
+                if constexpr(I){
+                    if(z<end)emit(e[j],z*pitch+col);
+                    if(z+1<end)emit(o[j],(z+1)*pitch+col);
+                }else{
+                    const int h=(length+1)/2+z/2;
+                    if(z<end)tile[c+(z/2+team*(m+4))*XY]=e[j];
+                    if(z+1<end)emit(o[j],h*pitch+col,ox,oy,h);
+                }
+            }
+        }
+    };
+    if constexpr(!I){root();__syncthreads();}
+    if(live && !team)for(int step=0;step<levels-1;step++) {
+        const int level=I?levels-step-1:step+1;
+        const int length=(n.z+(1u<<level)-1)>>level;
+        const int stride=I?XY<<level:XY;
+        T pending[4]={};
+        #pragma unroll 1
+        for(int start=0;start<length;start+=Z) {
+            T e[P],o[P];
+            #pragma unroll
+            for(int j=0;j<P;++j) {
+                const int z=start+2*j-4;
+                auto idx=[&](int z){int r=pyramid_mirror(z,length);
+                    if constexpr(!I)if(!step && r>=m)r+=m+4;
+                    return c+r*stride;
+                };
+                e[j]=tile[idx(z)];o[j]=tile[idx(z+1)];
+            }
+            if constexpr(I){
+                if(start){
+                    #pragma unroll
+                    for(int j=0;j<4;j++)tile[c+(start-4+j)*stride]=pending[j];
+                }
+                halo3d::exact_sz(e,o);
+            }else halo3d::az(e,o);
+            #pragma unroll
+            for(int j=2;j<P-2;++j) {
+                const int z=start+2*j-4;
+                if constexpr(I){
+                    if(j>=P-4 && start+Z<length){
+                        int k=2*(j-P+4);
+                        if(k>=0){pending[k]=e[j];pending[k+1]=o[j];}
+                    }else{
+                        if(z<length)tile[c+z*stride]=e[j];
+                        if(z+1<length)tile[c+(z+1)*stride]=o[j];
+                    }
+                }else{
+                    int h=(length+1)/2+z/2;
+                    if(z<length){
+                      if(level+1==levels)emit(e[j],z/2*pitch+col,ox,oy,z/2);
+                      else tile[c+z/2*XY]=e[j];
+                    }
+                    if(z+1<length)emit(o[j],h*pitch+col,ox,oy,h);
+                }
+            }
+        }
+    }
+    if constexpr(I){__syncthreads();root();}
+}
+template<bool I,class T,class E>
+inline bool try_cascade(Read<T> src,dim3 n,int levels,E emit,cudaStream_t stream,bool dry=false) {
+    if (sizeof(T)!=4 || !on_chip_pyramid<T>(levels) || n.y>8*65535u || n.x<2 || n.y<2) return false;
+    // The uncapped depth test above implies 32 < Z <= 128 for float,
+    // so mirror needs at most two folds even on the last strip.
+    const size_t bytes = size_t(56) * 8 * n.z * sizeof(T);
+    int device;
+    cudaGetDevice(&device);
+    static thread_local int configured=-1,cap=0,units=0;
+    if(configured!=device) {
+      int shared=0;
+      if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, device)!=cudaSuccess) return false;
+      cudaDeviceGetAttribute(&shared,cudaDevAttrMaxSharedMemoryPerBlockOptin,device);
+      cudaFuncAttributes a{};cudaFuncGetAttributes(&a,cascade<I,T,E>);
+      cap=shared-int(a.sharedSizeBytes);
+      if (a.maxThreadsPerBlock < 2*56*8) cap=0;
+      if (cap>0) {
+          auto status=cudaFuncSetAttribute(cascade<I,T,E>,cudaFuncAttributeMaxDynamicSharedMemorySize,cap);
+          if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+      }
+      configured=device;
+    }
+    if(cap<=0 || bytes>size_t(cap))return false;
+    // Coverage model. One full CTA wave must be available. Treat both
+    // boundary columns and the final partial wave as empty output slots.
+    // Compare nominal per-tile 64x16 loads + 56x8 stores to that traffic
+    // plus a separate read and write of the Z intermediate. This is a
+    // conservative dispatch heuristic, not a bound on hardware throughput.
+    constexpr size_t useful=56*8, traffic=64*16+useful;
+    const size_t blocks=((size_t(n.x)+55)/56)*((size_t(n.y)+7)/8);
+    if (units<=0 || blocks<size_t(units)) return false;
+    const size_t scheduled=((blocks+units-1)/units)*units;
+    if (size_t(n.x)*n.y*(traffic+2*useful) < scheduled*useful*traffic) return false;
+    if(dry)return true;
+    cascade<I><<<dim3((n.x+55)/56,(n.y+7)/8),896,bytes,stream>>>(src,n,levels,emit);
+    return true;
+}
+
 template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const T* input,T* a,T* b,T* coefficients,
     dim3 full,int lxy,int lz,bool dyadic,cudaStream_t stream) {
     const T* current=input;
@@ -562,7 +827,10 @@ template<class T,bool Regular,bool SplitCoarse=false> inline void forward(const 
         // Persistent Z subbands live in a; two separate low-band workspaces
         // avoid any in-place halo reads/writes between CTAs.
         dim3 active=full;
-        for(int l=0;l<lz;++l) {
+        if (on_chip_pyramid<T>(lz)) {
+            plane_pyramid<false><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
+                input, full, lz, Store<T>{a});
+        } else for(int l=0;l<lz;++l) {
             if(sizeof(T)==4 && l+1<lz && active.z<=128 && active.z>=4){
                 T* lo2=(l&1)?b:coefficients;
                 pairz<false,64,T><<<(active.x*active.y+63)/64,64,0,stream>>>(current,current,a,active,ZSplit<T>{a,lo2,int((active.z+3)/4),l+2==lz});
@@ -752,13 +1020,28 @@ inline void inverse_layout(T *coefficients, T *a, T *b, dim3 full, int lxy, int 
                 return;
             }
         }
+        // Preserve both existing sparse and sliding kernels. Replace only
+        // the original non-sliding, finest-level verification pass.
+        if constexpr (Layout == CoefficientLayout::Compression) {
+            if (lxy && full.x >= 64 && full.y >= 64 && full.z >= 64 &&
+                full.y <= 65535 * 8 && full.z <= 65535 * 8) {
+                constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+                constexpr int R = 8;
+                halo3d::bridge<Z, R>
+                    <<<dim3((full.x + 55) / 56, (full.y + 8 * R - 1) / (8 * R), (full.z + Z - 1) / Z),
+                       32 * Z, 0, stream>>>(fine, full.x, full.y, full.z, final);
+                return;
+            }
+        }
         if(lxy)launch_finest(fine,full,final,stream);
     } else {
+        bool invertAll=lxy && try_cascade<true>(Read<T>{coefficients,nullptr,full,dim3(0,0,0)},full,lz,final,stream,true);
         for(int l=lxy-1;l>=0;--l) {
             const auto read=Read<T>{coefficients,previous,full,l+1<lxy?sizes[l+1]:dim3(0,0,0)};
             // When Z follows, keep its immutable full-volume input in a.
-            T* dst=lz?((l&1)?b:a):((l&1)?a:b);
+            T* dst=(lz&&!invertAll)?((l&1)?b:a):((l&1)?a:b);
             const dim3 n=sizes[l];
+            if (invertAll && l==0 && try_cascade<true>(read,n,lz,final,stream)) return;
             if(Layout==CoefficientLayout::Decode&&l==0 && WALTZ::sparse::input.live){
               if(!lz)start_sparse_xy(read,n,final,stream);
               else start_sparse_xy(read,n,Store<T>{dst},stream);
@@ -770,7 +1053,10 @@ inline void inverse_layout(T *coefficients, T *a, T *b, dim3 full, int lxy, int 
         T* aux=lxy?coefficients:a;
         active=full;for(int l=0;l<lz;++l){sizes[l]=active;active=shrink(active,1);}
         previous=nullptr;
-        for(int l=lz-1;l>=0;--l) {
+        if (on_chip_pyramid<T>(lz)) {
+            plane_pyramid<true><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
+                zbase, full, lz, final);
+        } else for(int l=lz-1;l>=0;--l) {
             if(sizeof(T)==4 && l>=1 && sizes[l].z<=64 && sizes[l-1].z>=4){
                 T* out=(l&1)?b:aux;
                 const T* low=previous?previous:zbase;

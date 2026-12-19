@@ -196,4 +196,82 @@ __global__ void __launch_bounds__(512, 2)
         }
     }
 }
+template<class T> struct Early {
+    T o,d,g,b;
+    template<int J>
+    __device__ __forceinline__ void advance(T low,T high,T& a,T& odd,T& side) {
+        using C=Constants<T>;
+        T e=low*C::IK, on=high*(-C::K);
+        T dn=madd(-C::D,(J==3?madd(-C::K,high,o):o+on),e);
+        T gn=madd(-C::G,d+dn,o);
+        T bn=madd(-C::B,g+gn,d);
+        a=b; odd=madd(-C::A,b+bn,g);
+        if constexpr(J==0) side=high;
+        if constexpr(J==1) side=madd(-C::D,madd(-C::K,side,on),e);
+        if constexpr(J==2) side=madd(-C::G,side+dn,o);
+        if constexpr(J==3) {
+            dn=madd(-C::D,o+on,e);
+            gn=madd(-C::G,d+dn,o);
+            bn=madd(-C::B,side+gn,d);
+        }
+        o=on;d=dn;g=gn;b=bn;
+    }
+};
+// One warp per output z. Stage 8 fresh rows, compute X, then advance
+// both interleaved Y columns. The two edge FMAs must remain distinct.
+template<int Z,int R,class T,class Emit>
+__global__ void __launch_bounds__(32*Z, 2) bridge(const T* __restrict__ src,int nx,int ny,int nz, Emit emit){
+    constexpr int P=Z/2+4,ROW=64, SIZE=8*ROW;
+    __shared__ T sm[SIZE*Z];
+    __shared__ unsigned ys[8*(R+1)],zs[Z+8];
+    const int t=threadIdx.x, w=t/32,lane=t&31;
+    const int bx=blockIdx.x*56-4, by=blockIdx.y*8*R-4, bz=blockIdx.z*Z-4;
+    const unsigned pitch=unsigned(nx)*ny;
+    if(t<8*(R+1))ys[t]=unsigned(inverse_coeff<true>(by+t,ny))*nx;
+    if(t<Z+8)zs[t]=unsigned(inverse_coeff<true>(bz+t,nz))*pitch;
+    const int col=inverse_coeff<true>(bx+2*lane+((t>>5)&1),nx);
+    const int ix=bx+lane*2, iz=bz+4+w;
+    Early<T> even{}, odd{};
+    #pragma unroll 1
+    for(int r=0;r<=R;r++){
+        if(r>1&&by+8*r-4>=ny)break;
+        __syncthreads();
+        #pragma unroll
+        for(int s=t;s<SIZE;s+=32*Z){
+        unsigned at=ys[r*8+(s>>6)]+col;
+        T e[P],o[P];
+        #pragma unroll
+        for(int j=0;j<P;++j){
+            e[j]=src[zs[2*j]+at];
+            o[j]=src[zs[2*j+1]+at];
+        }
+        exact_sz(e,o);
+        #pragma unroll
+        for(int j=2;j<P-2;++j){
+            sm[(2*j-4)*SIZE+s]=e[j];sm[(2*j-3)*SIZE+s]=o[j];
+        }
+        }
+        __syncthreads();
+        if(w<Z&&iz<nz){
+            T u{},v{};
+            auto pair = [&](auto jj) {
+                constexpr int j=decltype(jj)::value;
+                const int off=w*SIZE+2*j*ROW+lane;
+                T e0=sm[off],e1=sm[off+32],h0=sm[off+ROW],h1=sm[off+ROW+32];
+                synthesis_x(e0,e1); synthesis_x(h0,h1);
+                T a,b,c,d;
+                even.template advance<j>(e0,h0,a,b,u);
+                odd.template advance<j>(e1,h1,c,d,v);
+                const int y=by+8*r-4+2*j;
+                if(r && lane>=2 && lane<30 && ix<nx){
+                    const unsigned pos=unsigned(iz)*pitch+unsigned(y)*nx+ix;
+                    if(y<ny){emit(a,pos);if(ix+1<nx)emit(c,pos+1);}
+                    if(y+1<ny){emit(b,pos+nx);if(ix+1<nx)emit(d,pos+nx+1);}
+                }
+            };
+            pair(std::integral_constant<int,0>{});pair(std::integral_constant<int,1>{});
+            pair(std::integral_constant<int,2>{});pair(std::integral_constant<int,3>{});
+        }
+    }
+}
 }

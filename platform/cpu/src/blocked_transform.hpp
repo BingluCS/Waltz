@@ -35,6 +35,7 @@ template <bool inv> inline int load_index(int i, int n) {
 // Cache extents only group work. The 56 x 8 lifting tile and its
 // reflected endpoints are independent of cache size and vector width.
 struct Options {
+    static constexpr int max_bx = 448;
     int bx = 224, by = 64, bz = 16;
     explicit Options(int bytes = 4) {
 #if defined(_SC_LEVEL2_CACHE_SIZE) && defined(_SC_LEVEL3_CACHE_SIZE)
@@ -45,11 +46,11 @@ struct Options {
 #endif
         const int n = omp_get_max_threads();
         if (n == 1 && l2 >= 2 * 1024 * 1024 && llc >= 16 * 1024 * 1024) {
-            bx = 448;
+            bx = max_bx;
             by = 64;
             bz = bytes == 4 ? 32 : 16;
         } else if (l2 >= 1024 * 1024) {
-            bx = 448;
+            bx = max_bx;
             by = 32;
             bz = 16;
         } else {
@@ -99,13 +100,12 @@ template <class T> struct Vec {
     }
 #endif
     // Forward/inverse streaming lifting. Only a single previous value of each
-    // dependency is live. Never extend a Y/Z numerical tile into the next one.
+    // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
     template <bool I, int N, class Load, class Save>
     __attribute__((always_inline)) static inline void vertical(Load in, Save out) {
         constexpr int P = N / 2 + 4;
         V e{}, o{}, f{}, r{};
         if constexpr (!I) {
-#if WALTZ_WIDE
             e = in(0);
             o = fma(a, e + in(2), in(1));
             e = in(2);
@@ -128,196 +128,152 @@ template <class T> struct Vec {
                 o = on;
                 f = fn;
                 r = rn;
-#else
-            e = in(0);
-#pragma GCC unroll 16
-            for (int j = 0; j < P - 1; j++) {
-                V en = in(2 * j + 2), on = fma(a, e + en, in(2 * j + 1));
-                if (j >= 1) {
-                    V fn = fma(b, o + on, e);
-                    if (j >= 2) {
-                        V rn = fma(g, f + fn, o);
-                        if (j >= 3) out(2 * j - 6, fma(d, r + rn, f) * k, rn * (-ik));
-                        r = rn;
-                    }
-                    f = fn;
-#endif
-            }
-#if !WALTZ_WIDE
-            e = en;
-            o = on;
-        }
-#endif
-    }
-    else {
-#if WALTZ_WIDE
-        o = in(3) * (-k);
-        e = fma(-d, fma(-k, in(1), o), in(2) * ik);
-        V x = in(5) * (-k), h = fma(-d, o + x, in(4) * ik);
-        f = fma(-g, e + h, o);
-        e = h;
-        o = x;
-        V y = in(7) * (-k), t = fma(-d, o + y, in(6) * ik), u = fma(-g, e + t, o);
-        r = fma(-b, f + u, e);
-        e = t;
-        o = y;
-        f = u;
-#pragma GCC unroll 16
-        for (int j = 4; j < P; j++) {
-            V raw = in(2 * j + 1), on = raw * (-k);
-            V sum = j == P - 1 ? fma(-k, raw, o) : o + on;
-            V en = fma(-d, sum, in(2 * j) * ik);
-            V fn = fma(-g, e + en, o), rn = fma(-b, f + fn, e);
-            out(2 * j - 8, r, fma(-a, r + rn, f));
-            e = en;
-            o = on;
-            f = fn;
-            r = rn;
-#else
-                V first = in(1);
-                o = first * (-k);
-#pragma GCC unroll 16
-                for (int j = 1; j < P; j++) {
-                    V raw = in(2 * j + 1), on = raw * (-k);
-                    V sum = j == 1 ? fma(-k, first, on) : j == P - 1 ? fma(-k, raw, o) : o + on;
-                    V en = fma(-d, sum, in(2 * j) * ik);
-                    if (j >= 2) {
-                        V fn = fma(-g, e + en, o);
-                        if (j >= 3) {
-                            V rn = fma(-b, f + fn, e);
-                            if (j >= 4) out(2 * j - 8, r, fma(-a, r + rn, f));
-                            r = rn;
-                        }
-                        f = fn;
-#endif
-        }
-#if !WALTZ_WIDE
-        o = on;
-        e = en;
-    }
-#endif
-}
-}
-// Consecutive X cores can share interior pair calculations since X has
-// no contracted endpoint. Two discarded pairs remain on either side.
-#if WALTZ_WIDE
-static inline V back(V a, V b) {
-    return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, 8 - sizeof(T) / 4);
-}
-static inline V joined(V a, V b) {
-    if constexpr (W == 4)
-        return b;
-    else
-        return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, sizeof(T));
-}
-template <int B> static inline V split(V x, V y) {
-    if constexpr (sizeof(T) == 4)
-        return (V)_mm256_permutex2var_epi32(
-            (__m256i)x,
-            _mm256_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B)),
-            (__m256i)y);
-    else
-        return (V)_mm256_permutex2var_epi64(
-            (__m256i)x, _mm256_setr_epi64x((0 + B), (2 + B), (4 + B), (6 + B)), (__m256i)y);
-#else
-            static inline V back(V a, V b) {
-                auto low = _mm256_permute2x128_si256((__m256i)a, (__m256i)b, 0x21);
-                return (V)_mm256_alignr_epi8((__m256i)b, low, 16 - sizeof(T));
-#endif
-}
-#if WALTZ_WIDE
-template <int B> static inline V merge(V x, V y) {
-    if constexpr (sizeof(T) == 4)
-        return (V)_mm256_permutex2var_epi32((__m256i)x,
-                                            _mm256_setr_epi32((0 + B * 4), (8 + B * 4), (1 + B * 4),
-                                                              (9 + B * 4), (2 + B * 4), (10 + B * 4),
-                                                              (3 + B * 4), (11 + B * 4)),
-                                            (__m256i)y);
-    else
-        return (V)_mm256_permutex2var_epi64(
-            (__m256i)x, _mm256_setr_epi64x((0 + B * 2), (4 + B * 2), (1 + B * 2), (5 + B * 2)), (__m256i)y);
-#else
-            static inline V joined(V a, V b) {
-                if constexpr (W == 8)
-                    return _mm256_permute2f128_ps(a, b, 0x21);
-                else
-                    return b;
-#endif
-}
-template <bool I, bool OnlyLow = false>
-static inline void horizontal(const T *__restrict p, T *__restrict q, int n, const T *hi = nullptr) {
-    V e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
-    int m = n / 2;
-    for (int i = 0; i <= m; i += W) {
-        V en, on, an, bn, gn, dn, fn;
-        if constexpr (I) {
-            en = load(p + i) * ik;
-            on = OnlyLow ? V{} * (-k) : load((hi ? hi : p + m + 4) + i) * (-k);
-            V op = back(o, on);
-            an = fma(-d, op + on, en);
-            V ap = back(va, an);
-            bn = fma(-g, ap + an, op);
-            V bp = back(vb, bn);
-            gn = fma(-b, bp + bn, ap);
-            dn = back(vg, gn);
-            fn = fma(-a, dn + gn, bp);
-            if (i) {
-                V a0 = joined(vd, dn), a1 = joined(vf, fn);
-#if WALTZ_WIDE
-                store(q + 2 * (i - W), merge<0>(a0, a1));
-                store(q + 2 * (i - W) + W, merge<1>(a0, a1));
-#else
-                            if constexpr (W == 8) {
-                                V l = _mm256_unpacklo_ps(a0, a1), h = _mm256_unpackhi_ps(a0, a1);
-                                store(q + 2 * (i - W), _mm256_permute2f128_ps(l, h, 0x20));
-                                store(q + 2 * (i - W) + W, _mm256_permute2f128_ps(l, h, 0x31));
-                            } else {
-                                V l = _mm256_unpacklo_pd(a0, a1), h = _mm256_unpackhi_pd(a0, a1);
-                                store(q + 2 * (i - W), _mm256_permute2f128_pd(l, h, 0x20));
-                                store(q + 2 * (i - W) + W, _mm256_permute2f128_pd(l, h, 0x31));
-                            }
-#endif
             }
         } else {
-            V x = load(p + 2 * i), y = load(p + 2 * i + W);
-#if WALTZ_WIDE
-            en = split<0>(x, y);
-            on = split<1>(x, y);
-            V ep = back(e, en);
-            an = fma(a, ep + en, back(o, on));
-            V ap = back(va, an);
-            bn = fma(b, ap + an, ep);
-            V bp = back(vb, bn);
-            gn = fma(g, bp + bn, ap);
-            dn = fma(d, back(vg, gn) + gn, bp);
-            fn = gn;
-            if (i) {
-                store(q + i - W, joined(vd, dn) * k);
-                store(q + m + i - W, joined(vf, fn) * (-ik));
-#else
-                        if constexpr (W == 8) {
-                            V l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
-                            en = _mm256_shuffle_ps(l, h, 0x88);
-                            on = _mm256_shuffle_ps(l, h, 0xdd);
-                        } else {
-                            V l = _mm256_permute2f128_pd(x, y, 0x20), h = _mm256_permute2f128_pd(x, y, 0x31);
-                            en = _mm256_unpacklo_pd(l, h);
-                            on = _mm256_unpackhi_pd(l, h);
-#endif
+            o = in(3) * (-k);
+            e = fma(-d, fma(-k, in(1), o), in(2) * ik);
+            V x = in(5) * (-k), h = fma(-d, o + x, in(4) * ik);
+            f = fma(-g, e + h, o);
+            e = h;
+            o = x;
+            V y = in(7) * (-k), t = fma(-d, o + y, in(6) * ik), u = fma(-g, e + t, o);
+            r = fma(-b, f + u, e);
+            e = t;
+            o = y;
+            f = u;
+#pragma GCC unroll 16
+            for (int j = 4; j < P; j++) {
+                V raw = in(2 * j + 1), on = raw * (-k);
+                V sum = j == P - 1 ? fma(-k, raw, o) : o + on;
+                V en = fma(-d, sum, in(2 * j) * ik);
+                V fn = fma(-g, e + en, o), rn = fma(-b, f + fn, e);
+                out(2 * j - 8, r, fma(-a, r + rn, f));
+                e = en;
+                o = on;
+                f = fn;
+                r = rn;
             }
-#if WALTZ_WIDE
         }
-        e = en;
-        o = on;
-        va = an;
-        vb = bn;
-        vg = gn;
-        vd = dn;
-        vf = fn;
     }
-}
-}
-;
+    // Consecutive X cores can share interior pair calculations since X has
+    // no contracted endpoint. Two discarded pairs remain on either side.
+#if WALTZ_WIDE
+    static inline V back(V a, V b) {
+        return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, 8 - sizeof(T) / 4);
+    }
+    static inline V joined(V a, V b) {
+        if constexpr (W == 4)
+            return b;
+        else
+            return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, sizeof(T));
+    }
+    template <int B> static inline V split(V x, V y) {
+        if constexpr (sizeof(T) == 4)
+            return (V)_mm256_permutex2var_epi32(
+                (__m256i)x,
+                _mm256_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B)),
+                (__m256i)y);
+        else
+            return (V)_mm256_permutex2var_epi64(
+                (__m256i)x, _mm256_setr_epi64x((0 + B), (2 + B), (4 + B), (6 + B)), (__m256i)y);
+    }
+    template <int B> static inline V merge(V x, V y) {
+        if constexpr (sizeof(T) == 4)
+            return (V)_mm256_permutex2var_epi32((__m256i)x,
+                                                _mm256_setr_epi32((0 + B * 4), (8 + B * 4), (1 + B * 4),
+                                                                  (9 + B * 4), (2 + B * 4), (10 + B * 4),
+                                                                  (3 + B * 4), (11 + B * 4)),
+                                                (__m256i)y);
+        else
+            return (V)_mm256_permutex2var_epi64(
+                (__m256i)x, _mm256_setr_epi64x((0 + B * 2), (4 + B * 2), (1 + B * 2), (5 + B * 2)), (__m256i)y);
+    }
+#else
+    static inline V back(V a, V b) {
+        auto low = _mm256_permute2x128_si256((__m256i)a, (__m256i)b, 0x21);
+        return (V)_mm256_alignr_epi8((__m256i)b, low, 16 - sizeof(T));
+    }
+    static inline V joined(V a, V b) {
+        if constexpr (W == 8)
+            return _mm256_permute2f128_ps(a, b, 0x21);
+        else
+            return b;
+    }
+#endif
+    template <bool I, bool OnlyLow = false>
+    static inline void horizontal(const T *__restrict p, T *__restrict q, int n, const T *hi = nullptr, T *detail = nullptr) {
+        V e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
+        int m = n / 2;
+        for (int i = 0; i <= m; i += W) {
+            V en, on, an, bn, gn, dn, fn;
+            if constexpr (I) {
+                en = load(p + i) * ik;
+                on = OnlyLow ? V{} * (-k) : load((hi ? hi : p + m + 4) + i) * (-k);
+                V op = back(o, on);
+                an = fma(-d, op + on, en);
+                V ap = back(va, an);
+                bn = fma(-g, ap + an, op);
+                V bp = back(vb, bn);
+                gn = fma(-b, bp + bn, ap);
+                dn = back(vg, gn);
+                fn = fma(-a, dn + gn, bp);
+                if (i) {
+                    V a0 = joined(vd, dn), a1 = joined(vf, fn);
+#if WALTZ_WIDE
+                    store(q + 2 * (i - W), merge<0>(a0, a1));
+                    store(q + 2 * (i - W) + W, merge<1>(a0, a1));
+#else
+                    if constexpr (W == 8) {
+                        V l = _mm256_unpacklo_ps(a0, a1), h = _mm256_unpackhi_ps(a0, a1);
+                        store(q + 2 * (i - W), _mm256_permute2f128_ps(l, h, 0x20));
+                        store(q + 2 * (i - W) + W, _mm256_permute2f128_ps(l, h, 0x31));
+                    } else {
+                        V l = _mm256_unpacklo_pd(a0, a1), h = _mm256_unpackhi_pd(a0, a1);
+                        store(q + 2 * (i - W), _mm256_permute2f128_pd(l, h, 0x20));
+                        store(q + 2 * (i - W) + W, _mm256_permute2f128_pd(l, h, 0x31));
+                    }
+#endif
+                }
+            } else {
+                V x = load(p + 2 * i), y = load(p + 2 * i + W);
+#if WALTZ_WIDE
+                en = split<0>(x, y);
+                on = split<1>(x, y);
+#else
+                if constexpr (W == 8) {
+                    V l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
+                    en = _mm256_shuffle_ps(l, h, 0x88);
+                    on = _mm256_shuffle_ps(l, h, 0xdd);
+                } else {
+                    V l = _mm256_permute2f128_pd(x, y, 0x20), h = _mm256_permute2f128_pd(x, y, 0x31);
+                    en = _mm256_unpacklo_pd(l, h);
+                    on = _mm256_unpackhi_pd(l, h);
+                }
+#endif
+                V ep = back(e, en);
+                an = fma(a, ep + en, back(o, on));
+                V ap = back(va, an);
+                bn = fma(b, ap + an, ep);
+                V bp = back(vb, bn);
+                gn = fma(g, bp + bn, ap);
+                dn = fma(d, back(vg, gn) + gn, bp);
+                fn = gn;
+                if (i) {
+                    store(q + i - W, joined(vd, dn) * k);
+                    store((detail ? detail : q + m) + i - W, joined(vf, fn) * (-ik));
+                }
+            }
+            e = en;
+            o = on;
+            va = an;
+            vb = bn;
+            vg = gn;
+            vd = dn;
+            vf = fn;
+        }
+    }
+};
+#if WALTZ_WIDE
 template <class T> struct Wide {
     using V = typename std::conditional<sizeof(T) == 4, __m512, __m512d>::type;
     static constexpr int W = 64 / sizeof(T);
@@ -348,7 +304,7 @@ template <class T> struct Wide {
         }
     }
     // Forward/inverse streaming lifting. Only a single previous value of each
-    // dependency is live. Never extend a Y/Z numerical tile into the next one.
+    // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
     template <bool I, int N, class Load, class Save>
     __attribute__((always_inline)) static inline void vertical(Load in, Save out) {
         constexpr int P = N / 2 + 4;
@@ -445,7 +401,7 @@ template <class T> struct Wide {
                                                 (__m512i)y);
     }
     template <bool I, bool OnlyLow = false>
-    static inline void horizontal(const T *__restrict p, T *__restrict q, int n, const T *hi = nullptr) {
+    static inline void horizontal(const T *__restrict p, T *__restrict q, int n, const T *hi = nullptr, T *detail = nullptr) {
         V e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
         int m = n / 2;
         for (int i = 0; i <= m; i += W) {
@@ -470,7 +426,6 @@ template <class T> struct Wide {
                 V x = load(p + 2 * i), y = load(p + 2 * i + W);
                 en = split<0>(x, y);
                 on = split<1>(x, y);
-#endif
                 V ep = back(e, en);
                 an = fma(a, ep + en, back(o, on));
                 V ap = back(va, an);
@@ -481,7 +436,7 @@ template <class T> struct Wide {
                 fn = gn;
                 if (i) {
                     store(q + i - W, joined(vd, dn) * k);
-                    store(q + m + i - W, joined(vf, fn) * (-ik));
+                    store((detail ? detail : q + m) + i - W, joined(vf, fn) * (-ik));
                 }
             }
             e = en;
@@ -494,6 +449,7 @@ template <class T> struct Wide {
         }
     }
 };
+#endif
 // Prepared in existing quantization/reordering loops. A missing flag
 // proves all coefficients in its 16 x 16 x bz brick are +0.
 struct Activity {
@@ -544,10 +500,16 @@ template <class T> struct Block : Wide<T> {
     using V = typename S::V;
     static constexpr int W = S::W;
 #else
-        template <class T> struct Block : Vec<T> {
-            using S = Vec<T>;
-            using V = typename S::V;
-            static constexpr int W = S::W;
+template <class T> static inline auto gather_edge(const T *p, const int *idx) {
+    if constexpr (sizeof(T) == 4)
+        return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(idx)), 4);
+    else
+        return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i *>(idx)), 8);
+}
+template <class T> struct Block : Vec<T> {
+    using S = Vec<T>;
+    using V = typename S::V;
+    static constexpr int W = S::W;
 #endif
     const Activity *const mask = &activity;
     const T *src;
@@ -558,12 +520,6 @@ template <class T> struct Block : Wide<T> {
     Block(const T *in, T *out, Shape d, Shape ac)
         : src(in), dst(out), nx(ac.nx), ny(ac.ny), nz(ac.nz), stride(d.nx), plane(size_t(d.nx) * d.ny) {}
     size_t at(int x, int y, int z) const { return x + stride * y + plane * z; }
-    template <bool I> inline V rowread(const T *p, int x) const {
-        if (x >= 0 && x + W <= nx) return S::load(p + x);
-        T v[W];
-        for (int j = 0; j < W; j++) v[j] = p[mirror(x + j, nx)];
-        return S::load(v);
-    }
     template <bool I, int Z> void zonly(Region r) const {
         for (int u = 0; u < r.l; u += Z) {
             size_t off[Z + 8];
@@ -605,59 +561,65 @@ template <class T> struct Block : Wide<T> {
             }
         }
     }
+
+    // A forward strip can span multiple eight-row numerical tiles.
+    // No edge contraction occurs in forward lifting.
+    static constexpr int strip_rows = 8 * (sizeof(V) / 32);
     template <bool XYZ> void analysis(Region r, T *buf) const {
-        constexpr int Z = sizeof(T) == 4 ? 8 : 4;
-        int X = ceildiv(r.w, 2 * W) * 2 * W, Y = ceildiv(r.h, 8) * 8, L = XYZ ? ceildiv(r.l, Z) * Z + 8 : r.l;
-#if WALTZ_WIDE
-        int pitch = X + 2 * W, area = X * Y + 64 / sizeof(T);
-#else
-                int pitch = X + 16, area = X * Y;
-#endif
-        constexpr int strip = 8;
+        constexpr int Z = sizeof(T) == 4 ? 8 : 4, strip = strip_rows;
+        int X = ceildiv(r.w, 2 * W) * 2 * W, Y = ceildiv(r.h, strip) * strip;
+        int pitch = X + 2 * W, area = X + 64 / sizeof(T);
+
         constexpr int depth = Z + 8;
         if constexpr (XYZ) area = X * strip + 64 / sizeof(T);
-        T *rows = buf + (XYZ ? depth : L) * area;
-#if WALTZ_WIDE
-        int ix[512];
+        T *rows = buf + (XYZ ? depth : r.l) * area;
+        int ix[2 * Options::max_bx + 2 * W];
         for (int x = 0; x < X + 2 * W; x += W) {
             if (r.x + x >= 4 && r.x + x - 4 + W <= nx) continue;
             for (int k = 0; k < W; k++) ix[x + k] = mirror(r.x + x - 4 + k, nx);
         }
-#endif
         size_t ys[136];
         for (int j = 0; j < Y + 8; j++) ys[j] = stride * mirror(r.y + j - 4, ny);
         auto produce = [&](int t, int y0, int height) {
             int z = XYZ ? mirror(r.z + t - 4, nz) : r.z + t;
             auto base = src + plane * z;
-            for (int h = y0; h < y0 + height; h += 8) {
-#if WALTZ_WIDE
+            for (int h = y0; h < y0 + height; h += strip) {
                 for (int x = 0; x < X + 2 * W; x += W) {
-#else
-                        for (int x = 0; x < X + 8; x += W) {
-#endif
                     if (r.x + x >= 4 && r.x + x - 4 + W <= nx) {
-                        S::template vertical<false, 8>(
+                        S::template vertical<false, strip>(
                             [&](int j) { return S::load(base + ys[h + j] + r.x + x - 4); },
                             [&](int j, V a, V b) {
                                 S::store(rows + j * pitch + x, a);
                                 S::store(rows + (j + 1) * pitch + x, b);
                             });
-#if WALTZ_WIDE
                     } else
-                        S::template vertical<false, 8>(
+                        S::template vertical<false, strip>(
                             [&](int j) { return gather_edge(base + ys[h + j], ix + x); },
-#else
-                            } else
-                                S::template vertical<false, 8>(
-                                    [&](int j) { return rowread<false>(base + ys[h + j], r.x + x - 4); },
-#endif
                             [&](int j, V a, V b) {
                                 S::store(rows + j * pitch + x, a);
                                 S::store(rows + (j + 1) * pitch + x, b);
                             });
                 }
-                for (int j = 0; j < 8; j++)
-                    S::template horizontal<false>(rows + j * pitch, buf + (XYZ ? t % depth : t) * area + (h - y0 + j) * X, X);
+                if constexpr (XYZ) {
+                    for (int j = 0; j < strip; ++j)
+                        S::template horizontal<false>(rows + j * pitch, buf + (t % depth) * area + (h - y0 + j) * X, X);
+                } else {
+                    // Direct XY output for complete vectors. A partial final
+                    // vector must not overwrite its neighbor's coefficients.
+                    for (int j = 0; j < strip && h + j < r.h; ++j) {
+                        int row = r.y + h + j;
+                        size_t offset = at(r.x / 2, band(row, ny), r.z + t);
+                        T *l = (low && !(row & 1) ? low : dst) + offset;
+                        T *d = dst + offset + half(nx);
+                        if (r.w == X) {
+                            S::template horizontal<false>(rows + j * pitch, l, X, nullptr, d);
+                        } else {
+                            S::template horizontal<false>(rows + j * pitch, buf, X);
+                            memcpy(l, buf, half(r.w) * sizeof(T));
+                            if (r.w > 1) memcpy(d, buf + X / 2, (r.w / 2) * sizeof(T));
+                        }
+                    }
+                }
             }
         };
         auto consume = [&](int y, int y0, int t) {
@@ -666,20 +628,16 @@ template <class T> struct Block : Wide<T> {
                 int x0 = r.x / 2 + side * half(nx), w = (r.w + 1 - side) / 2;
                 auto base = buf + X * (y - y0) + side * (X / 2);
                 auto low_dst = low && !side && !((r.y + y) & 1) ? low : dst;
-                if constexpr (!XYZ) {
-                    if (w) memcpy(low_dst + at(x0, oy, r.z + t), base + t * area, w * sizeof(T));
-                } else {
-                    for (int x = 0; x < w; x += W) {
-                        auto p = base + x;
-                        S::template vertical<false, Z>(
-                            [&](int j) { return S::load(p + ((t + j) % depth) * area); },
-                            [&](int j, V a, V b) {
-                                int z = r.z + t + j;
-                                if (z >= nz) return;
-                                S::put(low_dst + at(x0 + x, oy, z / 2), a, w - x);
-                                if (z + 1 < nz) S::put(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
-                            });
-                    }
+                for (int x = 0; x < w; x += W) {
+                    auto p = base + x;
+                    S::template vertical<false, Z>(
+                        [&](int j) { return S::load(p + ((t + j) % depth) * area); },
+                        [&](int j, V a, V b) {
+                            int z = r.z + t + j;
+                            if (z >= nz) return;
+                            S::put(low_dst + at(x0 + x, oy, z / 2), a, w - x);
+                            if (z + 1 < nz) S::put(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
+                        });
                 }
             }
         };
@@ -694,30 +652,20 @@ template <class T> struct Block : Wide<T> {
                 }
             }
         } else {
-            for (int t = 0; t < L; ++t) produce(t, 0, Y);
-            for (int y = 0; y < r.h; ++y)
-                for (int t = 0; t < r.l; ++t) consume(y, 0, t);
+            for (int t = 0; t < r.l; ++t) produce(t, 0, Y);
         }
     }
     template <bool XYZ, bool Sparse = false> void synthesis(Region r, T *buf) const {
         constexpr int Z = sizeof(T) == 4 ? 16 : 8;
         int X = ceildiv(r.w, 2 * W) * 2 * W, Y = ceildiv(r.h, 8) * 8, L = XYZ ? ceildiv(r.l, Z) * Z : r.l;
-#if WALTZ_WIDE
         int pitch = X + (XYZ ? 2 * W : 8), area = pitch * (Y + 8) + 64 / sizeof(T);
-#else
-                int pitch = X + 8, area = pitch * (Y + 8);
-#endif
-        int col[480];
+        int col[2 * Options::max_bx + 2 * W];
         for (int j = 0; j < pitch / 2; j++) {
             col[j] = load_index<true>(r.x - 4 + 2 * j, nx);
             col[j + pitch / 2] = load_index<true>(r.x - 3 + 2 * j, nx);
         }
-        unsigned char regular[480] = {};
-#if WALTZ_WIDE
+        unsigned char regular[2 * Options::max_bx + 2 * W] = {};
         for (int j = 0; j + W <= pitch; j += W) {
-#else
-                for (int j = 0; j < pitch; j += W) {
-#endif
             bool ok = true;
             for (int i = 1; i < W; i++) ok &= col[j + i] == col[j] + i;
             regular[j] = ok;
@@ -727,13 +675,8 @@ template <class T> struct Block : Wide<T> {
         int xmin[2], xmax[2], ymin[2], ymax[2];
         if constexpr (Sparse) {
             for (int b = 0; b < 2; b++) {
-#if WALTZ_WIDE
                 auto p = col + b * pitch / 2;
                 auto q = std::minmax_element(p, p + X / 2 + 4);
-#else
-                        auto p = col + b * pitch / 2;
-                        auto q = std::minmax_element(p, p + pitch / 2);
-#endif
                 xmin[b] = *q.first;
                 xmax[b] = *q.second;
                 ymin[b] = ny;
@@ -770,7 +713,6 @@ template <class T> struct Block : Wide<T> {
                 live[t / (XYZ ? Z : 1)] = bits;
             }
         }
-#if WALTZ_WIDE
         // The last pair in each strip is n=1 mod 4 relative to its next
         // output group. At this cut only (o_1, d_1, g_0, b_0) remain live.
         // Evaluating the two edge FMAs for their own consumers is essential.
@@ -964,7 +906,6 @@ template <class T> struct Block : Wide<T> {
                 }
                 return;
             }
-#endif
         T *rows = buf + L * area;
         if constexpr (XYZ)
             for (int t = 0; t < r.l; t += Z) {
@@ -973,11 +914,7 @@ template <class T> struct Block : Wide<T> {
                     for (int j = 0; j < Z + 8; j++) off[j] = plane * load_index<true>(r.z + t + j - 4, nz);
                 else
                     off[0] = plane * (r.z + t);
-#if WALTZ_WIDE
                 for (int y = 1; y < Y + 8; y++) {
-#else
-                        for (int y = 0; y < Y + 8; y++) {
-#endif
                     const T *p = src + ys[y];
                     for (int x = 0; x < pitch; x += W) {
                         unsigned qbits = 3;
@@ -992,23 +929,15 @@ template <class T> struct Block : Wide<T> {
                             auto line = low && !(y & 1) && x < pitch / 2 && !(j & 1)
                                           ? low + ys[y] : p;
                             if (regular[x]) return S::load(line + off[j] + col[x]);
-#if WALTZ_WIDE
                             return gather_edge(line + off[j], col + x);
-#else
-                                    T q[W];
-                                    for (int l = 0; l < W; l++) q[l] = p[off[j] + col[x + l]];
-                                    return S::load(q);
-#endif
                         };
                         T *q = buf + t * area + y * pitch + x;
                         if constexpr (Sparse) {
                             if (!qbits) {
-#if WALTZ_WIDE
                                 // Each half is exactly W aligned. The X pass does not read
                                 // missing detail; only missing low paired with live high needs zero.
                                 unsigned high = 2 * (y & 1) + 1;
                                 if (x >= pitch / 2 || !((live[t / Z] >> high) & 17)) continue;
-#endif
                                 for (int u = 0; u < Z; u++) S::store(q + u * area, V{});
                                 continue;
                             }
@@ -1038,46 +967,26 @@ template <class T> struct Block : Wide<T> {
                 bands = (q | (q >> 4)) & 15;
             }
             if constexpr (XYZ) {
-#if WALTZ_WIDE
                 for (int y = 1; y < Y + 8; y++) {
-#else
-                        for (int y = 0; y < Y + 8; y++) {
-#endif
                     if constexpr (Sparse) {
                         unsigned k = bands >> (2 * (y & 1));
                         if (!(k & 3)) {
                             memset(rows + y * X, 0, sizeof(T) * X);
                             continue;
                         }
-#if WALTZ_WIDE
                         if (!(k & 2)) {
                             S::template horizontal<true, true>(buf + t * area + y * pitch, rows + y * X, X,
                                                                buf + t * area + y * pitch + pitch / 2);
                             continue;
                         }
-#else
-                                if (!(k & 2)) {
-                                    S::template horizontal<true, true>(buf + t * area + y * pitch,
-                                                                       rows + y * X, X);
-                                    continue;
-                                }
-#endif
                     }
-#if WALTZ_WIDE
                     S::template horizontal<true>(buf + t * area + y * pitch, rows + y * X, X,
                                                  buf + t * area + y * pitch + pitch / 2);
-#else
-                            S::template horizontal<true>(buf + t * area + y * pitch, rows + y * X, X);
-#endif
                 }
             } else {
                 int start = r.x / 2 - 2, count = X / 2 + 4, n0 = half(nx);
                 int lo = std::max(0, -start), end = min(count, nx / 2 - start);
-#if WALTZ_WIDE
                 for (int y = 1; y < Y + 8; y++) {
-#else
-                        for (int y = 0; y < Y + 8; y++) {
-#endif
                     auto p = src + ys[y] + plane * (r.z + t);
                     auto pl = (low && !(y & 1)) ? low + ys[y] + plane * (r.z + t) : p;
                     if constexpr (Sparse) {
@@ -1134,46 +1043,74 @@ struct NoHook {
 template <class T, bool I, class Hook = NoHook>
 void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, Hook hook = {}, T *low = nullptr) {
     constexpr int Z = sizeof(T) == 4 ? 16 : 8;
-    int bx = opt.bx, by = opt.by, bz = mode == XY ? 1 : mode == Zonly || I ? std::max(Z, opt.bz) : opt.bz;
-    if (mode == Zonly || I) bz = ceildiv(bz, Z) * Z;
+    const int threads = omp_get_max_threads();
+    // Use wider X regions for the streaming paths. Keep independent
+    // inverse tasks for a multi-threaded team.
+    int bx = opt.bx, by = opt.by, bz = opt.bz;
     if (mode == XY) bz = 1;
-#if WALTZ_WIDE
-    // The 8-row Z producer and the 16-row Y window do not grow with by.
-    if constexpr (I)
-        if (mode == XYZ && omp_get_max_threads() == 1) bz = Z;
-#endif
-    int sx = ceildiv(ac.nx, bx), sy = ceildiv(ac.ny, by), sz = ceildiv(ac.nz, bz);
+    else if (mode == Zonly || I) bz = ceildiv(bz, Z) * Z;
+    if constexpr (I) {
+        if (threads == 1) {
+            bx *= 2;
+            if (mode == XYZ) bz = Z;
+        }
+    } else {
+        bx *= 2;
+        if (mode == XYZ) bz = Z / 2;
+    }
+    const int sx = ceildiv(ac.nx, bx), sy = ceildiv(ac.ny, by), sz = ceildiv(ac.nz, bz);
+    const int tiles = sx * sy * sz;
+    const bool stream = !I && mode == XYZ;
     Block<T> b(src, dst, full, ac);
     b.low = low;
-    int count = sx * sy * sz;
+    const int count = stream ? min(threads, tiles) : tiles;
 #pragma omp parallel if (count > 1)
     {
         static thread_local std::vector<T> pool;
-#if WALTZ_WIDE
-        size_t need = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
-        if constexpr (I)
+        size_t need;
+        if constexpr (I) {
             if (mode == XYZ && bz == Z)
-                need = size_t(12 * bx + 18 * Wide<T>::W) * Z + 8 * bx;
-        if constexpr (!I)
-            if (mode == XYZ) need = size_t(bx * 8 + 64 / sizeof(T)) * (Z / 2 + 8) + 8 * (bx + 2 * Wide<T>::W);
-        if constexpr (I)
-            if (mode == XY && ac.nz == 1)
-                need = size_t(14 * bx + 3 * Wide<T>::W);
+                need = size_t(12 * bx + 18 * Block<T>::W) * Z + 8 * bx;
+            else if (mode == XY && ac.nz == 1)
+                need = size_t(14 * bx + 3 * Block<T>::W);
+            else
+                need = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
+        } else {
+            constexpr int H = Block<T>::strip_rows;
+            need = (mode == XYZ ? size_t(bx * H + 64 / sizeof(T)) * (Z / 2 + 8)
+                                : size_t(bx) + 64 / sizeof(T))
+                 + H * (bx + 2 * Block<T>::W);
+        }
         if (mode != Zonly && pool.size() < need + 64 / sizeof(T)) pool.resize(need + 64 / sizeof(T));
         T *buf = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63));
-#else
-                size_t need = (bx + 24) * (by + 8) * (bz + 10) + 64;
-                if (mode != Zonly && pool.size() < need) pool.resize(need);
-#endif
 #pragma omp for schedule(static)
         for (int k = 0; k < count; k++) {
+            if constexpr (!I) {
+                if (stream) {
+                    // Flatten with Z fastest; grant each worker a contiguous interval.
+                    // Merge consecutive steps for the same XY tile before lifting.
+                    // At most one new Z seam per worker boundary, even on short grids.
+                    int first = int(int64_t(k) * tiles / count);
+                    const int end = int(int64_t(k + 1) * tiles / count);
+                    while (first < end) {
+                        const int col = first / sz;
+                        const int stop = min(end, (col + 1) * sz);
+                        const int x = (col % sx) * bx, y = (col / sx) * by, z = (first % sz) * bz;
+                        Region r{x, y, z, min(bx, int(ac.nx) - x), min(by, int(ac.ny) - y),
+                                 min((stop - first) * bz, int(ac.nz) - z)};
+                        b.template analysis<true>(r, buf);
+                        hook(r);
+                        first = stop;
+                    }
+                    continue;
+                }
+            }
             int x = (k % sx) * bx, y = (k / sx % sy) * by, z = (k / (sx * sy)) * bz;
             Region r{x, y, z, min(bx, int(ac.nx) - x), min(by, int(ac.ny) - y), min(bz, int(ac.nz) - z)};
             if (mode == Zonly)
                 b.template zonly<I, Z>(r);
             else if constexpr (I) {
                 if (ac.nx == full.nx && ac.ny == full.ny && ac.nz == full.nz && bz <= 64 * Z) {
-#if WALTZ_WIDE
                     if (mode == XYZ)
                         b.template synthesis<true, true>(r, buf);
                     else
@@ -1182,28 +1119,8 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
                     b.template synthesis<true>(r, buf);
                 else
                     b.template synthesis<false>(r, buf);
-#else
-                            if (mode == XYZ)
-                                b.template synthesis<true, true>(r, pool.data());
-                            else
-                                b.template synthesis<false, true>(r, pool.data());
-                        } else if (mode == XYZ)
-                            b.template synthesis<true>(r, pool.data());
-                        else
-                            b.template synthesis<false>(r, pool.data());
-#endif
             } else {
-#if WALTZ_WIDE
-                if (mode == XYZ)
-                    b.template analysis<true>(r, buf);
-                else
-                    b.template analysis<false>(r, buf);
-#else
-                        if (mode == XYZ)
-                            b.template analysis<true>(r, pool.data());
-                        else
-                            b.template analysis<false>(r, pool.data());
-#endif
+                b.template analysis<false>(r, buf);
             }
             hook(r);
         }
@@ -1354,9 +1271,8 @@ void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, 
     // Two disjoint X ranges at the full pitch hold alternating low bands.
     // Each detail is written only at its final location.
     T *prior = nullptr;
-    // The wide kernel aligns each inverse X half to a vector. Keep the
-    // contiguous input for narrower kernels whose vectors can straddle it.
-    if (!WALTZ_WIDE || n < 2) bands = nullptr;
+    // The aligned inverse X halves let both SIMD paths use disjoint low bands.
+    if (n < 2) bands = nullptr;
     for (int k = 0; k < n; k++) {
         int j = I ? n - 1 - k : k;
         Shape s = sz[j];

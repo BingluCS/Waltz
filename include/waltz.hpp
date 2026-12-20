@@ -18,6 +18,8 @@ void validate_archive(const void* data, size_t bytes, uint32_t nx, uint32_t ny, 
 namespace cpu {
 // Resolve REL once for repeated compression of the same host buffer.
 template<class T> Config resolve(const Config& config, const T* input);
+// Bound the size of an archive before reading it, without an encoder tolerance.
+size_t archive_size_limit(const Config& config);
 size_t compressed_buffer_capacity(const Config& config);
 template<class T>
 size_t compress(const Config& config, const T* input, char* archive, size_t capacity);

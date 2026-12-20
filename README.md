@@ -42,9 +42,9 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [docs](docs/) | Bitplane stream specification |
 | [platform/cuda](platform/cuda/) | CUDA transforms, CUDA codec, tests and diagnostic tool |
 | [platform/hip](platform/hip/) | HIP transforms, wave64 execution, HIP codec and tests |
-| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, CLI and tests |
-| [examples](examples/) | GPU command-line driver and shared argument parser |
-| [cmake](cmake/) | Public header installation and CUDA package configuration |
+| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, optional legacy CLI and tests |
+| [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
+| [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |
 
 Every backend installs the same public headers from `include/`. Link the
 libraries for the backends you use. Applications need no include path into
@@ -57,6 +57,12 @@ Use CMake 3.21 or later and C++17. Each backend also has a standalone
 CMake entry point. Run the following commands from the repository root.
 Use a fresh build directory after switching from the old layout.
 
+Enable any combination of `WALTZ_BUILD_CPU`, `WALTZ_BUILD_CUDA` and
+`WALTZ_BUILD_HIP` with the corresponding toolchains. By default each
+enabled backend builds its own CLI in the build root and installs it in
+`bin/`. Each executable links only its own Waltz backend. Set
+`-DWALTZ_BUILD_EXAMPLES=OFF` to skip all three CLIs.
+
 ### CUDA and CPU
 
 The default build enables CUDA and CPU. Select a CUDA architecture supported
@@ -64,6 +70,7 @@ by your toolkit and GPU. The example targets sm_90.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DWALTZ_BUILD_CPU=ON -DWALTZ_BUILD_CUDA=ON -DWALTZ_BUILD_HIP=OFF \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=90 \
   -DWALTZ_BUILD_TESTS=ON
 cmake --build build -j4
@@ -71,8 +78,8 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/install"
 ```
 
-This builds `build/libwaltz.so` and `build/waltz` on Linux. Tests include
-both 2D and 3D CPU/CUDA interchange. Use `-DWALTZ_BUILD_CPU=OFF` to omit
+This installs `install/bin/waltz_cpu` and `install/bin/waltz_cuda` together.
+Tests include 2D and 3D CPU/CUDA interchange. Use `-DWALTZ_BUILD_CPU=OFF` to omit
 the CPU library, or see the [standalone CUDA build](platform/cuda/README.md).
 The installed CUDA package supports `find_package(Waltz CONFIG REQUIRED)`
 and `target_link_libraries(myapp PRIVATE Waltz::waltz)`.
@@ -108,24 +115,27 @@ runtime dispatch, optional OpenMP support, and the CPU CLI.
 
 ## Usage
 
-Run `./build/waltz -h` to print help and exit successfully. No dataset or GPU
-initialization is needed for help.
+Use `waltz_cpu`, `waltz_cuda` or `waltz_hip` with the same flags. Replace the
+old GPU command `waltz` with `waltz_cuda` or `waltz_hip` in existing scripts.
+For the old positional CPU tool, see the [CPU guide](platform/cpu/README.md#command-line).
+**Existing output files are overwritten.** Use separate paths for the input,
+archive and reconstruction.
 
 ```text
 Compress:
-  waltz [-f|-d] -i input -z compressed {-2 nx ny | -3 nx ny nz} -M REL|ABS bound [-o output]
+  waltz_cpu [-f|-d] -i input -z compressed {-2 nx ny | -3 nx ny nz} -M REL|ABS bound [-o output]
 
 Decompress:
-  waltz [-f|-d] -z compressed -o output {-2 nx ny | -3 nx ny nz}
+  waltz_cpu [-f|-d] -z compressed -o output {-2 nx ny | -3 nx ny nz}
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `-h` | Print help and exit. |
+| `-h` or `--help` | Print help and exit. |
 | `-f` | float32 input/output (default). |
-| `-d` | float64 input/output; this is a type flag, not a decompression flag. |
+| `-d` | Select float64 for input and output. |
 | `-i input` | Raw input for compression. |
-| `-z compressed` | Compressed output for compression; compressed input for standalone decode. |
+| `-z compressed` | Archive to write during compression or read during standalone decode. |
 | `-o output` | Write reconstruction. With compression, also decode and verify against the original input. |
 | `-2 nx ny` or `-3 nx ny nz` | Original dimensions, required for both operations. |
 | `-M REL bound` | Compress using absolute tolerance `bound * (max(input) - min(input))`. |
@@ -141,11 +151,11 @@ For a positive REL tolerance, a finite field with `max == min` has zero
 absolute tolerance. Waltz stores its first sample at full precision once,
 together with its type and dimensions, in a **32-byte** record. Decoding
 fills the array directly. No transform, quantization or repair data are needed.
-This works for 2D and 3D, FP32 and FP64 on CPU, CUDA and HIP. For example:
+This works for 2D and 3D, FP32 and FP64 on CPU, CUDA and HIP.
 
 ```bash
-./build/waltz -f -i constant.f32 -z constant.waltz -2 3600 1800 -M REL 1e-3
-./build/waltz -f -z constant.waltz -o restored.f32 -2 3600 1800
+./build/waltz_cpu -f -i constant.f32 -z constant.waltz -2 3600 1800 -M REL 1e-3
+./build/waltz_cpu -f -z constant.waltz -o restored.f32 -2 3600 1800
 ```
 
 The API checks that every sample equals the first before accepting an
@@ -157,7 +167,7 @@ Use the same shape and type on decode.
 ### Compression only
 
 ```bash
-./build/waltz -f -i field.f32 -z field.waltz \
+./build/waltz_cuda -f -i field.f32 -z field.waltz \
   -3 512 512 512 -M REL 1e-3
 ```
 
@@ -167,7 +177,7 @@ standalone decompression or host-side quality check.
 ### Compression, reconstruction and verification
 
 ```bash
-./build/waltz -d -i density.d64 -z density.waltz -o density.out.d64 \
+./build/waltz_cuda -d -i density.d64 -z density.waltz -o density.out.d64 \
   -3 384 384 256 -M REL 1e-3
 ```
 
@@ -179,7 +189,7 @@ places. Use `-M ABS 1e-6` instead for an absolute tolerance.
 ### Standalone decompression
 
 ```bash
-./build/waltz -f -z field.waltz -o field.out.f32 -3 512 512 512
+./build/waltz_cpu -f -z field.waltz -o field.out.f32 -3 512 512 512
 ```
 
 Pass the archive with `-z` and the output with `-o`. Omit `-M` and `-i`.
@@ -187,30 +197,27 @@ Standalone decode has no original field for quality comparison.
 
 ## Warm-up and timing
 
+All three CLIs support warm-up and API timing. Only CUDA and HIP report
+individual GPU stages.
+
 ```bash
 CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
-  ./build/waltz -f -i field.f32 -z field.waltz -o field.out.f32 \
+  ./build/waltz_cuda -f -i field.f32 -z field.waltz -o field.out.f32 \
   -3 512 512 512 -M REL 1e-3
 ```
 
-- `WALTZ_WARMUP=1`: run each requested API once without normal reporting,
-  then run it again for the reported result. If both operations are requested,
-  compression and decompression each receive their own warm-up call.
-  Warm-up is disabled when unset or zero.
-- `WALTZ_REPORT_CE2E=1` prints API wall time around GPU compression or
-  trusted device decompression, including the final stream synchronization.
-  Unset the variable to disable reporting.
-- REL range calculation occurs once before compression warm-up and timing.
-  File I/O, external input/output transfers, caller-owned buffer allocations,
-  archive validation before upload and host-side verification are outside
-  these CLI timers.
-  Internal API allocations/work, synchronization and reporting remain inside.
-- Stage timings and API wall time are different measurements. Compression's
-  printed stage total uses `max(WZP, IDWT + repair packing)` for the
-  overlapping work; it is not a complete GPU timeline or process wall time.
-- A cached or unnecessary decode offset table reports `block-offset = 0`.
-  `unquant = 0` when there are no quantization outliers to restore; normal
-  dequantization is already included in WZP decoding.
+- `WALTZ_WARMUP=1` runs each requested operation once before the measured call.
+- `WALTZ_REPORT_CE2E=1` prints API wall time for each requested operation.
+  Unset this variable to disable reporting.
+- The timers exclude REL range calculation, file I/O, caller buffer
+  allocation, external transfers and reconstruction quality checks.
+  GPU decoding validates archives before upload, outside the timer.
+  GPU timing includes final stream synchronization. CPU decoding includes
+  the library's archive checks.
+- The GPU compression stage total uses `max(WZP, IDWT + repair packing)`
+  to account for overlap. GPU decode reports `block-offset = 0` for cached
+  or unnecessary offset tables and `unquant = 0` when there are no
+  quantization outliers to restore.
 - Throughput labels currently say GB/s but use GiB/s (bytes divided by
   `1024^3`, then divided by seconds).
 
@@ -298,7 +305,7 @@ or the specific public header, such as `Config.hpp`, `IO.hpp` or
 The GPU entry points `WALTZ::d_compress<T>`, `d_decompress<T>` and
 `d_decompress_checked<T>` remain available. Continue to pass a resolved
 absolute tolerance to `d_compress`. Use `d_decompress` only on
-trusted device input. The CLI validates external files with
+trusted device input. The GPU CLIs validate external files with
 `WALTZ::validate_archive<T>(host, bytes, nx, ny, nz)` before upload.
 The [CPU C99 API](platform/cpu/README.md#c99-api) retains explicit workspace
 management and takes a resolved absolute tolerance.

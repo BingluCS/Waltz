@@ -62,6 +62,7 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
     Config reader = cfg;
     reader.errorBoundMode = WALTZ_REL;
     reader.relErrorBound = 0; // A reader does not need the encoder's bound.
+    require(cpu::archive_size_limit(reader) >= used, "archive exceeds reader limit");
     require(cpu::decompress(reader, expected.data(), size, out.data()) == cfg.bytes(), "decode length");
     require(!std::memcmp(out.data(), ref.data(), cfg.bytes()), "reconstruction mismatch");
     for (size_t i = 0; i < x.size(); ++i)

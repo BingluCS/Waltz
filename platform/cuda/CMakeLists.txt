@@ -9,10 +9,10 @@ project(
 include(GNUInstallDirs)
 get_filename_component(WALTZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 include("${WALTZ_ROOT}/cmake/WaltzHeaders.cmake")
+include("${WALTZ_ROOT}/cmake/WaltzCLI.cmake")
 include(CMakePackageConfigHelpers)
 
 option(BUILD_SHARED_LIBS "Build Waltz as a shared library" ON)
-option(WALTZ_BUILD_EXAMPLES "Build the command-line driver" ON)
 option(WALTZ_BUILD_TOOLS "Build optional research/diagnostic tools" OFF)
 option(WALTZ_BUILD_TESTS "Build CUDA regression tests (requires a GPU to run)" OFF)
 
@@ -50,15 +50,7 @@ target_link_libraries(
     PUBLIC CUDA::cudart
     PRIVATE CUDA::cuda_driver)
 
-if(WALTZ_BUILD_EXAMPLES)
-    set_source_files_properties("${WALTZ_ROOT}/examples/waltz.cpp" PROPERTIES LANGUAGE CUDA)
-    add_executable(waltz "${WALTZ_ROOT}/examples/waltz.cpp")
-    target_include_directories(waltz PRIVATE "${WALTZ_ROOT}/common/gpu")
-    target_link_libraries(waltz PRIVATE Waltz::waltz)
-    set_target_properties(waltz PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-                          INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
-    install(TARGETS waltz RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif()
+waltz_add_cli(cuda "${WALTZ_BUILD_TESTS}")
 
 if(WALTZ_BUILD_TOOLS)
     add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)

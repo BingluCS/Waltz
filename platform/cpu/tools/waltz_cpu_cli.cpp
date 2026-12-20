@@ -214,14 +214,8 @@ int main(int argc, char** argv) try {
         std::fprintf(stderr, "AVX2/FMA/BMI2 backend is not available on this CPU.\n");
         return 2;
     }
-    // Size the read limit for any archive. Decode ignores the CLI bound.
-    auto sizing = native;
-    if (!compress || relative) sizing.absolute_error = 1;
-    std::size_t archive_capacity = waltz_cpu_max_compressed_bytes(&sizing);
-    if (archive_capacity == 0) {
-        std::fprintf(stderr, "Configuration is unsupported or its archive size overflows.\n");
-        return 2;
-    }
+    std::size_t archive_capacity = compress ? WALTZ::cpu::compressed_buffer_capacity(config)
+                                           : WALTZ::cpu::archive_size_limit(config);
     const char* const input_path = argv[7];
     const char* const output_path = argv[8];
     InputFile input;

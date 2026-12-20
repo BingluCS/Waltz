@@ -3,7 +3,7 @@
 The CUDA implementation keeps warp lifting and sparse synthesis in
 `include/transformers/`, the codec in `src/`, and CUDA-specific
 regression tests in `tests/`. It uses the shared [C++ API](../../include/waltz.hpp),
-[device code](../../common/gpu/), [interchange tests](../../common/tests/) and [CLI](../../examples/).
+[device code](../../common/gpu/), [interchange tests](../../common/tests/) and [CLI](../../examples/waltz.cpp).
 
 ## Standalone build
 
@@ -18,8 +18,12 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-cuda --output-on-failure
 cmake --install build-cuda --prefix "$PWD/install-cuda"
 ```
 
-Use `-DBUILD_SHARED_LIBS=OFF` for a static CUDA library. The CLI is
-`build-cuda/waltz`. The optional `wzp_gpu_bench` reads uint16 magnitudes.
+Use `-DBUILD_SHARED_LIBS=OFF` for a static CUDA library. The
+[CLI](../../README.md#usage) is `build-cuda/waltz_cuda` or
+`install-cuda/bin/waltz_cuda` after installation. Use
+`-DWALTZ_BUILD_EXAMPLES=OFF` to skip it.
+
+The optional `wzp_gpu_bench` reads uint16 magnitudes.
 It times encoding and **fused** reconstruction using a unit quantum and
 a one-row identity permutation. It verifies the decoded signs and magnitudes.
 Set `WZP_DUMP` to a filename to save the encoded stream.

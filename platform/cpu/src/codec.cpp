@@ -622,6 +622,10 @@ waltz_cpu_workspace* workspace() {
 }
 } // namespace
 
+size_t archive_size_limit(const Config& c) {
+    return archive_capacity(checked_count(c), c.type);
+}
+
 size_t compressed_buffer_capacity(const Config& c) {
     c.validate();
     const uint32_t n = checked_count(c);

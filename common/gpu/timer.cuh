@@ -2,8 +2,6 @@
 
 #include "gpu_compat.cuh"
 #include "Statistics.hpp"
-#include <chrono>
-#include <cstdlib>
 
 struct GPUTimer {
     WALTZ::gpu::Event beg, end;
@@ -68,22 +66,3 @@ class GPUTimerCache {
         return timers;
     }
 };
-
-namespace WALTZ {
-
-class WaltzE2ETimer {
-    const bool enabled = std::getenv("WALTZ_REPORT_CE2E") != nullptr;
-    const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
-
-  public:
-    void report(const char* operation, size_t bytes, void* stream) const {
-        if (!enabled)
-            return;
-        WALTZ::gpu::check(WALTZ_GPU(StreamSynchronize)(reinterpret_cast<WALTZ::gpu::Stream>(stream)));
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - begin).count();
-        std::printf("  [WALTZ-CE2E] %s_ms=%.6f throughput_GBs=%.6f\n", operation, ms, Waltz_throughput(bytes, ms));
-    }
-};
-
-} // namespace WALTZ

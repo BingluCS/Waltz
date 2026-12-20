@@ -3,6 +3,7 @@ project(WaltzCPU LANGUAGES C CXX)
 include(GNUInstallDirs)
 get_filename_component(WALTZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 include("${WALTZ_ROOT}/cmake/WaltzHeaders.cmake")
+include("${WALTZ_ROOT}/cmake/WaltzCLI.cmake")
 option(WALTZ_CPU_BUILD_TESTS "Build portable CPU tests" ON)
 option(WALTZ_CPU_SANITIZE "Enable address/undefined sanitizers" OFF)
 option(WALTZ_CPU_BUILD_GPU_INTEROP "Build CPU/CUDA interoperability tests" OFF)
@@ -52,8 +53,13 @@ if(WALTZ_CPU_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
   endif()
 endif()
 
-add_executable(waltz_cpu_cli tools/waltz_cpu_cli.cpp)
-target_link_libraries(waltz_cpu_cli PRIVATE waltz_cpu)
+waltz_add_cli(cpu "${WALTZ_CPU_BUILD_TESTS}")
+option(WALTZ_CPU_BUILD_LEGACY_CLI "Build the positional C API tool waltz_cpu_cli" OFF)
+if(WALTZ_CPU_BUILD_LEGACY_CLI)
+  add_executable(waltz_cpu_cli tools/waltz_cpu_cli.cpp)
+  target_link_libraries(waltz_cpu_cli PRIVATE waltz_cpu)
+  waltz_install_cli(waltz_cpu_cli)
+endif()
 target_include_directories(waltz_cpu PRIVATE src)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(waltz_cpu PRIVATE -O3 -ffp-contract=off -fno-fast-math -frounding-math)
@@ -91,15 +97,10 @@ if(WALTZ_CPU_BUILD_TESTS)
   target_compile_options(waltz_cpu_transform_test PRIVATE -ffp-contract=off -fno-fast-math)
 endif()
 
-install(TARGETS waltz_cpu waltz_cpu_cli
+install(TARGETS waltz_cpu
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-if(APPLE)
-  set_target_properties(waltz_cpu_cli PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
-elseif(UNIX)
-  set_target_properties(waltz_cpu_cli PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
-endif()
 
 if(WALTZ_CPU_BUILD_GPU_INTEROP)
   enable_language(CUDA)

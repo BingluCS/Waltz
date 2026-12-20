@@ -9,7 +9,7 @@ writes the group payload directly into the final archive. The standard
 
 HIP-specific lifting and wave primitives live in `include/`. The HIP codec
 and tests are in `src/` and `tests/`. The [shared GPU kernels](../../common/gpu/),
-[CLI](../../examples/) and [CPU codec](../cpu/) are built from this same
+[CLI](../../examples/waltz.cpp) and [CPU codec](../cpu/) are built from this same
 checkout. The [top-level build](../../README.md#hip-and-cpu) also enables
 CPU interoperability tests when both backends and tests are enabled.
 
@@ -67,17 +67,20 @@ The decoder validates the archive using its actual compressed length.
 The installed API does not depend on private headers in `common/gpu/` or
 `platform/hip/include/`.
 
-## Native CLI
+## Command line
 
+`waltz_hip` uses the [same flags](../../README.md#usage) as CUDA and CPU.
 The X dimension varies fastest. Supply dimensions and precision when decoding.
+The final two commands compare the HIP and CPU reconstructions and require
+the CPU backend.
 
 ```bash
 source /opt/dtk/env.sh
 export HIP_VISIBLE_DEVICES=0
-install/bin/waltz -f -i plane.f32 -z plane.wz -2 3600 1800 -M REL 1e-3
-install/bin/waltz -f -z plane.wz -o plane.dec.f32 -2 3600 1800
-install/bin/waltz_cpu_cli d f32 -2 3600 1800 1 plane.wz plane.cpu.f32 avx2
+install/bin/waltz_hip -f -i plane.f32 -z plane.wz -2 3600 1800 -M REL 1e-3
+install/bin/waltz_hip -f -z plane.wz -o plane.dec.f32 -2 3600 1800
+install/bin/waltz_cpu -f -z plane.wz -o plane.cpu.f32 -2 3600 1800
 cmp plane.dec.f32 plane.cpu.f32
 ```
 
-For 3D use the GPU CLI's -3 NX NY NZ or the CPU CLI's NX NY NZ. The CPU CLI accepts an absolute bound or `REL:1e-3`. The decoder reads the quantizer scale from the archive.
+For 3D use `-3 NX NY NZ`. The decoder reads the quantizer scale from the archive.

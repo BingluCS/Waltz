@@ -3,8 +3,9 @@
 The CPU library supports the [shared C++ API](../../README.md#library-api)
 and a [C99 API](#c99-api) with explicit workspace management.
 CPU builds work independently of the CUDA and HIP toolchains.
-The implementation lives in `src/`, tests in `tests/`, and the CLI in
-`tools/`. Run from the repository root.
+The implementation lives in `src/`, tests in `tests/`, and the optional
+legacy CLI in `tools/`. The default CLI uses [the shared driver](../../examples/waltz.cpp).
+Run from the repository root.
 
 ```bash
 cmake -S platform/cpu -B build-cpu -DCMAKE_BUILD_TYPE=Release
@@ -38,20 +39,24 @@ workspace per concurrent call. On failure the codec returns `-1` and
 
 ## Command line
 
-The CPU CLI accepts an absolute tolerance or `REL:<fraction>`. For a
-finite constant array, REL resolves to zero. The encoder stores a single
-exact sample in a 32-byte record that CUDA and HIP can also read.
+`waltz_cpu` uses the [same flags](../../README.md#usage) as CUDA and HIP.
+It selects the ISA automatically and overwrites existing output files.
+Use `WALTZ_WARMUP=1` for one warm-up call and `WALTZ_REPORT_CE2E=1`
+for API wall time. Stage timings are GPU-only.
 
 ```bash
-build-cpu/waltz_cpu_cli c f32 -2 3600 1800 REL:1e-3 constant.f32 constant.waltz auto
-build-cpu/waltz_cpu_cli d f32 -2 3600 1800 0 constant.waltz restored.f32 auto
+build-cpu/waltz_cpu -f -i plane.f32 -z plane.waltz -2 3600 1800 -M REL 1e-3
+build-cpu/waltz_cpu -f -z plane.waltz -o restored.f32 -2 3600 1800
+build-cpu/waltz_cpu -d -i input.f64 -z field.waltz -3 72 70 25 -M ABS 0.001
 ```
 
-The same commands accept a 3D field with an absolute tolerance.
+To retain positional arguments, explicit `auto`, `scalar` or `avx2` selection,
+and exclusive file creation, enable `-DWALTZ_CPU_BUILD_LEGACY_CLI=ON`
+(default OFF). The separate C API tool `waltz_cpu_cli` refuses to overwrite
+an existing output.
 
 ```bash
-build-cpu/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 field.waltz auto
-build-cpu/waltz_cpu_cli d f32 72 70 25 0.001 field.waltz output.f32 auto
+build-cpu/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 legacy.waltz auto
 ```
 
 ## Runtime dispatch

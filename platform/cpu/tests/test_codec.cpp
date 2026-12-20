@@ -127,7 +127,7 @@ bool decode(Workspace& w, const waltz_cpu_config& c, const Buffer& archive,
 template <typename T>
 void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound) {
     ++cases;
-    waltz_cpu_config c{nx, ny, nz, sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64,
+    waltz_cpu_config c{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64,
                        bound, WALTZ_CPU_SCALAR};
     const size_t n = size_t(nx) * ny * nz, bytes = n * sizeof(T);
     const size_t capacity = waltz_cpu_max_compressed_bytes(&c);
@@ -194,7 +194,7 @@ void rejected(Workspace& w, const waltz_cpu_config& c, const Buffer& archive, si
 
 template <typename T>
 void invalid_inputs(Workspace& w) {
-    waltz_cpu_config c{9, 11, 17, sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64, 0.001, WALTZ_CPU_SCALAR};
+    waltz_cpu_config c{9, 11, 17, sizeof(T) == 4 ? FP32 : FP64, 0.001, WALTZ_CPU_SCALAR};
     const size_t bytes = size_t(c.nx) * c.ny * c.nz * sizeof(T);
     Buffer input(bytes), archive(waltz_cpu_max_compressed_bytes(&c));
     fill(reinterpret_cast<T*>(input.data), c, 2);
@@ -233,7 +233,7 @@ void invalid_inputs(Workspace& w) {
 }
 
 void malformed_archives(Workspace& w) {
-    waltz_cpu_config c{17, 19, 23, WALTZ_F64, 0.00001, WALTZ_CPU_SCALAR};
+    waltz_cpu_config c{17, 19, 23, FP64, 0.00001, WALTZ_CPU_SCALAR};
     const size_t n = size_t(c.nx) * c.ny * c.nz;
     Buffer input(n * sizeof(double)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c)), copy(archive.size);
     fill(reinterpret_cast<double*>(input.data), c, 3);
@@ -319,7 +319,7 @@ void malformed_archives(Workspace& w) {
 
 template <typename T>
 void tight_bound_fail_closed(Workspace& w) {
-    waltz_cpu_config c{17, 19, 23, sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64,
+    waltz_cpu_config c{17, 19, 23, sizeof(T) == 4 ? FP32 : FP64,
                        1e-12, WALTZ_CPU_SCALAR};
     const size_t n = size_t(c.nx) * c.ny * c.nz;
     Buffer input(n * sizeof(T)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c));
@@ -339,7 +339,7 @@ void tight_bound_fail_closed(Workspace& w) {
 
 template <typename T>
 void constant_fields(Workspace& w) {
-    waltz_cpu_config c{13, 17, 1, sizeof(T)==4 ? WALTZ_F32 : WALTZ_F64,
+    waltz_cpu_config c{13, 17, 1, sizeof(T)==4 ? FP32 : FP64,
                        0.0, WALTZ_CPU_SCALAR};
     constexpr unsigned n = 13*17;
     T input[n], output[n];

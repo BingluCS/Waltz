@@ -101,11 +101,11 @@ void Waltz_decompress(const char* cmpPath, const char* decPath, const WALTZ::Con
 }
 
 template<class T>
-void run(const waltz_cli::Options& opt) {
-    if (opt.input)
-        Waltz_compress<T>(opt.input, opt.archive, opt.config);
-    if (opt.output)
-        Waltz_decompress<T>(opt.archive, opt.output, opt.config, opt.input);
+void run(const WALTZ::Config& cfg, const char* input, const char* archive, const char* output) {
+    if (input)
+        Waltz_compress<T>(input, archive, cfg);
+    if (output)
+        Waltz_decompress<T>(archive, output, cfg, input);
 }
 
 int main(int argc, char** argv) try {
@@ -113,9 +113,10 @@ int main(int argc, char** argv) try {
         waltz_cli::usage();
         return EXIT_FAILURE;
     }
-    const auto opt = waltz_cli::parse(argc, argv);
-    if (opt.config.type == WALTZ_F64) run<double>(opt);
-    else run<float>(opt);
+    const char *input, *archive, *output;
+    const auto cfg = waltz_cli::parse(argc, argv, input, archive, output);
+    if (cfg.type == FP64) run<double>(cfg, input, archive, output);
+    else run<float>(cfg, input, archive, output);
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "Error: %s\n", error.what());

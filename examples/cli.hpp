@@ -35,17 +35,11 @@ inline void usage() {
                 "  waltz -f -z field.waltz -o field.out.f32 -3 512 512 512\n");
 }
 
-struct Options {
-    WALTZ::Config config;
-    const char* input = nullptr;
-    const char* archive = nullptr;
-    const char* output = nullptr;
-};
-
-inline Options parse(int argc, char** argv) {
-    Options opt;
+inline WALTZ::Config parse(int argc, char** argv, const char*& input,
+                           const char*& archive, const char*& output) {
+    WALTZ::Config cfg;
+    input = archive = output = nullptr;
     bool has_bound = false;
-    auto& cfg = opt.config;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         const auto next = [&]() {
@@ -57,13 +51,13 @@ inline Options parse(int argc, char** argv) {
             usage();
             std::exit(EXIT_SUCCESS);
         } else if (flag == "-f" || flag == "-d") {
-            cfg.type = flag == "-d" ? WALTZ_F64 : WALTZ_F32;
+            cfg.type = flag == "-d" ? FP64 : FP32;
         } else if (flag == "-i") {
-            opt.input = next();
+            input = next();
         } else if (flag == "-z") {
-            opt.archive = next();
+            archive = next();
         } else if (flag == "-o") {
-            opt.output = next();
+            output = next();
         } else if (flag == "-2" || flag == "-3") {
             const int rank = flag[1] - '0';
             uint32_t dims[3];
@@ -99,8 +93,8 @@ inline Options parse(int argc, char** argv) {
         }
     }
     cfg.validate();
-    if (!opt.archive || (opt.input != nullptr) != has_bound || (!opt.input && !opt.output))
+    if (!archive || (input != nullptr) != has_bound || (!input && !output))
         throw std::invalid_argument("Use -i and -M with -z to compress, or -z and -o to decode");
-    return opt;
+    return cfg;
 }
 } // namespace waltz_cli

@@ -102,7 +102,7 @@ Quality quality(const T* input, const T* output, std::size_t n) {
 
 template<class T>
 void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic) {
-    waltz_cpu_config config{nx, ny, nz, sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64,
+    waltz_cpu_config config{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64,
                             absolute_error, WALTZ_CPU_SCALAR};
     const std::size_t count = std::size_t(nx) * ny * nz, bytes = count * sizeof(T);
     const std::size_t capacity = waltz_cpu_max_compressed_bytes(&config);

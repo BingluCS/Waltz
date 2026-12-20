@@ -94,8 +94,8 @@ Config resolve(const Config& c, T* input, void* stream) {
 size_t compressed_buffer_capacity(const Config& c) {
     validate_input(c);
     if (c.errorBoundMode == WALTZ_ABS && c.absErrorBound == 0) return BlobSize;
-    return c.type == WALTZ_F32 ? WALTZ::compressed_buffer_capacity<float>(c.num)
-                               : WALTZ::compressed_buffer_capacity<double>(c.num);
+    return c.type == FP32 ? WALTZ::compressed_buffer_capacity<float>(c.num)
+                          : WALTZ::compressed_buffer_capacity<double>(c.num);
 }
 
 template<class T>

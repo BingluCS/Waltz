@@ -238,7 +238,7 @@ bytes.
 
 WALTZ::Analysis round_trip(const float* input, unsigned nx, unsigned ny) {
     WALTZ::Config cfg(nx, ny);
-    cfg.type = WALTZ_F32;
+    cfg.type = FP32;
     cfg.errorBoundMode = WALTZ_REL;
     cfg.relErrorBound = 1e-3;
 
@@ -252,7 +252,7 @@ WALTZ::Analysis round_trip(const float* input, unsigned nx, unsigned ny) {
 
 Use `Config(nx, ny, nz)` for 3D. X varies fastest. The constructor records
 the declared rank in `ndims` and the sample count in `num`. Set `type` to
-`WALTZ_F32` for `float` or `WALTZ_F64` for `double`. `cfg.bytes()` gives the
+`FP32` for `float` or `FP64` for `double`. `cfg.bytes()` gives the
 uncompressed byte count. For an absolute tolerance set
 `cfg.errorBoundMode = WALTZ_ABS` and `cfg.absErrorBound = 1e-6`. With
 `WALTZ_REL`, each encoder resolves the bound from the input range. Call
@@ -275,7 +275,7 @@ This example uses allocated FP64 CUDA buffers and a stream.
 
 ```cpp
 WALTZ::Config cfg(nx, ny, nz);
-cfg.type = WALTZ_F64;
+cfg.type = FP64;
 cfg.errorBoundMode = WALTZ_ABS;
 cfg.absErrorBound = 1e-6;
 const auto used = WALTZ::cuda::compress(cfg, d_input, d_archive, stream);

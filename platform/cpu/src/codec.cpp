@@ -575,7 +575,7 @@ int waltz_cpu_compress(waltz_cpu_workspace *w, const waltz_cpu_config *c, const 
         disjoint(input, size_t(n) * unsigned(c->type), archive, cap);
         FPGuard guard;
         *written =
-            c->type == WALTZ_F32
+            c->type == FP32
                 ? encode(*w, *c, static_cast<const float *>(input), static_cast<uint8_t *>(archive), cap, n)
                 : encode(*w, *c, static_cast<const double *>(input), static_cast<uint8_t *>(archive), cap, n);
         return 0;
@@ -597,7 +597,7 @@ int waltz_cpu_decompress(waltz_cpu_workspace *w, const waltz_cpu_config *c, cons
         if (output_bytes < needed) fail("output capacity too small");
         disjoint(archive, bytes, output, needed);
         FPGuard guard;
-        if (c->type == WALTZ_F32)
+        if (c->type == FP32)
             decode(*w, *c, static_cast<const uint8_t *>(archive), bytes, static_cast<float *>(output), n);
         else
             decode(*w, *c, static_cast<const uint8_t *>(archive), bytes, static_cast<double *>(output), n);

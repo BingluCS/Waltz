@@ -177,9 +177,9 @@ int main(int argc, char** argv) try {
     }
     WALTZ::Config config;
     if (std::strcmp(argv[2], "f32") == 0)
-        config.type = WALTZ_F32;
+        config.type = FP32;
     else if (std::strcmp(argv[2], "f64") == 0)
-        config.type = WALTZ_F64;
+        config.type = FP64;
     else {
         std::fprintf(stderr, "Type must be 'f32' or 'f64'.\n");
         return 2;
@@ -243,7 +243,7 @@ int main(int argc, char** argv) try {
     if (!source.allocate(input_bytes) || !input.read(source.data, input_bytes, input_path))
         return EXIT_FAILURE;
     if (compress && relative) {
-        config = config.type == WALTZ_F32
+        config = config.type == FP32
             ? WALTZ::cpu::resolve(config, static_cast<const float*>(source.data))
             : WALTZ::cpu::resolve(config, static_cast<const double*>(source.data));
         native.absolute_error = config.absErrorBound;

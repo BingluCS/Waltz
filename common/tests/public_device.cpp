@@ -74,7 +74,7 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     for (size_t i = 0; i < c.num; ++i)
         require(std::fabs(double(out[i]) - double(x[i])) <= legacy.absErrorBound, "bound violation");
     rejects([&] { api::decompress(c, archive.get(), n - 1, output.get()); }, "accepted truncation");
-    c.type = sizeof(T) == 4 ? WALTZ_F64 : WALTZ_F32;
+    c.type = sizeof(T) == 4 ? FP64 : FP32;
     rejects([&] { api::decompress(c, archive.get(), n, output.get()); }, "ignored output type");
     rejects([&] { api::compress(c, input.get(), archive.get()); }, "ignored input type");
 }

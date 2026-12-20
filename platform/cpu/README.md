@@ -26,7 +26,7 @@ to ABS once. Pass the returned configuration to subsequent calls.
 
 Include [waltz_cpu.h](../../include/waltz_cpu.h). The C ABI is unchanged.
 `waltz_cpu_type` aliases the shared `waltz_type`. Existing `WALTZ_CPU_F32` and
-`WALTZ_CPU_F64` names remain aliases for `WALTZ_F32` and `WALTZ_F64`.
+`WALTZ_CPU_F64` names remain aliases for `FP32` and `FP64`.
 
 Set `nz = 1` for a 2D field and supply a resolved `absolute_error` when
 encoding. For REL use `fraction * (maximum - minimum)`. A zero tolerance

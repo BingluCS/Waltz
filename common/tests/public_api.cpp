@@ -26,7 +26,7 @@ void rejects(F call, const char* message) {
 
 template<class T>
 void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
-    cfg.type = sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64;
+    cfg.type = sizeof(T) == 4 ? FP32 : FP64;
     cfg.errorBoundMode = mode;
     cfg.absErrorBound = 0.002;
     cfg.relErrorBound = 1e-3;
@@ -84,7 +84,7 @@ int main() try {
     rejects([] { Config(1, 2, 3, 4).validate(); }, "accepted rank four");
     rejects([] { Config(UINT32_MAX, UINT32_MAX, UINT32_MAX).validate(); }, "accepted count overflow");
     Config cfg(3, 5);
-    cfg.type = WALTZ_F32;
+    cfg.type = FP32;
     cfg.errorBoundMode = WALTZ_REL;
     cfg.relErrorBound = 0;
     rejects([&] { cfg.validate(); }, "accepted zero REL");

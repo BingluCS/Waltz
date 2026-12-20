@@ -17,7 +17,7 @@ inline constexpr EB EB_ABS = WALTZ_ABS, EB_REL = WALTZ_REL;
 template<class T> constexpr waltz_type sample_type() {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
                   "Waltz supports float and double samples");
-    return std::is_same_v<T, float> ? WALTZ_F32 : WALTZ_F64;
+    return std::is_same_v<T, float> ? FP32 : FP64;
 }
 
 struct Config {
@@ -25,7 +25,7 @@ struct Config {
     uint32_t dimx = 1, dimy = 1, dimz = 1;
     uint8_t ndims = 0;
     uint64_t num = 0;
-    waltz_type type = WALTZ_F32;
+    waltz_type type = FP32;
     waltz_error_mode errorBoundMode = WALTZ_ABS;
     double absErrorBound = 0;
     double relErrorBound = 0;
@@ -61,7 +61,7 @@ struct Config {
     // Decode only uses the shape and sample type. The error bound is stored
     // in the archive and need not be supplied by a reader.
     void validateShape() const {
-        if (type != WALTZ_F32 && type != WALTZ_F64)
+        if (type != FP32 && type != FP64)
             throw std::invalid_argument("Waltz requires FP32 or FP64");
         if ((ndims != 2 && ndims != 3) || (ndims == 2 && dimz != 1) ||
             !dimx || !dimy || !dimz || uint64_t(dimx) * dimy > (UINT32_MAX / 2u) / dimz ||

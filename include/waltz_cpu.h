@@ -8,8 +8,8 @@ extern "C" {
 #endif
 /* Legacy C names alias the shared enum without changing the C ABI. */
 typedef waltz_type waltz_cpu_type;
-#define WALTZ_CPU_F32 WALTZ_F32
-#define WALTZ_CPU_F64 WALTZ_F64
+#define WALTZ_CPU_F32 FP32
+#define WALTZ_CPU_F64 FP64
 typedef enum { WALTZ_CPU_AUTO=0, WALTZ_CPU_SCALAR=1, WALTZ_CPU_AVX2=2 } waltz_cpu_backend;
 typedef struct {
     /* X varies fastest. Set nz=1 for a native 2D plane, including singleton X/Y axes. */

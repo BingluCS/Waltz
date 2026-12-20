@@ -1,7 +1,7 @@
 #include "gpu_compat.cuh"
 #include "waltz_cpu.h"
 #include "waltz.hpp"
-#include "utils/Blob.hpp"
+#include "format/Blob.hpp"
 #include "packed_pwe.hpp"
 #include <vector>
 
@@ -190,9 +190,9 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     ++cases;
     const unsigned before = failures;
     const size_t n = size_t(nx) * ny * nz, bytes = n * sizeof(T);
-    waltz_cpu_config cc{nx, ny, nz, sizeof(T) == 4 ? WALTZ_CPU_F32 : WALTZ_CPU_F64, bound, WALTZ_CPU_SCALAR};
+    waltz_cpu_config cc{nx, ny, nz, sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64, bound, WALTZ_CPU_SCALAR};
     WALTZ::Config gc = plane ? WALTZ::Config(nx, ny) : WALTZ::Config(nx, ny, nz);
-    gc.errorBoundMode = WALTZ::EB_ABS;
+    gc.errorBoundMode = WALTZ_ABS;
     gc.absErrorBound = bound;
     if (plane) {
         check(gc.ndims == 2 && gc.dimx == nx && gc.dimy == ny && gc.dimz == 1 && gc.num == n,

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "gpu_compat.cuh"
-#include "utils/Statistics.hpp"
+#include "Statistics.hpp"
 #include <chrono>
 #include <cstdlib>
 

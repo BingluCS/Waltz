@@ -51,6 +51,22 @@ Some DTK Clang builds warn about missing returns in ordinary `void` functions.
 CMake probes for this diagnostic. Only on affected compilers, HIP targets
 disable `-Wreturn-type`, which also covers non-void return warnings.
 
+## C++ API
+
+Include `<waltz.hpp>` and link `waltz_hip` (in-tree target `Waltz::hip`).
+Use the [shared configuration](../../README.md#library-api) with HIP device
+buffers and an optional HIP stream. Allocate at least
+`WALTZ::hip::compressed_buffer_capacity(cfg)` bytes for the archive.
+
+```cpp
+const auto used = WALTZ::hip::compress(cfg, d_input, d_archive, stream);
+WALTZ::hip::decompress(cfg, d_archive, used, d_output, stream);
+```
+
+The decoder validates the archive using its actual compressed length.
+The installed API does not depend on private headers in `common/gpu/` or
+`platform/hip/include/`.
+
 ## Native CLI
 
 The X dimension varies fastest. Supply dimensions and precision when decoding.

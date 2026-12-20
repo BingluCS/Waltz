@@ -1,6 +1,5 @@
 #include "waltz_cpu.h"
-#include "utils/Constant.hpp"
-#include <algorithm>
+#include "waltz.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -54,13 +53,6 @@ bool parse_bound(const char* text, double* result) {
         return false;
     *result = value;
     return true;
-}
-
-template<class T>
-double resolve_relative(const void* raw, std::size_t n, double relative) {
-    const T* data = static_cast<const T*>(raw);
-    const auto mm = std::minmax_element(data, data + n);
-    return relative * (double(*mm.second) - double(*mm.first));
 }
 
 struct Buffer {
@@ -169,7 +161,7 @@ bool write_exclusive(const char* path, const void* data, std::size_t bytes) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if (argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
         usage(stdout, argv[0]);
         return EXIT_SUCCESS;
@@ -183,61 +175,48 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Operation must be 'c' or 'd'.\n");
         return 2;
     }
-    waltz_cpu_config config{};
+    WALTZ::Config config;
     if (std::strcmp(argv[2], "f32") == 0)
-        config.type = WALTZ_CPU_F32;
+        config.type = WALTZ_F32;
     else if (std::strcmp(argv[2], "f64") == 0)
-        config.type = WALTZ_CPU_F64;
+        config.type = WALTZ_F64;
     else {
         std::fprintf(stderr, "Type must be 'f32' or 'f64'.\n");
         return 2;
     }
     const bool plane = std::strcmp(argv[3], "-2") == 0;
-    config.nz = 1;
-    if (!parse_dimension(argv[plane ? 4 : 3], &config.nx) ||
-        !parse_dimension(argv[plane ? 5 : 4], &config.ny) ||
-        (!plane && !parse_dimension(argv[5], &config.nz))) {
-        std::fprintf(stderr, "Dimensions must be positive uint32 decimal integers.\n");
-        return 2;
-    }
-    const std::uint64_t max_elements = std::numeric_limits<std::uint32_t>::max() /
-                                       static_cast<unsigned>(config.type);
-    if (config.nx > max_elements / config.ny ||
-        std::uint64_t(config.nx) * config.ny > max_elements / config.nz) {
-        std::fprintf(stderr, "Shape exceeds the 32-bit native archive section limit.\n");
-        return 2;
-    }
-    const std::uint64_t elements = std::uint64_t(config.nx) * config.ny * config.nz;
-    const std::uint64_t raw64 = elements * static_cast<unsigned>(config.type);
-    if (raw64 > std::numeric_limits<std::size_t>::max()) {
-        std::fprintf(stderr, "Shape exceeds the host address space.\n");
-        return 2;
-    }
-    const std::size_t raw_bytes = static_cast<std::size_t>(raw64);
+    uint32_t dims[3]{};
+    for (int i = 0; i < (plane ? 2 : 3); ++i)
+        if (!parse_dimension(argv[(plane ? 4 : 3) + i], &dims[i]))
+            throw std::invalid_argument("Dimensions must be positive uint32 decimal integers");
+    config.setDims(dims, dims + (plane ? 2 : 3));
     const bool relative = std::strncmp(argv[6], "REL:", 4) == 0;
-    if (!parse_bound(argv[6] + (relative ? 4 : 0), &config.absolute_error) ||
-        (relative && !(config.absolute_error > 0))) {
-        std::fprintf(stderr, "Use a finite nonnegative absolute bound or a positive REL value.\n");
-        return 2;
-    }
+    config.errorBoundMode = relative ? WALTZ_REL : WALTZ_ABS;
+    if (!parse_bound(argv[6] + (relative ? 4 : 0),
+                     relative ? &config.relErrorBound : &config.absErrorBound))
+        throw std::invalid_argument("Invalid error bound");
+    config.validate();
+    const size_t raw_bytes = config.bytes();
+    waltz_cpu_config native{config.dimx, config.dimy, config.dimz, config.type,
+                            config.absErrorBound, WALTZ_CPU_AUTO};
     const char* const backend = argc == 10 ? argv[9] : "auto";
     if (std::strcmp(backend, "scalar") == 0)
-        config.backend = WALTZ_CPU_SCALAR;
+        native.backend = WALTZ_CPU_SCALAR;
     else if (std::strcmp(backend, "avx2") == 0)
-        config.backend = WALTZ_CPU_AVX2;
+        native.backend = WALTZ_CPU_AVX2;
     else if (std::strcmp(backend, "auto") == 0)
-        config.backend = WALTZ_CPU_AUTO;
+        native.backend = WALTZ_CPU_AUTO;
     else {
         std::fprintf(stderr, "Backend must be 'scalar', 'avx2', or 'auto'.\n");
         return 2;
     }
-    if (config.backend == WALTZ_CPU_AVX2 && !waltz_cpu_has_avx2()) {
+    if (native.backend == WALTZ_CPU_AVX2 && !waltz_cpu_has_avx2()) {
         std::fprintf(stderr, "AVX2/FMA/BMI2 backend is not available on this CPU.\n");
         return 2;
     }
     // Size the read limit for any archive. Decode ignores the CLI bound.
-    auto sizing = config;
-    if (!compress) sizing.absolute_error = 1;
+    auto sizing = native;
+    if (!compress || relative) sizing.absolute_error = 1;
     std::size_t archive_capacity = waltz_cpu_max_compressed_bytes(&sizing);
     if (archive_capacity == 0) {
         std::fprintf(stderr, "Configuration is unsupported or its archive size overflows.\n");
@@ -256,7 +235,7 @@ int main(int argc, char** argv) {
                      input_path, input_bytes, raw_bytes);
         return EXIT_FAILURE;
     }
-    if (!compress && (input_bytes < WALTZ::constant::size || input_bytes > archive_capacity)) {
+    if (!compress && (input_bytes < WALTZ::BlobSize || input_bytes > archive_capacity)) {
         std::fprintf(stderr, "Archive '%s' has an invalid size for the supplied shape/type.\n", input_path);
         return EXIT_FAILURE;
     }
@@ -264,14 +243,11 @@ int main(int argc, char** argv) {
     if (!source.allocate(input_bytes) || !input.read(source.data, input_bytes, input_path))
         return EXIT_FAILURE;
     if (compress && relative) {
-        config.absolute_error = config.type == WALTZ_CPU_F32
-            ? resolve_relative<float>(source.data, elements, config.absolute_error)
-            : resolve_relative<double>(source.data, elements, config.absolute_error);
-        archive_capacity = waltz_cpu_max_compressed_bytes(&config);
-        if (!archive_capacity) {
-            std::fprintf(stderr, "Invalid resolved REL bound.\n");
-            return EXIT_FAILURE;
-        }
+        config = config.type == WALTZ_F32
+            ? WALTZ::cpu::resolve(config, static_cast<const float*>(source.data))
+            : WALTZ::cpu::resolve(config, static_cast<const double*>(source.data));
+        native.absolute_error = config.absErrorBound;
+        archive_capacity = WALTZ::cpu::compressed_buffer_capacity(config);
     }
     if (!destination.allocate(compress ? archive_capacity : raw_bytes))
         return EXIT_FAILURE;
@@ -282,9 +258,9 @@ int main(int argc, char** argv) {
     }
     std::size_t output_bytes = raw_bytes;
     const int status = compress
-        ? waltz_cpu_compress(workspace.value, &config, source.data, destination.data,
+        ? waltz_cpu_compress(workspace.value, &native, source.data, destination.data,
                              archive_capacity, &output_bytes)
-        : waltz_cpu_decompress(workspace.value, &config, source.data, input_bytes,
+        : waltz_cpu_decompress(workspace.value, &native, source.data, input_bytes,
                                destination.data, raw_bytes);
     if (status != 0) {
         std::fprintf(stderr, "%s failed: %s\n", compress ? "Compression" : "Decompression",
@@ -297,4 +273,7 @@ int main(int argc, char** argv) {
                 compress ? "Compressed" : "Decompressed", input_bytes, output_bytes,
                 backend, output_path);
     return EXIT_SUCCESS;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return EXIT_FAILURE;
 }

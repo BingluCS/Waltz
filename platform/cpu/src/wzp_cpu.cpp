@@ -1,6 +1,6 @@
 #include "wzp_cpu.hpp"
 #include "runtime.hpp"
-#include "utils/Bitplanes.hpp"
+#include "format/Bitplanes.hpp"
 #define WALTZ_VECTOR 0
 #define WALTZ_LL scalar_planes
 #include "bitplanes.hpp"

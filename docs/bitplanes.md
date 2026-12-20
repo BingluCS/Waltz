@@ -6,7 +6,7 @@ select FP64, packed pointwise repairs and dyadic lifting respectively. Bytes
 1–3 contain the XY and Z level counts and the reorder depth. The header
 also contains the repair byte count (offset 4), binary64 quantum (8),
 lossless stream length (16), repair count (24) and outlier count (28).
-See [Blob.hpp](../include/utils/Blob.hpp) for exact field types. Constant records
+See [Blob.hpp](../common/format/Blob.hpp) for exact field types. Constant records
 have a separate tag and no additional sections.
 
 ## Directory and chunk payloads
@@ -64,5 +64,5 @@ lossless stream are native repair indices (absent for packed repairs),
 repair data, quantization outlier indices and their values. The shape
 and sample type must be supplied by the caller. The CLI checks the
 directory, descriptors, literal extents, sign counts and repair/outlier
-bounds before device decode. See [Archive.hpp](../include/utils/Archive.hpp)
-and [Bitplanes.hpp](../include/utils/Bitplanes.hpp).
+bounds before device decode. See [Archive.hpp](../common/format/Archive.hpp)
+and [Bitplanes.hpp](../common/format/Bitplanes.hpp).

@@ -1,7 +1,7 @@
 // Public-API regression for fused encode/pack: counter reuse, capacity growth,
 // caller-owned and internal output, raw tails, and unaligned input pointers.
 #include "fused_line.hpp"
-#include "utils/Config.hpp"
+#include "Config.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>

@@ -1,0 +1,101 @@
+#include "waltz.hpp"
+#include "waltz_cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+namespace cpu = WALTZ::cpu;
+using WALTZ::Config;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+template<class F>
+void rejects(F call, const char* message) {
+    try { call(); }
+    catch (const std::exception&) { return; }
+    throw std::runtime_error(message);
+}
+
+template<class T>
+void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
+    cfg.type = sizeof(T) == 4 ? WALTZ_F32 : WALTZ_F64;
+    cfg.errorBoundMode = mode;
+    cfg.absErrorBound = 0.002;
+    cfg.relErrorBound = 1e-3;
+    cfg.validate();
+    require(cfg.bytes() == cfg.num * sizeof(T), "incorrect input size");
+
+    std::vector<T> x(cfg.num, T(-2.5)), ref(cfg.num), out(cfg.num);
+    if (!constant)
+        for (size_t i = 0; i < x.size(); ++i) x[i] = T(int(i * 11 % 17) - 8) / 2;
+    const auto mm = std::minmax_element(x.begin(), x.end());
+    const double eb = mode == WALTZ_REL
+        ? cfg.relErrorBound * (double(*mm.second) - double(*mm.first)) : cfg.absErrorBound;
+    const Config resolved = cpu::resolve(cfg, x.data());
+    require(resolved.errorBoundMode == WALTZ_ABS && resolved.absErrorBound == eb &&
+            cfg.errorBoundMode == mode, "bound resolution");
+    const waltz_cpu_config c{uint32_t(cfg.dimx), uint32_t(cfg.dimy), uint32_t(cfg.dimz),
+                             cfg.type, eb, WALTZ_CPU_AUTO};
+    std::unique_ptr<waltz_cpu_workspace, decltype(&waltz_cpu_destroy)>
+        ws(waltz_cpu_create(), waltz_cpu_destroy);
+    std::vector<char> expected(waltz_cpu_max_compressed_bytes(&c));
+    size_t size = 0;
+    require(ws && !waltz_cpu_compress(ws.get(), &c, x.data(), expected.data(), expected.size(), &size),
+            "C encode failed");
+    std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
+    const size_t used = cpu::compress(cfg, x.data(), archive.data(), archive.size());
+    require(used == size && !std::memcmp(archive.data(), expected.data(), size), "archive mismatch");
+    WALTZ::validate_archive<T>(archive.data(), used, cfg.dimx, cfg.dimy, cfg.dimz);
+    require(cpu::compress(resolved, x.data(), archive.data()) == used &&
+            !std::memcmp(archive.data(), expected.data(), size), "resolved archive mismatch");
+    if (constant) require(used == 32, "constant REL did not produce a 32-byte record");
+    require(!waltz_cpu_decompress(ws.get(), &c, archive.data(), used, ref.data(), cfg.bytes()),
+            "C decode failed");
+    Config reader = cfg;
+    reader.errorBoundMode = WALTZ_REL;
+    reader.relErrorBound = 0; // A reader does not need the encoder's bound.
+    require(cpu::decompress(reader, expected.data(), size, out.data()) == cfg.bytes(), "decode length");
+    require(!std::memcmp(out.data(), ref.data(), cfg.bytes()), "reconstruction mismatch");
+    for (size_t i = 0; i < x.size(); ++i)
+        require(std::fabs(double(out[i]) - double(x[i])) <= eb, "pointwise error violation");
+    rejects([&] { cpu::decompress(cfg, archive.data(), used - 1, out.data()); }, "accepted truncation");
+    rejects([&] { cpu::compress(cfg, x.data(), archive.data(), used - 1); }, "ignored capacity");
+}
+} // namespace
+
+int main() try {
+    const Config plane(1, 19), volume(1, 19, 1);
+    require(plane.ndims == 2 && volume.ndims == 3 && plane.num == 19 && volume.num == 19,
+            "declared rank lost on singleton axes");
+    compare<float>(plane, WALTZ_ABS);
+    compare<double>(volume, WALTZ_REL);
+    compare<float>(Config(37, 29), WALTZ_REL);
+    compare<double>(Config(17, 15, 11), WALTZ_ABS);
+    compare<double>(Config(19, 1), WALTZ_REL, true);
+    rejects([] { Config(2, 0).validate(); }, "accepted a zero axis");
+    rejects([] { Config(1, 2, 3, 4).validate(); }, "accepted rank four");
+    rejects([] { Config(UINT32_MAX, UINT32_MAX, UINT32_MAX).validate(); }, "accepted count overflow");
+    Config cfg(3, 5);
+    cfg.type = WALTZ_F32;
+    cfg.errorBoundMode = WALTZ_REL;
+    cfg.relErrorBound = 0;
+    rejects([&] { cfg.validate(); }, "accepted zero REL");
+    cfg.relErrorBound = 1e-3;
+    double x[15]{};
+    std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
+    rejects([&] { cpu::compress(cfg, x, archive.data()); }, "accepted FP64 input for FP32");
+    ++cfg.num;
+    rejects([&] { cfg.validate(); }, "accepted stale count");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

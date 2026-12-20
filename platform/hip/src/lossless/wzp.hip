@@ -17,7 +17,7 @@ static const int TPB = 512;
 #endif
 
 #include "wzp.hpp"
-#include "utils/Config.hpp"
+#include "Statistics.hpp"
 
 namespace WALTZ::lossless {
 namespace {

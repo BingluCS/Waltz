@@ -2,7 +2,7 @@
 
 The CUDA implementation keeps warp lifting and sparse synthesis in
 `include/transformers/`, the codec in `src/`, and CUDA-specific
-regression tests in `tests/`. It uses the shared [GPU API](../../include/waltz.hpp),
+regression tests in `tests/`. It uses the shared [C++ API](../../include/waltz.hpp),
 [device code](../../common/gpu/), [interchange tests](../../common/tests/) and [CLI](../../examples/).
 
 ## Standalone build
@@ -27,3 +27,13 @@ Set `WZP_DUMP` to a filename to save the encoded stream.
 The standalone suite checks kernel round trips, repair packing and numerical
 tiles. Use the [combined build](../../README.md#cuda-and-cpu) for the full
 CPU/CUDA interchange tests.
+
+## C++ API
+
+Include `<waltz.hpp>`. Link `Waltz::cuda` in the build tree or use
+`find_package(Waltz CONFIG REQUIRED)` and link `Waltz::waltz` after
+installation. The [device example](../../README.md#device-buffers-and-archive-validation)
+uses `WALTZ::cuda::compress` and `WALTZ::cuda::decompress` with device
+buffers and an optional CUDA stream. Allocate the archive with at least
+`WALTZ::cuda::compressed_buffer_capacity(cfg)` bytes. Pass the actual
+compressed length to the decoder for validation.

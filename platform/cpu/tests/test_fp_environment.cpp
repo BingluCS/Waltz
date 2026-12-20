@@ -9,7 +9,7 @@
 
 template<class T> bool check_environment() {
     constexpr unsigned n=17*19*23;
-    waltz_cpu_config c{17,19,23,sizeof(T)==4?WALTZ_CPU_F32:WALTZ_CPU_F64,0.001,WALTZ_CPU_SCALAR};
+    waltz_cpu_config c{17,19,23,sizeof(T)==4?WALTZ_F32:WALTZ_F64,0.001,WALTZ_CPU_SCALAR};
     const size_t capacity=waltz_cpu_max_compressed_bytes(&c);
     T* input=static_cast<T*>(std::malloc(n*sizeof(T)));
     T* first=static_cast<T*>(std::malloc(n*sizeof(T)));

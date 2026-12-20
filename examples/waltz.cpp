@@ -1,8 +1,5 @@
 #include "gpu_compat.cuh"
 #include "timer.cuh"
-#include "utils/Blob.hpp"
-#include "utils/Constant.hpp"
-#include "utils/io.hpp"
 #include "waltz.hpp"
 
 #include <cstdlib>
@@ -10,6 +7,12 @@
 #include <memory>
 
 #include "cli.hpp"
+
+#if WALTZ_HIP
+namespace device = WALTZ::hip;
+#else
+namespace device = WALTZ::cuda;
+#endif
 
 template <class T>
 void Waltz_compress(const char* inPath, const char* cmpPath, WALTZ::Config conf) {
@@ -22,24 +25,18 @@ void Waltz_compress(const char* inPath, const char* cmpPath, WALTZ::Config conf)
     WALTZ::gpu::Stream stream;
     WALTZ::gpu::check(WALTZ_GPU(StreamCreate)(&stream));
     // Resolve REL once, outside both warm-up and compression API timing.
-    if (conf.errorBoundMode == WALTZ::EB_REL) {
-        double dmin = 0.0, dmax = 0.0;
-        WALTZ::d_extrema<T>(d_oridata, static_cast<uint64_t>(conf.num), dmin, dmax, stream);
-        conf.absErrorBound = conf.relErrorBound * (dmax - dmin);
-        conf.errorBoundMode = WALTZ::EB_ABS;
-    }
-    const size_t cmp_capacity = conf.absErrorBound == 0
-        ? WALTZ::constant::size : WALTZ::compressed_buffer_capacity<T>(conf.num);
+    conf = device::resolve(conf, d_oridata, stream);
+    const size_t cmp_capacity = device::compressed_buffer_capacity(conf);
     WALTZ::gpu::check(WALTZ_GPU(Malloc)(reinterpret_cast<void**>(&d_cmpdata), cmp_capacity));
     const char* warmup = std::getenv("WALTZ_WARMUP");
     if (warmup != nullptr && std::atoi(warmup) != 0) {
         WALTZ::Waltz_report_enabled = false;
-        WALTZ::d_compress<T>(conf, d_oridata, d_cmpdata, cmpPath, stream);
+        device::compress(conf, d_oridata, d_cmpdata, stream);
         WALTZ::Waltz_report_enabled = true;
     }
     WALTZ::gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
     const WALTZ::WaltzE2ETimer ce2e_timer;
-    size_t outSize = WALTZ::d_compress<T>(conf, d_oridata, d_cmpdata, cmpPath, stream);
+    size_t outSize = device::compress(conf, d_oridata, d_cmpdata, stream);
     ce2e_timer.report("compress", conf.num * sizeof(T), stream);
 
     if (conf.absErrorBound == 0)
@@ -59,7 +56,7 @@ template <class T>
 void Waltz_decompress(const char* cmpPath, const char* decPath, const WALTZ::Config& conf,
                       const char* originalPath = nullptr) {
     std::ifstream file(cmpPath, std::ios::binary | std::ios::ate);
-    if (!file || file.tellg() < static_cast<std::streamoff>(sizeof(WALTZ::WaltzBlobHeader)))
+    if (!file || file.tellg() < static_cast<std::streamoff>(WALTZ::BlobSize))
         throw std::runtime_error("Cannot read compressed file or header is incomplete");
     const size_t cmp_size = static_cast<size_t>(file.tellg());
     if (cmp_size > WALTZ::compressed_buffer_capacity<T>(conf.num))
@@ -117,7 +114,7 @@ int main(int argc, char** argv) try {
         return EXIT_FAILURE;
     }
     const auto opt = waltz_cli::parse(argc, argv);
-    if (opt.fp64) run<double>(opt);
+    if (opt.config.type == WALTZ_F64) run<double>(opt);
     else run<float>(opt);
     return EXIT_SUCCESS;
 } catch (const std::exception& error) {

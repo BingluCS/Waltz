@@ -1,5 +1,5 @@
 #include "wzp_cpu.hpp"
-#include "utils/Bitplanes.hpp"
+#include "format/Bitplanes.hpp"
 
 #include <algorithm>
 #include <chrono>

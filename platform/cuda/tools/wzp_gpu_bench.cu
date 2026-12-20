@@ -1,5 +1,5 @@
 #include "fused_line.hpp"
-#include "utils/Config.hpp"
+#include "Config.hpp"
 
 #include <cstdint>
 #include <cstdio>

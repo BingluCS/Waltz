@@ -1,7 +1,8 @@
 # Waltz CPU
 
-The CPU C API is [waltz_cpu.h](../../include/waltz_cpu.h). A scalar path is the
-reference. CPU builds work independently of the CUDA and HIP toolchains.
+The CPU library supports the [shared C++ API](../../README.md#library-api)
+and a [C99 API](#c99-api) with explicit workspace management.
+CPU builds work independently of the CUDA and HIP toolchains.
 The implementation lives in `src/`, tests in `tests/`, and the CLI in
 `tools/`. Run from the repository root.
 
@@ -12,18 +13,41 @@ ctest --test-dir build-cpu --output-on-failure
 cmake --install build-cpu --prefix "$PWD/install-cpu"
 ```
 
+## C++ API
+
+Include `<waltz.hpp>` and link `waltz_cpu` (in-tree target `Waltz::cpu`).
+The [host example](../../README.md#host-round-trip-and-quality-analysis)
+uses `WALTZ::cpu::compress` and `WALTZ::cpu::decompress` with host buffers.
+Each calling thread reuses its own workspace. For repeated compression of
+the same field, `WALTZ::cpu::resolve(cfg, input)` converts a REL configuration
+to ABS once. Pass the returned configuration to subsequent calls.
+
+## C99 API
+
+Include [waltz_cpu.h](../../include/waltz_cpu.h). The C ABI is unchanged.
+`waltz_cpu_type` aliases the shared `waltz_type`. Existing `WALTZ_CPU_F32` and
+`WALTZ_CPU_F64` names remain aliases for `WALTZ_F32` and `WALTZ_F64`.
+
+Set `nz = 1` for a 2D field and supply a resolved `absolute_error` when
+encoding. For REL use `fraction * (maximum - minimum)`. A zero tolerance
+requires a constant field. Allocate the archive with
+`waltz_cpu_max_compressed_bytes(&cfg)`. Create a workspace with
+`waltz_cpu_create()` and release it with `waltz_cpu_destroy()`. Use one
+workspace per concurrent call. On failure the codec returns `-1` and
+`waltz_cpu_last_error()` gives the diagnostic for that workspace.
+
+## Command line
+
 The CPU CLI accepts an absolute tolerance or `REL:<fraction>`. For a
 finite constant array, REL resolves to zero. The encoder stores a single
 exact sample in a 32-byte record that CUDA and HIP can also read.
-For the C API pass the resolved tolerance (including zero) as
-`absolute_error`. Nonconstant data require a positive tolerance.
 
 ```bash
 build-cpu/waltz_cpu_cli c f32 -2 3600 1800 REL:1e-3 constant.f32 constant.waltz auto
 build-cpu/waltz_cpu_cli d f32 -2 3600 1800 0 constant.waltz restored.f32 auto
 ```
 
-For a 3D field with an absolute tolerance:
+The same commands accept a 3D field with an absolute tolerance.
 
 ```bash
 build-cpu/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 field.waltz auto
@@ -54,9 +78,9 @@ of thread count. See the [format specification](../../docs/bitplanes.md).
 
 ## GPU interchange
 
-For CUDA interchange, use the normal [WALTZ::d_compress](../../include/waltz.hpp)
-API with default settings. Build the interop test against the CUDA library
-from this checkout:
+The CPU, CUDA and HIP APIs share the same archive format. For a standalone
+CPU/CUDA interchange check, build the test against the CUDA library from
+this checkout.
 
 ```bash
 cmake -S platform/cpu -B build-cpu-interop -DCMAKE_BUILD_TYPE=Release \

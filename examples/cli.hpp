@@ -40,7 +40,6 @@ struct Options {
     const char* input = nullptr;
     const char* archive = nullptr;
     const char* output = nullptr;
-    bool fp64 = false;
 };
 
 inline Options parse(int argc, char** argv) {
@@ -58,7 +57,7 @@ inline Options parse(int argc, char** argv) {
             usage();
             std::exit(EXIT_SUCCESS);
         } else if (flag == "-f" || flag == "-d") {
-            opt.fp64 = flag == "-d";
+            cfg.type = flag == "-d" ? WALTZ_F64 : WALTZ_F32;
         } else if (flag == "-i") {
             opt.input = next();
         } else if (flag == "-z") {
@@ -86,10 +85,10 @@ inline Options parse(int argc, char** argv) {
                 throw std::invalid_argument("Invalid error bound");
             if (mode == "REL" || mode == "rel") {
                 if (!bound) throw std::invalid_argument("REL must be positive");
-                cfg.errorBoundMode = WALTZ::EB_REL;
+                cfg.errorBoundMode = WALTZ_REL;
                 cfg.relErrorBound = bound;
             } else if (mode == "ABS" || mode == "abs") {
-                cfg.errorBoundMode = WALTZ::EB_ABS;
+                cfg.errorBoundMode = WALTZ_ABS;
                 cfg.absErrorBound = bound;
             } else {
                 throw std::invalid_argument("Expected -M REL or -M ABS");
@@ -99,10 +98,7 @@ inline Options parse(int argc, char** argv) {
             throw std::invalid_argument("Unknown option " + std::string(flag));
         }
     }
-    if (cfg.ndims != 2 && cfg.ndims != 3)
-        throw std::invalid_argument("Specify -2 nx ny or -3 nx ny nz, X fastest");
-    if (cfg.num > UINT32_MAX / 2U)
-        throw std::invalid_argument("Field exceeds WZP capacity");
+    cfg.validate();
     if (!opt.archive || (opt.input != nullptr) != has_bound || (!opt.input && !opt.output))
         throw std::invalid_argument("Use -i and -M with -z to compress, or -z and -o to decode");
     return opt;

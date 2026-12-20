@@ -1,6 +1,6 @@
 #pragma once
 #include <algorithm>
-#include "utils/Constant.hpp"
+#include "format/Constant.hpp"
 
 namespace WALTZ::constant {
 

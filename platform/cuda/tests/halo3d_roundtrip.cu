@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 #include "waltz.hpp"
-#include "utils/Blob.hpp"
+#include "format/Blob.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -18,7 +18,7 @@ template<class T> static void check_case(dim3 dims) {
     double lo=INFINITY,hi=-INFINITY;
     for(size_t j=0;j<n;++j){input[j]=T(100+3*std::sin(j*.071)+.7*std::cos(j*.019)+(j%113==0?10:0));lo=std::min(lo,double(input[j]));hi=std::max(hi,double(input[j]));}
     const double eps=(hi-lo)*1e-3;
-    WALTZ::Config cfg(dims.x,dims.y,dims.z);cfg.errorBoundMode=WALTZ::EB_ABS;cfg.absErrorBound=eps;
+    WALTZ::Config cfg(dims.x,dims.y,dims.z);cfg.errorBoundMode=WALTZ_ABS;cfg.absErrorBound=eps;
     cudaStream_t stream;ck(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
     T *src=nullptr,*dst=nullptr;char* archive=nullptr;
     ck(cudaMalloc(&src,bytes));ck(cudaMalloc(&dst,bytes));ck(cudaMalloc(&archive,WALTZ::compressed_buffer_capacity<T>(n)));

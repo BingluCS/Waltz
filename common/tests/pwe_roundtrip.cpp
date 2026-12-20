@@ -1,7 +1,7 @@
 // Public headers must compile before either GPU runtime is included.
 #include "waltz.hpp"
 #include "gpu_compat.cuh"
-#include "utils/Blob.hpp"
+#include "format/Blob.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -36,7 +36,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
     }
     const double bound = constant ? 0.01 : (high-low)*1e-3;
     WALTZ::Config config = plane ? WALTZ::Config(dims.x, dims.y) : WALTZ::Config(dims.x, dims.y, dims.z);
-    config.errorBoundMode = WALTZ::EB_ABS;
+    config.errorBoundMode = WALTZ_ABS;
     config.absErrorBound = bound;
     WALTZ::gpu::Stream stream;
     ck(WALTZ_GPU(StreamCreateWithFlags)(&stream,WALTZ_GPU(StreamNonBlocking)));

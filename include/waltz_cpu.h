@@ -1,16 +1,20 @@
 #ifndef WALTZ_CPU_H
 #define WALTZ_CPU_H
+#include "types.h"
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-typedef enum { WALTZ_CPU_F32=4, WALTZ_CPU_F64=8 } waltz_cpu_type;
+/* Legacy C names alias the shared enum without changing the C ABI. */
+typedef waltz_type waltz_cpu_type;
+#define WALTZ_CPU_F32 WALTZ_F32
+#define WALTZ_CPU_F64 WALTZ_F64
 typedef enum { WALTZ_CPU_AUTO=0, WALTZ_CPU_SCALAR=1, WALTZ_CPU_AVX2=2 } waltz_cpu_backend;
 typedef struct {
     /* X varies fastest. Set nz=1 for a native 2D plane, including singleton X/Y axes. */
     uint32_t nx, ny, nz;
-    waltz_cpu_type type;
+    waltz_type type;
     /* For REL, pass rel * (max - min). Zero requires a finite constant field
      * on encode and produces exactly 32 bytes. Decode ignores this member. */
     double absolute_error;

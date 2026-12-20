@@ -8,6 +8,7 @@ project(
 
 include(GNUInstallDirs)
 get_filename_component(WALTZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${WALTZ_ROOT}/cmake/WaltzHeaders.cmake")
 include(CMakePackageConfigHelpers)
 
 option(BUILD_SHARED_LIBS "Build Waltz as a shared library" ON)
@@ -28,11 +29,13 @@ endif()
 find_package(CUDAToolkit REQUIRED)
 
 add_library(waltz_shared src/waltz.cu src/lossless/wzp.cu)
+waltz_public_api(waltz_shared)
+add_library(Waltz::cuda ALIAS waltz_shared)
 add_library(Waltz::waltz ALIAS waltz_shared)
 
 set_target_properties(waltz_shared PROPERTIES OUTPUT_NAME waltz EXPORT_NAME waltz
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-target_compile_features(waltz_shared PUBLIC cxx_std_17 PRIVATE cuda_std_17)
+target_compile_features(waltz_shared PRIVATE cuda_std_17)
 target_compile_definitions(
     waltz_shared
     PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,Clang>:__STRICT_ANSI__>)
@@ -41,11 +44,7 @@ target_compile_options(
     PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>
             $<$<COMPILE_LANGUAGE:CUDA>:-O3>
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
-target_include_directories(
-    waltz_shared
-    PRIVATE include "${WALTZ_ROOT}/common/gpu"
-    PUBLIC $<BUILD_INTERFACE:${WALTZ_ROOT}/include>
-           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(waltz_shared PRIVATE include "${WALTZ_ROOT}/common/gpu")
 target_link_libraries(
     waltz_shared
     PUBLIC CUDA::cudart
@@ -72,7 +71,7 @@ if(WALTZ_BUILD_TESTS)
     function(waltz_cuda_regression name target source)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)
         add_executable(${target} "${source}")
-        target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common/gpu"
+        target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/gpu"
             "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/src")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
@@ -80,6 +79,7 @@ if(WALTZ_BUILD_TESTS)
         add_test(NAME ${name} COMMAND ${target})
         set_tests_properties(${name} PROPERTIES LABELS GPU RUN_SERIAL TRUE)
     endfunction()
+    waltz_cuda_regression(cuda_public_api cuda_public_device "${WALTZ_ROOT}/common/tests/public_device.cpp")
     waltz_cuda_regression(wzp_roundtrip wzp_single_kernel_test tests/wzp_single_kernel_test.cu)
     waltz_cuda_regression(wzp_fused_decode wzp_fused_decode_test tests/wzp_fused_decode_test.cu)
     set_tests_properties(wzp_roundtrip wzp_fused_decode PROPERTIES TIMEOUT 180)
@@ -96,8 +96,6 @@ install(
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY "${WALTZ_ROOT}/include/" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")
 
 configure_package_config_file(
     "${WALTZ_ROOT}/cmake/WaltzConfig.cmake.in"

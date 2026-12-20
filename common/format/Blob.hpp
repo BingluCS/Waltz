@@ -1,4 +1,5 @@
 #pragma once
+#include "types.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -36,13 +37,12 @@ struct WaltzBlobHeader {
     WALTZ_BLOB_HD constexpr bool use_dyadic() const { return flags & 1U; }
     WALTZ_BLOB_HD constexpr PweEncoding pwe_encoding() const { return repair_of(flags); }
 };
-inline constexpr size_t BlobSize = sizeof(WaltzBlobHeader);
 inline constexpr size_t BlobPweBytes = offsetof(WaltzBlobHeader, pwe_bytes);
 inline constexpr size_t BlobQuantum = offsetof(WaltzBlobHeader, q);
 inline constexpr size_t BlobWzpBytes = offsetof(WaltzBlobHeader, mag_comp_bytes);
 inline constexpr size_t BlobPweCount = offsetof(WaltzBlobHeader, n_pwe);
 inline constexpr size_t BlobQoutCount = offsetof(WaltzBlobHeader, n_qo);
-static_assert(BlobSize == 32 && BlobPweBytes == 4 && BlobQuantum == 8 &&
+static_assert(sizeof(WaltzBlobHeader) == BlobSize && BlobPweBytes == 4 && BlobQuantum == 8 &&
               BlobWzpBytes == 16 && BlobPweCount == 24 && BlobQoutCount == 28);
 #undef WALTZ_BLOB_HD
 

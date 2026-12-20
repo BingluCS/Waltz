@@ -1,6 +1,6 @@
 #pragma once
 #include "device.cuh"
-#include "utils/PackedPwe.hpp"
+#include "format/PackedPwe.hpp"
 
 namespace WALTZ::packed_pwe {
 // Fixed scratch slots let every group finish its bit packing independently.

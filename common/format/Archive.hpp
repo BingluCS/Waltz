@@ -1,4 +1,7 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 #include "Bitplanes.hpp"
 #include "Blob.hpp"
 #include "Constant.hpp"

@@ -1,15 +1,6 @@
 include_guard(GLOBAL)
 option(WALTZ_BUILD_EXAMPLES "Build one command-line program per enabled backend" ON)
 
-function(waltz_install_cli target)
-  if(APPLE)
-    set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
-  elseif(UNIX)
-    set_target_properties(${target} PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
-  endif()
-  install(TARGETS ${target} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-endfunction()
-
 # Call from the backend's subdirectory. CMake scopes the source LANGUAGE
 # property to that directory, so CUDA and HIP can compile the same file.
 function(waltz_add_cli backend tests)
@@ -28,7 +19,12 @@ function(waltz_add_cli backend tests)
   endif()
   set_target_properties(${target} PROPERTIES OUTPUT_NAME "waltz_${backend}"
                         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  waltz_install_cli(${target})
+  if(APPLE)
+    set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
+  elseif(UNIX)
+    set_target_properties(${target} PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+  endif()
+  install(TARGETS ${target} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
   if(tests)
     add_test(NAME ${backend}_cli COMMAND "${CMAKE_COMMAND}"

@@ -4,15 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
 namespace WALTZ {
-
-// Source-compatible spellings for existing device callers.
-using EB = waltz_error_mode;
-inline constexpr EB EB_ABS = WALTZ_ABS, EB_REL = WALTZ_REL;
 
 template<class T> constexpr waltz_type sample_type() {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,

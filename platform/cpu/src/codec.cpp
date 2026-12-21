@@ -3,8 +3,7 @@
 #include "backend.hpp"
 #include "transform.hpp"
 #include "wzp_cpu.hpp"
-#include "quantize_avx2.hpp"
-#include "morton_decode_avx2.hpp"
+#include "format/Layout.hpp"
 #include "repair_avx2.hpp"
 #include "format/Blob.hpp"
 #include "format/Constant.hpp"
@@ -124,45 +123,10 @@ size_t archive_capacity(uint32_t n, waltz_type type) {
     for (int i = 0; i < 3; ++i) z = add(z, align(mul(n, 4)));
     return z;
 }
-bool use_avx(const waltz_cpu_config &c) {
-    return c.backend != WALTZ_CPU_SCALAR && best_isa() != Isa::Scalar;
-}
 void disjoint(const void *a, size_t as, const void *b, size_t bs) {
     uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
     if (as > UINTPTR_MAX - x || bs > UINTPTR_MAX - y) fail("pointer range overflow");
     if (x < y + bs && y < x + as) fail("input and output must not overlap");
-}
-uint8_t levels(uint32_t n) {
-    uint8_t l = 0;
-    while (n > 8 && l < 5) {
-        n = n / 2 + n % 2;
-        ++l;
-    }
-    return l;
-}
-uint32_t zband(Shape d, uint8_t lz, bool dyadic) {
-    if (dyadic) return std::min(16U, (d.nz + ((1U << lz) - 1U)) >> lz);
-    if (d.nz < 4) return d.nz;
-    uint64_t blocks = uint64_t((d.nx + 15U) / 16) * ((d.ny + 15U) / 16);
-    uint64_t full = uint64_t(d.nx / 16) * (d.ny / 16);
-    return (blocks - full) * 32 >= blocks ? 4 : 2;
-}
-uint16_t morton(uint32_t x, uint32_t y, uint32_t z, uint32_t nx, uint32_t ny, uint32_t nz) {
-    uint32_t rank = 0;
-    while (nx > 1 || ny > 1 || nz > 1) {
-        uint32_t sx[2] = {nx - nx / 2, nx / 2}, sy[2] = {ny - ny / 2, ny / 2}, sz[2] = {nz - nz / 2, nz / 2};
-        unsigned cx = x >= sx[0], cy = y >= sy[0], cz = z >= sz[0];
-        if (cz) rank += sz[0] * nx * ny;
-        if (cy) rank += sz[cz] * sy[0] * nx;
-        if (cx) rank += sz[cz] * sy[cy] * sx[0];
-        if (cx) x -= sx[0];
-        if (cy) y -= sy[0];
-        if (cz) z -= sz[0];
-        nx = sx[cx];
-        ny = sy[cy];
-        nz = sz[cz];
-    }
-    return uint16_t(rank);
 }
 void ranks(waltz_cpu_workspace &w, Shape d, uint32_t bz) {
     if (w.nx == d.nx && w.ny == d.ny && w.nz == d.nz && w.bz == bz) return;
@@ -171,7 +135,7 @@ void ranks(waltz_cpu_workspace &w, Shape d, uint32_t bz) {
         for (uint32_t z = 0; z < nz; ++z)
             for (uint32_t y = 0; y < ny; ++y)
                 for (uint32_t x = 0; x < nx; ++x)
-                    w.rank[s * 8192 + (z * ny + y) * nx + x] = morton(x, y, z, nx, ny, nz);
+                    w.rank[s * 8192 + (z * ny + y) * nx + x] = morton_rank(x, y, z, nx, ny, nz);
     }
     w.nx = d.nx;
     w.ny = d.ny;
@@ -193,38 +157,6 @@ template <class F> void traverse(waltz_cpu_workspace &w, Shape d, uint32_t bz, F
                         for (uint32_t x = 0; x < nx; ++x)
                             fn((z0 + z) * plane + size_t(y0 + y) * d.nx + x0 + x,
                                base + r[(z * ny + y) * nx + x]);
-                base += size_t(nx) * ny * nz;
-            }
-}
-template <class T>
-void inverse_reorder(waltz_cpu_workspace &w, Shape d, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
-                     T *output, T q, bool avx) {
-    ranks(w, d, bz);
-    size_t base = 0, plane = size_t(d.nx) * d.ny;
-    for (uint32_t z0 = 0; z0 < d.nz; z0 += bz)
-        for (uint32_t y0 = 0; y0 < d.ny; y0 += 16)
-            for (uint32_t x0 = 0; x0 < d.nx; x0 += 16) {
-                const uint32_t nx = std::min(16U, d.nx - x0), ny = std::min(16U, d.ny - y0),
-                               nz = std::min(bz, d.nz - z0);
-                const unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
-                const uint16_t *r = w.rank + s * 8192;
-                T *tile = output + size_t(z0) * plane + size_t(y0) * d.nx + x0;
-                bool done = false;
-                if (avx) {
-                    if constexpr (sizeof(T) == 4)
-                        done = morton_decode_f32(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
-                    else
-                        done = morton_decode_f64(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
-                }
-                if (!done)
-                    for (uint32_t z = 0; z < nz; ++z)
-                        for (uint32_t y = 0; y < ny; ++y)
-                            for (uint32_t x = 0; x < nx; ++x) {
-                                const size_t packed = base + r[(z * ny + y) * nx + x];
-                                T v = T(mag[packed]) * q;
-                                tile[size_t(z) * plane + size_t(y) * d.nx + x] =
-                                    (sign[packed / 32] >> (packed % 32) & 1U) ? -v : v;
-                            }
                 base += size_t(nx) * ny * nz;
             }
 }
@@ -260,17 +192,17 @@ template <class T> Buffers<T> buffers(waltz_cpu_workspace &w, uint32_t n, Shape 
             static_cast<uint8_t *>(starts[8])};
 }
 template <class T>
-void transform(T *data, T *tmp, Shape s, uint8_t lx, uint8_t lz, bool dyadic, bool avx, bool inverse) {
+void scalar_transform(T *data, T *tmp, Shape s, uint8_t lx, uint8_t lz, bool dyadic, bool inverse) {
     if constexpr (sizeof(T) == 4) {
         if (inverse)
-            waltz_cpu::inverse_f32(data, tmp, s, lx, lz, dyadic, avx);
+            waltz_cpu::inverse_f32(data, tmp, s, lx, lz, dyadic, false);
         else
-            waltz_cpu::forward_f32(data, tmp, s, lx, lz, dyadic, avx);
+            waltz_cpu::forward_f32(data, tmp, s, lx, lz, dyadic, false);
     } else {
         if (inverse)
-            waltz_cpu::inverse_f64(data, tmp, s, lx, lz, dyadic, avx);
+            waltz_cpu::inverse_f64(data, tmp, s, lx, lz, dyadic, false);
         else
-            waltz_cpu::forward_f64(data, tmp, s, lx, lz, dyadic, avx);
+            waltz_cpu::forward_f64(data, tmp, s, lx, lz, dyadic, false);
     }
 }
 void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
@@ -305,10 +237,7 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
     }
     Shape s{c.nx, c.ny, c.nz};
     auto b = buffers<T>(w, n, s);
-    bool avx = use_avx(c);
-    uint8_t lx = levels(std::min(c.nx, c.ny)), lz = levels(c.nz);
-    bool dyadic = lx == lz;
-    uint32_t bz = zband(s, lz, dyadic);
+    const auto [lx, lz, dyadic, bz] = transform_layout(c.nx, c.ny, c.nz);
     double quantum = 1.5 * c.absolute_error;
     T q = T(quantum), inv = T(1.0 / quantum);
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
@@ -322,7 +251,7 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
         for (uint32_t i = 0; i < n; ++i)
             if (!std::isfinite(input[i])) fail("nonfinite input is unsupported");
         std::memcpy(b.data, input, size_t(n) * sizeof(T));
-        transform(b.data, b.scratch, s, lx, lz, dyadic, avx, false);
+        scalar_transform(b.data, b.scratch, s, lx, lz, dyadic, false);
         std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
         traverse(w, s, bz, [&](size_t at, size_t packed) {
             bool negative;
@@ -369,7 +298,7 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
             }
     }
     if (!backend.forward) {
-        transform(b.data, b.scratch, s, lx, lz, dyadic, false, true);
+        scalar_transform(b.data, b.scratch, s, lx, lz, dyadic, true);
         const T threshold = T(c.absolute_error);
         for (uint32_t i = 0; i < n; ++i) {
             const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
@@ -386,7 +315,7 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
     // Match the existing GPU's finite auxiliary-buffer domain explicitly.
     if (nq > (1U << 20) || np > (1U << 22)) fail("portable GPU side-channel capacity exceeded");
     if (cap < BlobSize) fail("archive capacity too small");
-    size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize, avx);
+    size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize, backend.forward != nullptr);
     const double repair_step = c.absolute_error * 1.875;
     const size_t raw = mul(np, sizeof(T)), native = align(mul(np, 4)) + align(raw);
     const size_t candidate = np > 1 && std::isfinite(repair_step)
@@ -456,10 +385,8 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
     if (size < BlobSize || !WaltzBlobHeader::valid_flags(in[0]) || WaltzBlobHeader::width(in[0]) != sizeof(T))
         fail("invalid Waltz archive header");
     const bool compact = WaltzBlobHeader::repair_of(in[0]) == PweEncoding::Packed;
-    uint8_t lx = in[1], lz = in[2], bz = in[3];
-    bool dyadic = in[0] & 1;
-    if (lx != levels(std::min(c.nx, c.ny)) || lz != levels(c.nz) || dyadic != (lx == lz) ||
-        bz != zband({c.nx, c.ny, c.nz}, lz, dyadic))
+    const auto [lx, lz, dyadic, bz] = transform_layout(c.nx, c.ny, c.nz);
+    if (lx != in[1] || lz != in[2] || dyadic != bool(in[0] & 1) || bz != in[3])
         fail("archive metadata does not match the shape");
     double quantum = read_real<double>(in + BlobQuantum);
     T q = T(quantum);
@@ -477,14 +404,17 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
         fail("invalid compact correction section");
     Shape s{c.nx, c.ny, c.nz};
     auto b = buffers<T>(w, n, s);
-    const bool avx = use_avx(c);
-    wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, avx);
     const auto backend = select_backend<T>(c.backend);
+    wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, backend.restore != nullptr);
     if (backend.restore) {
         ranks(w, s, bz);
         backend.restore(w, b, s, bz, q);
-    } else
-        inverse_reorder(w, s, bz, b.mag, b.sign, b.data, q, false);
+    } else {
+        traverse(w, s, bz, [&](size_t at, size_t packed) {
+            const T value = T(b.mag[packed]) * q;
+            b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
+        });
+    }
     validate_indices(in + qo, nq, n, b.seen);
     for (uint32_t i = 0; i < nq; ++i) {
         uint32_t idx = rd32(in + qo + size_t(i) * 4), v = rd32(in + qv + size_t(i) * 4);
@@ -517,12 +447,12 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
         backend.inverse(b, s, lx, lz, dyadic, dst);
         b.data = dst;
     } else
-        transform(b.data, b.scratch, s, lx, lz, dyadic, false, true);
+        scalar_transform(b.data, b.scratch, s, lx, lz, dyadic, true);
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
     // The direct path proved bounded synthesis and at most one bounded
     // correction per output. Only unproven reconstructions need a scan.
     if (direct) return;
-    if (avx) {
+    if (backend.inverse) {
         bool finite;
         if constexpr (sizeof(T) == 4)
             finite = finite_f32(b.data, n);

@@ -36,13 +36,13 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | Directory | Contents |
 | --- | --- |
 | [include](include/) | Public C++ and C APIs, sample types, configuration, quality analysis, timing and file I/O |
-| [common/format](common/format/) | Shared archive layout, validation, bitplanes and repair records |
-| [common/gpu](common/gpu/) | Private CUDA/HIP code for quantization, Morton order, bitplanes, repairs and runtime calls |
+| [common/format](common/format/) | Shared transform layout, Morton ranks, archive validation, bitplanes and repair records |
+| [common/gpu](common/gpu/) | Shared CUDA/HIP codec, workspace, archive assembly, quantization, bitplanes and repairs |
 | [common/tests](common/tests/) | Public API, analysis, GPU regression and interchange tests |
 | [docs](docs/) | Bitplane stream specification |
-| [platform/cuda](platform/cuda/) | CUDA transforms, CUDA codec, tests and diagnostic tool |
-| [platform/hip](platform/hip/) | HIP transforms, wave64 execution, HIP codec and tests |
-| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, optional legacy CLI and tests |
+| [platform/cuda](platform/cuda/) | CUDA scheduling, transforms, lossless kernels, tests and diagnostic tool |
+| [platform/hip](platform/hip/) | HIP scheduling, wave64 transforms, lossless kernels and tests |
+| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, and tests |
 | [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
 | [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |
 

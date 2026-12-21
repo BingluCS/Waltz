@@ -54,7 +54,8 @@ waltz_add_cli(cuda "${WALTZ_BUILD_TESTS}")
 
 if(WALTZ_BUILD_TOOLS)
     add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)
-    target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests")
+    target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common"
+        "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests")
     target_link_libraries(wzp_gpu_bench PRIVATE Waltz::waltz)
 endif()
 

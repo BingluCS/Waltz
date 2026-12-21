@@ -1,6 +1,8 @@
 #pragma once
 
-#include "gpu_compat.cuh"
+#include "codec.cuh"
+#include "extrema.cuh"
+#include <memory>
 #include "waltz.hpp"
 #include <limits>
 #include <vector>
@@ -12,11 +14,9 @@ namespace WALTZ {
 // metadata and section alignment. Compact PWE is selected only when smaller
 // than native PWE (including its header/directory), so it needs no extra capacity.
 template <typename T> size_t compressed_buffer_capacity(uint64_t num) {
-    constexpr uint64_t pwe_cap = uint64_t{1} << 22U;
-    constexpr uint64_t qout_cap = uint64_t{1} << 20U;
     constexpr uint64_t safety_bytes = uint64_t{1} << 20U;
-    const uint64_t pwe_count = num < pwe_cap ? num : pwe_cap;
-    const uint64_t qout_count = num < qout_cap ? num : qout_cap;
+    const uint64_t pwe_count = num < max_pwe_count ? num : max_pwe_count;
+    const uint64_t qout_count = num < max_quant_outliers ? num : max_quant_outliers;
     const uint64_t side_bytes = pwe_count * (sizeof(uint32_t) + sizeof(T)) +
                                 qout_count * (sizeof(uint32_t) + sizeof(int32_t)) + safety_bytes;
     const uint64_t max_bytes = std::numeric_limits<size_t>::max();
@@ -24,6 +24,55 @@ template <typename T> size_t compressed_buffer_capacity(uint64_t num) {
         throw std::overflow_error("Waltz compressed buffer capacity exceeds size_t");
     return static_cast<size_t>(num * sizeof(T) + side_bytes);
 }
+
+// GPU extrema scan used by callers to resolve REL before entering d_compress.
+template <typename T>
+void d_extrema(T* d_data, uint64_t n, double& out_min, double& out_max, void* stream) {
+    T ext[2] = {T(0), T(0)};
+    waltz::extrema_scan<T>(d_data, n, ext, reinterpret_cast<gpu::Stream>(stream));
+    out_min = static_cast<double>(ext[0]);
+    out_max = static_cast<double>(ext[1]);
+}
+template void d_extrema<float>(float*, uint64_t, double&, double&, void*);
+template void d_extrema<double>(double*, uint64_t, double&, double&, void*);
+
+template <typename T>
+static void check_plane(const Config& config) {
+    if (config.ndims != 2 || config.dimz != 1 || !config.dimx || !config.dimy ||
+        config.dimx > UINT32_MAX / sizeof(T) / config.dimy ||
+        config.num != config.dimx * config.dimy)
+        throw std::invalid_argument("Waltz: invalid native 2D shape");
+}
+
+template <typename T, int NDIMS>
+size_t d_WALTZ_compress(T* input, char* archive, const Config& config, const char*, void* stream) {
+    static_assert(NDIMS == 2 || NDIMS == 3);
+    if constexpr (NDIMS == 2) check_plane<T>(config);
+    return compress_impl(input, archive, config, stream);
+}
+
+template <typename T, int NDIMS>
+size_t d_WALTZ_decompress(char* archive, T* output, const Config& config, const char* path, void* stream) {
+    static_assert(NDIMS == 2 || NDIMS == 3);
+    if constexpr (NDIMS == 2) check_plane<T>(config);
+    const size_t bytes = decompress_impl(archive, output, config, stream);
+    if (path) { // Optional dump applies to constant and transformed fields alike.
+        std::unique_ptr<T[]> host(new T[config.num]);
+        gpu::check(WALTZ_GPU(Memcpy)(host.get(), output, bytes, WALTZ_GPU(MemcpyDeviceToHost)));
+        WALTZ::writefile(path, host.get(), config.num);
+    }
+    return bytes;
+}
+
+template size_t d_WALTZ_compress<float, 2>(float*, char*, const Config&, const char*, void*);
+template size_t d_WALTZ_compress<double, 2>(double*, char*, const Config&, const char*, void*);
+template size_t d_WALTZ_decompress<float, 2>(char*, float*, const Config&, const char*, void*);
+template size_t d_WALTZ_decompress<double, 2>(char*, double*, const Config&, const char*, void*);
+
+template size_t d_WALTZ_compress<float, 3>(float*, char*, const Config&, const char*, void*);
+template size_t d_WALTZ_compress<double, 3>(double*, char*, const Config&, const char*, void*);
+template size_t d_WALTZ_decompress<float, 3>(char*, float*, const Config&, const char*, void*);
+template size_t d_WALTZ_decompress<double, 3>(char*, double*, const Config&, const char*, void*);
 
 template<class T>
 size_t d_compress(const Config& config, T* input, char* archive, const char* path, void* stream) {

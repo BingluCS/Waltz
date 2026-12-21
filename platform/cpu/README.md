@@ -3,8 +3,8 @@
 The CPU library supports the [shared C++ API](../../README.md#library-api)
 and a [C99 API](#c99-api) with explicit workspace management.
 CPU builds work independently of the CUDA and HIP toolchains.
-The implementation lives in `src/`, tests in `tests/`, and the optional
-legacy CLI in `tools/`. The default CLI uses [the shared driver](../../examples/waltz.cpp).
+The implementation lives in `src/`, tests in `tests/`, and the CLI uses
+[the shared driver](../../examples/waltz.cpp).
 Run from the repository root.
 
 ```bash
@@ -25,9 +25,8 @@ to ABS once. Pass the returned configuration to subsequent calls.
 
 ## C99 API
 
-Include [waltz_cpu.h](../../include/waltz_cpu.h). The C ABI is unchanged.
-`waltz_cpu_type` aliases the shared `waltz_type`. Existing `WALTZ_CPU_F32` and
-`WALTZ_CPU_F64` names remain aliases for `FP32` and `FP64`.
+Include [waltz_cpu.h](../../include/waltz_cpu.h). Set `waltz_cpu_config.type`
+to `FP32` or `FP64` from the shared [waltz_type](../../include/types.h) enum.
 
 Set `nz = 1` for a 2D field and supply a resolved `absolute_error` when
 encoding. For REL use `fraction * (maximum - minimum)`. A zero tolerance
@@ -48,15 +47,6 @@ for API wall time. Stage timings are GPU-only.
 build-cpu/waltz_cpu -f -i plane.f32 -z plane.waltz -2 3600 1800 -M REL 1e-3
 build-cpu/waltz_cpu -f -z plane.waltz -o restored.f32 -2 3600 1800
 build-cpu/waltz_cpu -d -i input.f64 -z field.waltz -3 72 70 25 -M ABS 0.001
-```
-
-To retain positional arguments, explicit `auto`, `scalar` or `avx2` selection,
-and exclusive file creation, enable `-DWALTZ_CPU_BUILD_LEGACY_CLI=ON`
-(default OFF). The separate C API tool `waltz_cpu_cli` refuses to overwrite
-an existing output.
-
-```bash
-build-cpu/waltz_cpu_cli c f32 72 70 25 0.001 input.f32 legacy.waltz auto
 ```
 
 ## Runtime dispatch

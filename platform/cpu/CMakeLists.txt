@@ -54,12 +54,6 @@ if(WALTZ_CPU_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
 endif()
 
 waltz_add_cli(cpu "${WALTZ_CPU_BUILD_TESTS}")
-option(WALTZ_CPU_BUILD_LEGACY_CLI "Build the positional C API tool waltz_cpu_cli" OFF)
-if(WALTZ_CPU_BUILD_LEGACY_CLI)
-  add_executable(waltz_cpu_cli tools/waltz_cpu_cli.cpp)
-  target_link_libraries(waltz_cpu_cli PRIVATE waltz_cpu)
-  waltz_install_cli(waltz_cpu_cli)
-endif()
 target_include_directories(waltz_cpu PRIVATE src)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(waltz_cpu PRIVATE -O3 -ffp-contract=off -fno-fast-math -frounding-math)

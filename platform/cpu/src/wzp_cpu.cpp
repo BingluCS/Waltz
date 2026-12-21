@@ -1,6 +1,7 @@
 #include "wzp_cpu.hpp"
 #include "runtime.hpp"
 #include "format/Bitplanes.hpp"
+#include "format/Layout.hpp"
 #define WALTZ_VECTOR 0
 #define WALTZ_LL scalar_planes
 #include "bitplanes.hpp"
@@ -15,8 +16,7 @@ bool decode(const uint8_t *, uint32_t, uint16_t *, uint32_t *);
 
 size_t wzp_max_bytes(uint32_t n) {
     if (n > UINT32_MAX / 2) throw std::runtime_error("WZP element count overflow");
-    return size_t(n) * 2 + (size_t(n) + 7) / 8 + 3 * ((size_t(n) + 8191) / 8192) +
-           6 * ((size_t(n) + 131071) / 131072);
+    return WALTZ::lossless::wzp_maxsize(n);
 }
 size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out, size_t cap, bool vector) {
     if (!n) return 0;

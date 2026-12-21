@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "gpu_compat.cuh"
+#include "format/Layout.hpp"
 
 namespace WALTZ {
 
@@ -56,7 +57,6 @@ void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n,
 // Finish host readback before another operation reuses the events.
 size_t finish_encode(double* ms = nullptr);
 #endif
-size_t wzp_maxsize(uint32_t n);
 
 // Decode magnitudes and signs directly into dequantized coefficients.
 // A non-null ms waits for completion. Otherwise the caller orders consumers.

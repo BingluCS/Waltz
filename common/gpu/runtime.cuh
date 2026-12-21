@@ -3,18 +3,27 @@
 
 #if defined(__HIPCC__)
 #define WALTZ_HIP 1
+#define WALTZ_GPU_API(name) Waltz_hip_##name
 #include <hip/hip_runtime.h>
 #define WALTZ_GPU(name) hip##name
 #else
 #define WALTZ_HIP 0
+#define WALTZ_GPU_API(name) Waltz_cuda_##name
 #include <cuda_runtime.h>
 #define WALTZ_GPU(name) cuda##name
 #endif
+
+struct WaltzConfig;
 
 namespace WALTZ::gpu {
 using Stream = WALTZ_GPU(Stream_t);
 using Event = WALTZ_GPU(Event_t);
 using Error = WALTZ_GPU(Error_t);
+
+// The CLI and the device API both have a validated host copy at this point.
+template<class T>
+size_t decompress(const WaltzConfig& config, const void* host_archive,
+                  const char* d_comp_data, T* d_decomp_data, Stream stream);
 
 inline void check(Error status) {
     if (status != WALTZ_GPU(Success))

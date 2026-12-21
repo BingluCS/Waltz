@@ -35,7 +35,8 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 
 | Directory | Contents |
 | --- | --- |
-| [include](include/) | Public C++ and C APIs, sample types, configuration, quality analysis, timing and file I/O |
+| [include](include/) | Shared C and C++ API, sample types, configuration, quality analysis, timing and file I/O |
+| [common/api.hpp](common/api.hpp) | Per-thread diagnostics and error-bound conversion shared by all three backends |
 | [common/format](common/format/) | Shared transform layout, Morton ranks, archive validation, bitplanes and repair records |
 | [common/gpu](common/gpu/) | Shared CUDA/HIP codec, workspace, archive assembly, quantization, bitplanes and repairs |
 | [common/tests](common/tests/) | Public API, analysis, GPU regression and interchange tests |
@@ -225,39 +226,49 @@ CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
 
 ## Library API
 
-Include [waltz.hpp](include/waltz.hpp) in C++17. The three backends share
-[Config](include/Config.hpp) and the [type and error mode enums](include/types.h).
+C99 and C++17 callers include [waltz.h](include/waltz.h) and use the same
+[WaltzConfig](include/Config.h) and functions. Link only the backends you use.
 
-| Namespace | Library | Buffers | Final argument to `compress` |
+| Function prefix | Library | Data buffers | Stream argument |
 | --- | --- | --- | --- |
-| `WALTZ::cpu` | `waltz_cpu` | Host | Archive capacity in bytes |
-| `WALTZ::cuda` | `waltz` | CUDA device | Optional CUDA stream |
-| `WALTZ::hip` | `waltz_hip` | HIP device | Optional HIP stream |
+| `Waltz_cpu_` | `waltz_cpu` | Host | None |
+| `Waltz_cuda_` | `waltz` | CUDA device | CUDA stream or `NULL` |
+| `Waltz_hip_` | `waltz_hip` | HIP device | HIP stream or `NULL` |
 
-The caller owns all buffers. The C++ functions return byte counts and
-throw exceptions on failure. Pass the actual output buffer capacity to the CPU encoder.
+Compression and decompression return bytes written. Zero indicates failure
+for both operations and for size queries. Range queries return `-1.0` on error.
+Read the backend's `last_error()` on the same thread before its next operation.
+All buffers belong to the caller. Inputs and outputs must be disjoint.
+The caller must match the buffer element type to `cfg.type`.
+
+This API replaces the previous C++ backend namespaces and CPU-only C API.
+Recompile callers with the new header. Existing archive bytes are unaffected.
 
 ### Host round trip and quality analysis
 
 ```cpp
-#include <waltz.hpp>
+#include <waltz.h>
+#include <stdexcept>
 #include <vector>
 
 WALTZ::Analysis round_trip(const float* input, unsigned nx, unsigned ny) {
-    WALTZ::Config cfg(nx, ny);
+    WaltzConfig cfg(nx, ny);
     cfg.type = FP32;
     cfg.errorBoundMode = WALTZ_REL;
     cfg.relErrorBound = 1e-3;
 
-    std::vector<char> archive(WALTZ::cpu::compressed_buffer_capacity(cfg));
+    const size_t cap = Waltz_cpu_compressed_buffer_capacity(&cfg);
+    if (!cap) throw std::runtime_error(Waltz_cpu_last_error());
+    std::vector<char> archive(cap);
     std::vector<float> output(cfg.num);
-    const auto used = WALTZ::cpu::compress(cfg, input, archive.data(), archive.size());
-    WALTZ::cpu::decompress(cfg, archive.data(), used, output.data());
+    const size_t used = Waltz_cpu_compress(&cfg, input, archive.data(), cap);
+    if (!used || !Waltz_cpu_decompress(&cfg, archive.data(), used, output.data(), cfg.bytes()))
+        throw std::runtime_error(Waltz_cpu_last_error());
     return WALTZ::analyze(input, output.data(), cfg.num, used);
 }
 ```
 
-Use `Config(nx, ny, nz)` for 3D. X varies fastest. The constructor records
+Use `WaltzConfig(nx, ny, nz)` for 3D. X varies fastest. The constructor records
 the declared rank in `ndims` and the sample count in `num`. Set `type` to
 `FP32` for `float` or `FP64` for `double`. Before allocating from
 `cfg.bytes()`, call `cfg.validateShape()` or use a backend capacity function
@@ -269,18 +280,28 @@ double precision. A constant field gives a zero bound. For repeated compression
 of an unchanged field, you can call the backend's `value_range` once, set
 `cfg.absErrorBound = cfg.relErrorBound * range`, and switch to `WALTZ_ABS`.
 
+In C99 initialize the same fields explicitly. For a 2D array, set
+`dimz = 1` and `ndims = 2`. The [C test](common/tests/c_api.c) shows a
+complete round trip.
+
+```c
+WaltzConfig cfg = {
+    .dimx = nx, .dimy = ny, .dimz = 1, .ndims = 2, .num = (uint64_t)nx * ny,
+    .type = FP32, .errorBoundMode = WALTZ_REL, .relErrorBound = 1e-3
+};
+```
+
 Use the default floating-point environment on all calling and worker threads
 for compression and decompression (round to nearest, ties to even, with
 gradual underflow). Waltz leaves these settings to the caller. Nondefault
 rounding or flushing subnormals to zero can change archive bytes and
 reconstructed values.
 
-To compute just the range, call `WALTZ::cpu::value_range(input, n)`,
-`WALTZ::cuda::value_range(device_input, n, stream)` or
-`WALTZ::hip::value_range(device_input, n, stream)`. These functions take a
-nonempty array of finite samples and return `max - min` as a host `double`.
-No configuration is required. The CPU selects AVX-512, AVX2 or scalar code
-at runtime. The optional GPU stream is synchronized before return.
+For the range of a nonempty finite array call
+`Waltz_cpu_value_range(input, n, FP32)` or pass a device pointer and stream
+to `Waltz_cuda_value_range(d_input, n, FP32, stream)` or its HIP equivalent.
+Here `n` counts elements. GPU range queries synchronize the stream and return
+the range as a host `double`.
 
 [analyze](include/Analysis.hpp) accepts finite host arrays and returns
 extrema, range, maximum absolute error and its first index, range-normalized
@@ -290,29 +311,28 @@ metrics. Exact reconstruction of a nonconstant field gives infinite PSNR.
 
 ### Device buffers and archive validation
 
-Use `WALTZ::cuda` or `WALTZ::hip` with the same configuration and device
-pointers. Allocate a separate, 8-byte-aligned archive with at least
-`compressed_buffer_capacity(cfg)` bytes from the chosen namespace.
-This example uses allocated FP64 CUDA buffers and a stream.
+This example assumes FP64 CUDA buffers, with a separate 8-byte-aligned
+archive allocated using the capacity returned for this configuration.
+For HIP, replace the `Waltz_cuda_` prefix with `Waltz_hip_`.
 
 ```cpp
-WALTZ::Config cfg(nx, ny, nz);
+WaltzConfig cfg(nx, ny, nz);
 cfg.type = FP64;
-cfg.errorBoundMode = WALTZ_ABS;
 cfg.absErrorBound = 1e-6;
-const auto used = WALTZ::cuda::compress(cfg, d_input, d_archive, stream);
-WALTZ::cuda::decompress(cfg, d_archive, used, d_output, stream);
+const size_t cap = Waltz_cuda_compressed_buffer_capacity(&cfg);
+if (!cap) throw std::runtime_error(Waltz_cuda_last_error());
+// Allocate d_archive with at least cap bytes before calling compress.
+const size_t used = Waltz_cuda_compress(&cfg, d_input, d_archive, cap, stream);
+if (!used || !Waltz_cuda_decompress(&cfg, d_archive, used, d_output, cfg.bytes(), stream))
+    throw std::runtime_error(Waltz_cuda_last_error());
 ```
 
-Pass the exact archive length returned by `compress` to `decompress`,
-which returns the decoded byte count. All readers need the original shape
-and sample type. Each named GPU decoder copies the archive
-to host memory for structural validation before decoding. A stream of
-`nullptr` selects the default stream. The format has no checksum.
-
-Use `archive_size_limit(cfg)` in the selected namespace to check file size
-before allocating a buffer. The GPU CLIs validate the archive on the host
-before upload. The [CPU C99 API](platform/cpu/README.md#c99-api) takes an absolute tolerance.
+Supply the original shape, sample type, exact compressed length and actual
+output capacity in bytes. The reader ignores the encoder tolerance. Use
+`Waltz_cuda_archive_size_limit(&cfg)` or the corresponding CPU or HIP function
+to bound file size before allocating. GPU decoders copy the archive to host
+memory for structural validation. The GPU CLIs validate once before upload.
+The format has no checksum.
 
 ## Licensing
 

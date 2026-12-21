@@ -1,6 +1,6 @@
 #pragma once
 
-#include "waltz.hpp"
+#include "waltz.h"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -31,35 +31,24 @@ void check_value_range(Range range) {
         x[i] = T(9);
         if (range(x, 65) != 9.0) throw std::runtime_error("Missed interior maximum");
         x[i] = std::numeric_limits<T>::quiet_NaN();
-        bool rejected = false;
-        try { range(x, 65); }
-        catch (const std::invalid_argument&) { rejected = true; }
-        if (!rejected) throw std::runtime_error("Accepted NaN in value_range");
+        if (range(x, 65) != -1.0) throw std::runtime_error("Accepted NaN in value_range");
         x[i] = T(1);
     }
 }
 
 template<class T, class Compress>
 void check_relative_bounds(Compress compress) {
-    WALTZ::Config c(2, 1);
+    WaltzConfig c(2, 1);
     c.type = WALTZ::sample_type<T>();
     c.errorBoundMode = WALTZ_REL;
     const T invalid[] = {T(0), std::numeric_limits<T>::infinity()};
     c.relErrorBound = 1.0;
-    bool rejected = false;
-    try {
-        compress(c, invalid);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    if (!rejected) throw std::runtime_error("Accepted infinite input");
+    if (compress(c, invalid) != 0) throw std::runtime_error("Accepted infinite input");
 
     for (double rel : {std::numeric_limits<double>::max(), std::numeric_limits<double>::denorm_min()}) {
-        try {
-            c.relErrorBound = rel;
-            const T data[] = {T(0), rel > 1 ? T(2) : T(0.25)};
-            compress(c, data);
+        c.relErrorBound = rel;
+        const T data[] = {T(0), rel > 1 ? T(2) : T(0.25)};
+        if (compress(c, data) != 0)
             throw std::runtime_error("Accepted overflow or underflow in REL conversion");
-        } catch (const std::range_error&) {}
     }
 }

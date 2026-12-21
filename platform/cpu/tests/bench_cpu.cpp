@@ -1,4 +1,4 @@
-#include "waltz_cpu.h"
+#include "waltz.h"
 #include "format/Blob.hpp"
 
 #include <chrono>
@@ -45,24 +45,24 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void api_result(int result, const char* operation) {
-    if (result) {
-        std::fprintf(stderr, "%s: %s\n", operation, waltz_cpu_last_error());
+void api_result(size_t result, const char* operation) {
+    if (!result) {
+        std::fprintf(stderr, "%s: %s\n", operation, Waltz_cpu_last_error());
         throw std::runtime_error("codec API failed");
     }
 }
 
 template<class T>
-void fill(T* data, const waltz_cpu_config& config) {
+void fill(T* data, const WaltzConfig& config) {
     std::uint32_t rng = 0x7193ae21U;
-    for (std::uint32_t z = 0; z < config.nz; ++z)
-        for (std::uint32_t y = 0; y < config.ny; ++y)
-            for (std::uint32_t x = 0; x < config.nx; ++x) {
+    for (std::uint32_t z = 0; z < config.dimz; ++z)
+        for (std::uint32_t y = 0; y < config.dimy; ++y)
+            for (std::uint32_t x = 0; x < config.dimx; ++x) {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                 const double noise = (double(rng & 65535U) / 65536.0 - 0.5) * 0.002;
                 const double value = std::sin(0.071 * x) + 0.7 * std::cos(0.053 * y)
                                    + 0.4 * std::sin(0.117 * z) + 0.002 * x - 0.001 * y + noise;
-                data[(std::size_t(z) * config.ny + y) * config.nx + x] = static_cast<T>(value);
+                data[(std::size_t(z) * config.dimy + y) * config.dimx + x] = static_cast<T>(value);
             }
 }
 
@@ -93,10 +93,12 @@ Quality quality(const T* input, const T* output, std::size_t n) {
 
 template<class T>
 void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic) {
-    waltz_cpu_config config{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64,
-                            absolute_error, WALTZ_CPU_SCALAR};
+    WaltzConfig config(nx, ny, nz);
+    config.type = WALTZ::sample_type<T>();
+    config.absErrorBound = absolute_error;
+    config.backend = WALTZ_CPU_SCALAR;
     const std::size_t count = std::size_t(nx) * ny * nz, bytes = count * sizeof(T);
-    const std::size_t capacity = waltz_cpu_max_compressed_bytes(&config);
+    const std::size_t capacity = Waltz_cpu_compressed_buffer_capacity(&config);
     require(capacity >= 40, "invalid maximum archive capacity");
     Buffer input(bytes), saved_input(bytes), output(bytes), scalar_output(bytes);
     Buffer archive(capacity), scalar_archive(capacity);
@@ -105,24 +107,23 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
     std::size_t scalar_bytes = 0;
     const waltz_cpu_backend backends[] = {WALTZ_CPU_SCALAR, WALTZ_CPU_AVX2};
     for (waltz_cpu_backend backend : backends) {
-        if (backend == WALTZ_CPU_AVX2 && !waltz_cpu_has_avx2()) continue;
+        if (backend == WALTZ_CPU_AVX2 && !Waltz_cpu_has_avx2()) continue;
         config.backend = backend;
         double compress_seconds = 0, decompress_seconds = 0;
         std::size_t archive_bytes = 0;
         Quality result{};
         for (unsigned run = 0; run <= repeats; ++run) {
             const auto begin_compress = Clock::now();
-            const int compressed = waltz_cpu_compress(&config, input.data,
-                                                      archive.data, capacity, &archive_bytes);
+            archive_bytes = Waltz_cpu_compress(&config, input.data, archive.data, capacity);
             const auto end_compress = Clock::now();
-            api_result(compressed, "compress");
+            api_result(archive_bytes, "compress");
             require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
             WALTZ::WaltzBlobHeader header{};
             std::memcpy(&header, archive.data, sizeof(header));
             require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
                     "unexpected transform schedule");
             const auto begin_decompress = Clock::now();
-            const int decompressed = waltz_cpu_decompress(&config, archive.data,
+            const size_t decompressed = Waltz_cpu_decompress(&config, archive.data,
                                                           archive_bytes, output.data, bytes);
             const auto end_decompress = Clock::now();
             api_result(decompressed, "decompress");
@@ -161,7 +162,7 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
 int main(int argc,char** argv) {
     try {
         std::printf("Waltz CPU full C API synthetic benchmark: absolute_error=%.3g, warmup=1, repeats=%u, AVX2/FMA=%s\n",
-                    absolute_error, repeats, waltz_cpu_has_avx2() ? "yes" : "no (AVX2 skipped)");
+                    absolute_error, repeats, Waltz_cpu_has_avx2() ? "yes" : "no (AVX2 skipped)");
         if(argc==2&&!std::strcmp(argv[1],"--large")) {
             benchmark<float>(128,128,128,true);
             benchmark<double>(128,128,128,true);

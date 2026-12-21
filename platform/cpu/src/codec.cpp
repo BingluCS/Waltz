@@ -1,5 +1,5 @@
 #include "backend.hpp"
-#include "waltz.hpp"
+#include "api.hpp"
 #include "wzp_cpu.hpp"
 #include "format/Layout.hpp"
 #include "format/Blob.hpp"
@@ -69,23 +69,14 @@ template <class T> void write_real(uint8_t *p, T v) {
         wr64(p, u);
     }
 }
-uint32_t checked_count(const Config& config, bool encoding) {
-    if (encoding) config.validate();
-    else config.validateShape();
-    if (config.bytes() > UINT32_MAX) fail("volume exceeds section limits");
-    return uint32_t(config.num);
-}
-Config validate(const waltz_cpu_config *c, bool encoding) {
+void check_cpu_config(const WaltzConfig* c) {
     if (!c) fail("missing CPU configuration");
-    Config config(c->nx, c->ny, c->nz);
-    config.type = c->type;
-    if (encoding) config.absErrorBound = c->absolute_error;
+    if (c->bytes() > UINT32_MAX) fail("volume exceeds section limits");
     if (c->backend < WALTZ_CPU_AUTO || c->backend > WALTZ_CPU_AVX2) fail("invalid backend");
-    if (c->backend == WALTZ_CPU_AVX2 && waltz_cpu_detail::best_isa() == waltz_cpu_detail::Isa::Scalar)
+    if (c->backend == WALTZ_CPU_AVX2 && best_isa() == Isa::Scalar)
         fail("AVX2/FMA and BMI2 backend unavailable");
-    checked_count(config, encoding);
-    return config;
 }
+
 size_t archive_capacity(uint32_t n, waltz_type type) {
     size_t z = add(BlobSize, align(wzp_max_bytes(n)));
     z = add(z, align(mul(n, unsigned(type))));
@@ -195,17 +186,31 @@ void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
         sift(0, end - 1);
     }
 }
+template<class T>
+double value_range(const T* input, size_t n) {
+    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
+        throw std::invalid_argument("Expected a nonempty CPU array");
+    T lo = input[0], hi = input[0];
+    const auto extrema = waltz_cpu_detail::select_backend<T>(WALTZ_CPU_AUTO).extrema;
+    size_t i = extrema ? extrema(input, n, lo, hi) : 0;
+    for (; i < n; ++i) {
+        const T x = input[i];
+        if (!std::isfinite(x)) throw std::invalid_argument("Non-finite input");
+        lo = std::min(lo, x);
+        hi = std::max(hi, x);
+    }
+    if (!std::isfinite(lo) || !std::isfinite(hi)) throw std::invalid_argument("Non-finite input");
+    const double range = double(hi) - double(lo);
+    if (!std::isfinite(range)) throw std::range_error("Field range exceeds double");
+    return range == 0 ? 0.0 : range;
+}
+
 template <class T>
-size_t encode(const Config& c, const T *input, uint8_t *out, size_t cap, waltz_cpu_backend mode) {
+size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) {
     const uint32_t n = uint32_t(c.num);
     disjoint(input, size_t(n) * sizeof(T), out, cap);
-    double bound = c.absErrorBound;
-    if (c.errorBoundMode == WALTZ_REL) {
-        const double range = WALTZ::cpu::value_range(input, n);
-        bound = c.relErrorBound * range;
-        if (!std::isfinite(bound) || (range != 0 && bound == 0))
-            throw std::range_error("REL bound is outside the absolute error range");
-    }
+    const double bound = c.errorBoundMode == WALTZ_REL
+        ? absolute_bound(c, value_range(input, n)) : c.absErrorBound;
     if (bound == 0) {
         static_assert(BlobSize == constant::size);
         if (cap < BlobSize) fail("archive capacity too small");
@@ -223,7 +228,7 @@ size_t encode(const Config& c, const T *input, uint8_t *out, size_t cap, waltz_c
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
-    const auto backend = select_backend<T>(mode);
+    const auto backend = select_backend<T>(c.backend);
     if (backend.forward) {
         backend.forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
     } else {
@@ -351,7 +356,7 @@ void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_
     }
 }
 template <class T>
-void decode(const Config& c, const uint8_t *in, size_t size, T *out, waltz_cpu_backend mode) {
+void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
     const uint32_t n = uint32_t(c.num);
     disjoint(in, size, out, size_t(n) * sizeof(T));
     if (size >= BlobSize && constant::tagged(in[0])) {
@@ -384,7 +389,7 @@ void decode(const Config& c, const uint8_t *in, size_t size, T *out, waltz_cpu_b
         fail("invalid compact correction section");
     Shape s{c.dimx, c.dimy, c.dimz};
     Buffers<T> b = buffers<T>(n, s, bz);
-    const auto backend = select_backend<T>(mode);
+    const auto backend = select_backend<T>(c.backend);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, backend.restore != nullptr);
     if (backend.restore) {
         backend.restore(b, s, bz, q);
@@ -443,122 +448,76 @@ void decode(const Config& c, const uint8_t *in, size_t size, T *out, waltz_cpu_b
             if (!std::isfinite(b.data[i])) fail("nonfinite reconstruction");
     if (out != b.data) std::memcpy(out, b.data, size_t(n) * sizeof(T));
 }
-thread_local char last_error[256];
 } // namespace
 
 extern "C" {
-const char *waltz_cpu_last_error(void) {
+const char* Waltz_cpu_last_error(void) {
     return last_error;
 }
-int waltz_cpu_has_avx2(void) {
-    return waltz_cpu_detail::best_isa() != waltz_cpu_detail::Isa::Scalar;
-}
-size_t waltz_cpu_max_compressed_bytes(const waltz_cpu_config *c) {
-    try {
-        const Config config = validate(c, true);
-        if (c->absolute_error == 0) return BlobSize;
-        return archive_capacity(config.num, config.type);
-    } catch (...) {
-        return 0;
-    }
-}
-int waltz_cpu_compress(const waltz_cpu_config *c, const void *input, void *archive,
-                       size_t cap, size_t *written) {
-    if (written) *written = 0;
-    try {
-        if (!input || !archive || !written) fail("null argument");
-        last_error[0] = 0;
-        const Config config = validate(c, true);
-        if (reinterpret_cast<uintptr_t>(input) % unsigned(c->type))
-            fail("input must have native type alignment");
-        *written =
-            c->type == FP32
-                ? encode(config, static_cast<const float *>(input), static_cast<uint8_t *>(archive), cap, c->backend)
-                : encode(config, static_cast<const double *>(input), static_cast<uint8_t *>(archive), cap, c->backend);
-        return 0;
-    } catch (const std::exception &e) {
-        std::snprintf(last_error, sizeof(last_error), "%s", e.what());
-        return -1;
-    } catch (...) {
-        std::snprintf(last_error, sizeof(last_error), "unknown compression error");
-        return -1;
-    }
-}
-int waltz_cpu_decompress(const waltz_cpu_config *c, const void *archive, size_t bytes,
-                         void *output, size_t output_bytes) {
-    try {
-        if (!archive || !output) fail("null argument");
-        last_error[0] = 0;
-        const Config config = validate(c, false);
-        if (output_bytes < config.bytes()) fail("output capacity too small");
-        if (c->type == FP32)
-            decode(config, static_cast<const uint8_t *>(archive), bytes, static_cast<float *>(output), c->backend);
-        else
-            decode(config, static_cast<const uint8_t *>(archive), bytes, static_cast<double *>(output), c->backend);
-        return 0;
-    } catch (const std::exception &e) {
-        std::snprintf(last_error, sizeof(last_error), "%s", e.what());
-        return -1;
-    } catch (...) {
-        std::snprintf(last_error, sizeof(last_error), "unknown decompression error");
-        return -1;
-    }
-}
+
+int Waltz_cpu_has_avx2(void) {
+    last_error[0] = 0;
+    return best_isa() != Isa::Scalar;
 }
 
-namespace WALTZ::cpu {
-
-size_t archive_size_limit(const Config& c) {
-    return archive_capacity(checked_count(c, false), c.type);
+double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type) try {
+    last_error[0] = 0;
+    if (type == FP32) return value_range(static_cast<const float*>(input), n);
+    if (type == FP64) return value_range(static_cast<const double*>(input), n);
+    fail("invalid sample type");
+} catch (...) {
+    save_error();
+    return -1.0;
 }
 
-size_t compressed_buffer_capacity(const Config& c) {
-    const uint32_t n = checked_count(c, true);
-    if (c.errorBoundMode == WALTZ_ABS && c.absErrorBound == 0) return BlobSize;
-    return archive_capacity(n, c.type);
+size_t Waltz_cpu_archive_size_limit(const WaltzConfig* c) try {
+    last_error[0] = 0;
+    check_cpu_config(c);
+    c->validateShape();
+    return archive_capacity(c->num, c->type);
+} catch (...) {
+    save_error();
+    return 0;
 }
 
-template<class T>
-double value_range(const T* input, size_t n) {
-    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
-        throw std::invalid_argument("Expected a nonempty CPU array");
-    T lo = input[0], hi = input[0];
-    const auto extrema = waltz_cpu_detail::select_backend<T>(WALTZ_CPU_AUTO).extrema;
-    size_t i = extrema ? extrema(input, n, lo, hi) : 0;
-    for (; i < n; ++i) {
-        const T x = input[i];
-        if (!std::isfinite(x)) throw std::invalid_argument("Non-finite input");
-        lo = std::min(lo, x);
-        hi = std::max(hi, x);
-    }
-    if (!std::isfinite(lo) || !std::isfinite(hi)) throw std::invalid_argument("Non-finite input");
-    const double range = double(hi) - double(lo);
-    if (!std::isfinite(range)) throw std::range_error("Field range exceeds double");
-    return range == 0 ? 0.0 : range;
+size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* c) try {
+    last_error[0] = 0;
+    check_cpu_config(c);
+    c->validate();
+    if (c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0) return BlobSize;
+    return archive_capacity(c->num, c->type);
+} catch (...) {
+    save_error();
+    return 0;
 }
 
-template<class T>
-size_t compress(const Config& c, const T* input, char* archive, size_t capacity) {
-    c.checkType<T>();
-    checked_count(c, true);
-    if (!input || uintptr_t(input) % alignof(T) || !archive)
-        throw std::invalid_argument("Expected aligned CPU input and an archive buffer");
-    return encode(c, input, reinterpret_cast<uint8_t*>(archive), capacity, WALTZ_CPU_AUTO);
+size_t Waltz_cpu_compress(const WaltzConfig* c, const void* input, void* archive, size_t capacity) try {
+    last_error[0] = 0;
+    check_cpu_config(c);
+    c->validate();
+    if (!input || !archive || uintptr_t(input) % unsigned(c->type))
+        fail("expected aligned CPU input and an archive buffer");
+    uint8_t* out = static_cast<uint8_t*>(archive);
+    if (c->type == FP32) return compress(*c, static_cast<const float*>(input), out, capacity);
+    return compress(*c, static_cast<const double*>(input), out, capacity);
+} catch (...) {
+    save_error();
+    return 0;
 }
 
-template<class T>
-size_t decompress(const Config& c, const char* archive, size_t bytes, T* output) {
-    c.checkType<T>();
-    checked_count(c, false);
-    if (!archive || !output) throw std::invalid_argument("Missing CPU decode buffer");
-    decode(c, reinterpret_cast<const uint8_t*>(archive), bytes, output, WALTZ_CPU_AUTO);
-    return c.bytes();
+size_t Waltz_cpu_decompress(const WaltzConfig* c, const void* archive, size_t bytes,
+                            void* output, size_t output_bytes) try {
+    last_error[0] = 0;
+    check_cpu_config(c);
+    c->validateShape();
+    if (!archive || !output) fail("missing CPU decode buffer");
+    if (output_bytes < c->bytes()) fail("output capacity too small");
+    const uint8_t* in = static_cast<const uint8_t*>(archive);
+    if (c->type == FP32) decompress(*c, in, bytes, static_cast<float*>(output));
+    else decompress(*c, in, bytes, static_cast<double*>(output));
+    return c->bytes();
+} catch (...) {
+    save_error();
+    return 0;
 }
-
-template double value_range<float>(const float*, size_t);
-template double value_range<double>(const double*, size_t);
-template size_t compress<float>(const Config&, const float*, char*, size_t);
-template size_t compress<double>(const Config&, const double*, char*, size_t);
-template size_t decompress<float>(const Config&, const char*, size_t, float*);
-template size_t decompress<double>(const Config&, const char*, size_t, double*);
-} // namespace WALTZ::cpu
+} // extern "C"

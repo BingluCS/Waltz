@@ -1,4 +1,4 @@
-#include "waltz_cpu.h"
+#include "waltz.h"
 
 #include <cmath>
 #include <cstdio>
@@ -63,12 +63,12 @@ unsigned levels(uint32_t n) {
 }
 
 template <typename T>
-void fill(T* data, const waltz_cpu_config& c, unsigned pattern) {
+void fill(T* data, const WaltzConfig& c, unsigned pattern) {
     uint32_t rng = 0x1879b52d;
-    for (uint32_t z = 0; z < c.nz; ++z)
-        for (uint32_t y = 0; y < c.ny; ++y)
-            for (uint32_t x = 0; x < c.nx; ++x) {
-                const size_t i = (size_t(z) * c.ny + y) * c.nx + x;
+    for (uint32_t z = 0; z < c.dimz; ++z)
+        for (uint32_t y = 0; y < c.dimy; ++y)
+            for (uint32_t x = 0; x < c.dimx; ++x) {
+                const size_t i = (size_t(z) * c.dimy + y) * c.dimx + x;
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                 double v;
                 switch (pattern) {
@@ -79,9 +79,9 @@ void fill(T* data, const waltz_cpu_config& c, unsigned pattern) {
                 case 3: v = (double(rng & 0x00ffffffU) / 0x01000000U - 0.5) * 2; break;
                 case 4: v = ((x + y + z) & 1) ? -4 : 4;
                         if (i == 0) v = 32;
-                        if (i + 1 == size_t(c.nx) * c.ny * c.nz) v = -32;
+                        if (i + 1 == size_t(c.dimx) * c.dimy * c.dimz) v = -32;
                         break;
-                case 5: v = (i % 7 == 0) ? -0.0 : (double(int(i % 9) - 4) * c.absolute_error * 0.499); break;
+                case 5: v = (i % 7 == 0) ? -0.0 : (double(int(i % 9) - 4) * c.absErrorBound * 0.499); break;
                 case 7: v = i == 0 ? 1 : 0; break;
                 default: v = 1048576.0 + (int(i % 33) - 16) * 0.125; break;
                 }
@@ -108,33 +108,34 @@ bool within_bound(const T* input, const T* output, size_t n, double bound, doubl
     return good;
 }
 
-bool decode(const waltz_cpu_config& c, const Buffer& archive,
+bool decode(const WaltzConfig& c, const Buffer& archive,
             size_t written, Buffer& output, const char* what) {
-    const int rc = waltz_cpu_decompress(&c, archive.data, written, output.data, output.size);
-    if (rc) std::fprintf(stderr, "  %s: %s\n", what, waltz_cpu_last_error());
-    check(rc == 0, what);
+    const bool ok = Waltz_cpu_decompress(&c, archive.data, written, output.data, output.size) == output.size;
+    if (!ok) std::fprintf(stderr, "  %s: %s\n", what, Waltz_cpu_last_error());
+    check(ok, what);
     check(output.guards(), "decode output guards");
-    return rc == 0;
+    return ok;
 }
 
 template <typename T>
 void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound) {
     ++cases;
-    waltz_cpu_config c{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64,
-                       bound, WALTZ_CPU_SCALAR};
+    WaltzConfig c(nx, ny, nz);
+    c.type = WALTZ::sample_type<T>();
+    c.absErrorBound = bound;
+    c.backend = WALTZ_CPU_SCALAR;
     const size_t n = size_t(nx) * ny * nz, bytes = n * sizeof(T);
-    const size_t capacity = waltz_cpu_max_compressed_bytes(&c);
+    const size_t capacity = Waltz_cpu_compressed_buffer_capacity(&c);
     check(capacity >= 32, "nonzero archive capacity");
     if (capacity < 32) return;
     Buffer input(bytes), saved(bytes), scalar(capacity), other(capacity), output(bytes), output2(bytes);
     fill(reinterpret_cast<T*>(input.data), c, pattern);
     std::memcpy(saved.data, input.data, bytes);
-    size_t written = 0, written2 = 0;
-    int rc = waltz_cpu_compress(&c, input.data, scalar.data, scalar.size, &written);
-    if (rc) std::fprintf(stderr, "  case f%zu %ux%ux%u pattern=%u eb=%.17g: %s\n",
-                         8 * sizeof(T), nx, ny, nz, pattern, bound, waltz_cpu_last_error());
-    check(rc == 0, "scalar compression");
-    if (rc) return;
+    const size_t written = Waltz_cpu_compress(&c, input.data, scalar.data, scalar.size);
+    if (!written) std::fprintf(stderr, "  case f%zu %ux%ux%u pattern=%u eb=%.17g: %s\n",
+                         8 * sizeof(T), nx, ny, nz, pattern, bound, Waltz_cpu_last_error());
+    check(written != 0, "scalar compression");
+    if (!written) return;
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(scalar.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
@@ -146,22 +147,22 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
     if (!decode(c, scalar, written, output, "scalar decode")) return;
     check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, bound, &max_error),
           "strict pointwise absolute error");
-    rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
-    check(rc == 0 && written == written2 && std::memcmp(scalar.data, other.data, written) == 0,
+    size_t written2 = Waltz_cpu_compress(&c, input.data, other.data, other.size);
+    check(written == written2 && std::memcmp(scalar.data, other.data, written) == 0,
           "deterministic scalar archive on repeat");
     c.backend = WALTZ_CPU_AUTO;
-    rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
-    check(rc == 0 && written == written2 && !std::memcmp(scalar.data, other.data, written),
+    written2 = Waltz_cpu_compress(&c, input.data, other.data, other.size);
+    check(written == written2 && !std::memcmp(scalar.data, other.data, written),
           "AUTO/scalar complete encoded archive bytes");
     if (decode(c, scalar, written, output2, "AUTO decode"))
         check(std::memcmp(output.data, output2.data, bytes) == 0, "AUTO/scalar same-archive decoded bits");
-    if (waltz_cpu_has_avx2()) {
+    if (Waltz_cpu_has_avx2()) {
         c.backend = WALTZ_CPU_AVX2;
         if (decode(c, scalar, written, output2, "AVX2 decode scalar archive"))
             check(std::memcmp(output.data, output2.data, bytes) == 0, "AVX2/scalar same-archive decoded bits");
-        rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
-        check(rc == 0, "AVX2 compression");
-        if (!rc) {
+        written2 = Waltz_cpu_compress(&c, input.data, other.data, other.size);
+        check(written2 != 0, "AVX2 compression");
+        if (written2) {
             const bool equal = written == written2 && std::memcmp(scalar.data, other.data, written) == 0;
             if (equal) ++equal_archives;
             check(equal, "scalar/AVX2 complete encoded archive bytes");
@@ -179,65 +180,69 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
                 8 * sizeof(T), nx, ny, nz, lxy == lz ? "dyadic" : "plane", pattern, bound, written, max_error);
 }
 
-void rejected(const waltz_cpu_config& c, const Buffer& archive, size_t bytes,
+void rejected(const WaltzConfig& c, const Buffer& archive, size_t bytes,
               Buffer& output, const char* what) {
-    check(waltz_cpu_decompress(&c, archive.data, bytes, output.data, output.size) != 0, what);
+    check(Waltz_cpu_decompress(&c, archive.data, bytes, output.data, output.size) == 0, what);
     check(output.guards(), "malformed decode output guards");
 }
 
 template <typename T>
 void invalid_inputs() {
-    waltz_cpu_config c{9, 11, 17, sizeof(T) == 4 ? FP32 : FP64, 0.001, WALTZ_CPU_SCALAR};
-    const size_t bytes = size_t(c.nx) * c.ny * c.nz * sizeof(T);
-    Buffer input(bytes), archive(waltz_cpu_max_compressed_bytes(&c));
+    WaltzConfig c(9, 11, 17);
+    c.type = WALTZ::sample_type<T>();
+    c.absErrorBound = 0.001;
+    c.backend = WALTZ_CPU_SCALAR;
+    const size_t bytes = size_t(c.dimx) * c.dimy * c.dimz * sizeof(T);
+    Buffer input(bytes), archive(Waltz_cpu_compressed_buffer_capacity(&c));
     fill(reinterpret_cast<T*>(input.data), c, 2);
     T* values = reinterpret_cast<T*>(input.data);
     const T original = values[7];
     const T invalid[] = {std::numeric_limits<T>::quiet_NaN(), std::numeric_limits<T>::infinity(),
                          -std::numeric_limits<T>::infinity()};
-    size_t written = 0;
     for (T v : invalid) {
         values[7] = v;
-        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
+        check(Waltz_cpu_compress(&c, input.data, archive.data, archive.size) == 0,
               "reject NaN and infinity input");
-        check(waltz_cpu_last_error() && *waltz_cpu_last_error(), "diagnostic on rejected input");
+        check(Waltz_cpu_last_error() && *Waltz_cpu_last_error(), "diagnostic on rejected input");
     }
     values[7] = original;
     const double invalid_bounds[] = {0, -1, std::numeric_limits<double>::quiet_NaN(),
                                      std::numeric_limits<double>::infinity()};
     for (double eb : invalid_bounds) {
-        c.absolute_error = eb;
-        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
+        c.absErrorBound = eb;
+        check(Waltz_cpu_compress(&c, input.data, archive.data, archive.size) == 0,
               "reject nonpositive/nonfinite error bound");
     }
-    c.absolute_error = 0.001;
-    c.nx = 0;
-    check(waltz_cpu_max_compressed_bytes(&c) == 0, "zero dimension capacity rejection");
-    check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0, "reject zero dimension");
-    c.nx = 9;
-    check(waltz_cpu_compress(&c, input.data, archive.data, 1, &written) != 0,
+    c.absErrorBound = 0.001;
+    c.dimx = 0;
+    check(Waltz_cpu_compressed_buffer_capacity(&c) == 0, "zero dimension capacity rejection");
+    check(Waltz_cpu_compress(&c, input.data, archive.data, archive.size) == 0, "reject zero dimension");
+    c.dimx = 9;
+    check(Waltz_cpu_compress(&c, input.data, archive.data, 1) == 0,
           "reject undersized archive capacity");
-    if (!waltz_cpu_has_avx2()) {
+    if (!Waltz_cpu_has_avx2()) {
         c.backend = WALTZ_CPU_AVX2;
-        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
+        check(Waltz_cpu_compress(&c, input.data, archive.data, archive.size) == 0,
               "unsupported explicit AVX2 rejects");
     }
     check(archive.guards() && input.guards(), "rejected input buffer guards");
 }
 
 void malformed_archives() {
-    waltz_cpu_config c{17, 19, 23, FP64, 0.00001, WALTZ_CPU_SCALAR};
-    const size_t n = size_t(c.nx) * c.ny * c.nz;
-    Buffer input(n * sizeof(double)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c)), copy(archive.size);
+    WaltzConfig c(17, 19, 23);
+    c.type = FP64;
+    c.absErrorBound = 0.00001;
+    c.backend = WALTZ_CPU_SCALAR;
+    const size_t n = size_t(c.dimx) * c.dimy * c.dimz;
+    Buffer input(n * sizeof(double)), output(input.size), archive(Waltz_cpu_compressed_buffer_capacity(&c)), copy(archive.size);
     fill(reinterpret_cast<double*>(input.data), c, 3);
-    size_t written = 0;
-    const int rc = waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written);
-    check(rc == 0, "malformation fixture compression");
-    if (rc) return;
+    const size_t written = Waltz_cpu_compress(&c, input.data, archive.data, archive.size);
+    check(written != 0, "malformation fixture compression");
+    if (!written) return;
     for (size_t length = 0; length < written; length += written < 8192 ? 1 : (length < 64 ? 1 : 127))
         rejected(c, archive, length, output, "reject truncated archive");
     rejected(c, archive, written - 1, output, "reject final alignment-byte truncation");
-    check(waltz_cpu_decompress(&c, archive.data, written, output.data, output.size - 1) != 0,
+    check(Waltz_cpu_decompress(&c, archive.data, written, output.data, output.size - 1) == 0,
           "reject undersized output");
     // Header offsets are wire-format constants, not C++ struct layout assumptions.
     struct Mutation { unsigned offset, width; uint64_t value; const char* what; };
@@ -312,19 +317,20 @@ void malformed_archives() {
 
 template <typename T>
 void tight_bound_fail_closed() {
-    waltz_cpu_config c{17, 19, 23, sizeof(T) == 4 ? FP32 : FP64,
-                       1e-12, WALTZ_CPU_SCALAR};
-    const size_t n = size_t(c.nx) * c.ny * c.nz;
-    Buffer input(n * sizeof(T)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c));
+    WaltzConfig c(17, 19, 23);
+    c.type = WALTZ::sample_type<T>();
+    c.absErrorBound = 1e-12;
+    c.backend = WALTZ_CPU_SCALAR;
+    const size_t n = size_t(c.dimx) * c.dimy * c.dimz;
+    Buffer input(n * sizeof(T)), output(input.size), archive(Waltz_cpu_compressed_buffer_capacity(&c));
     fill(reinterpret_cast<T*>(input.data), c, 2);
-    size_t written = 0;
-    const int rc = waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written);
-    if (rc) {
-        check(waltz_cpu_last_error() && *waltz_cpu_last_error(), "tight-bound fail-closed diagnostic");
-        std::printf("TIGHT_BOUND f%zu rejected explicitly: %s\n", 8 * sizeof(T), waltz_cpu_last_error());
+    const size_t written = Waltz_cpu_compress(&c, input.data, archive.data, archive.size);
+    if (!written) {
+        check(Waltz_cpu_last_error() && *Waltz_cpu_last_error(), "tight-bound fail-closed diagnostic");
+        std::printf("TIGHT_BOUND f%zu rejected explicitly: %s\n", 8 * sizeof(T), Waltz_cpu_last_error());
     } else if (decode(c, archive, written, output, "tight-bound decode")) {
         double error = 0;
-        check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, c.absolute_error, &error),
+        check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, c.absErrorBound, &error),
               "tight bound either strictly satisfied or encoding rejected");
     }
     check(input.guards() && output.guards() && archive.guards(), "tight-bound guards");
@@ -332,38 +338,39 @@ void tight_bound_fail_closed() {
 
 template <typename T>
 void constant_fields() {
-    waltz_cpu_config c{13, 17, 1, sizeof(T)==4 ? FP32 : FP64,
-                       0.0, WALTZ_CPU_SCALAR};
+    WaltzConfig c(13, 17);
+    c.type = WALTZ::sample_type<T>();
+    c.absErrorBound = 0.0;
+    c.backend = WALTZ_CPU_SCALAR;
     constexpr unsigned n = 13*17;
     T input[n], output[n];
     unsigned char record[33];
-    size_t bytes = 0;
-    check(waltz_cpu_max_compressed_bytes(&c) == 32, "constant record capacity");
+    check(Waltz_cpu_compressed_buffer_capacity(&c) == 32, "constant record capacity");
     auto encode = [&](size_t cap) {
-        return waltz_cpu_compress(&c, input, record, cap, &bytes);
+        return Waltz_cpu_compress(&c, input, record, cap);
     };
     auto decode = [&](size_t len) {
-        return waltz_cpu_decompress(&c, record, len, output, sizeof(output));
+        return Waltz_cpu_decompress(&c, record, len, output, sizeof(output));
     };
     const T samples[] = {T(0), T(-0.0), T(-7.125), std::numeric_limits<T>::denorm_min(),
                          std::numeric_limits<T>::max()};
     for (T value : samples) {
         for (auto& v : input) v = value;
-        check(encode(32)==0 && bytes==32, "constant fits in the header");
-        check(decode(32)==0 && !std::memcmp(input, output, sizeof(input)), "constant bits");
+        check(encode(32)==32, "constant fits in the header");
+        check(decode(32)==sizeof(output) && !std::memcmp(input, output, sizeof(input)), "constant bits");
     }
-    check(decode(31)!=0 && decode(33)!=0, "constant record must have exact length");
+    check(!decode(31) && !decode(33), "constant record must have exact length");
     for (unsigned i : {0u,1u,4u,8u,24u,28u}) {
         record[i] ^= 1;
-        check(decode(32)!=0, "reject invalid constant tag, shape or reserved bits");
+        check(!decode(32), "reject invalid constant tag, shape or reserved bits");
         record[i] ^= 1;
     }
     check(!std::memcmp(input, output, sizeof(input)), "failed constant decode preserves output");
-    check(encode(31)!=0 && !bytes, "reject short constant buffer");
+    check(!encode(31), "reject short constant buffer");
     input[n-1] = T(0);
-    check(encode(32)!=0 && !bytes, "zero bound refuses a nonconstant tail");
+    check(!encode(32), "zero bound refuses a nonconstant tail");
     for (auto& v : input) v = std::numeric_limits<T>::infinity();
-    check(encode(32)!=0 && !bytes, "reject infinite constant");
+    check(!encode(32), "reject infinite constant");
 }
 
 template <typename T>
@@ -389,7 +396,7 @@ void type_suite() {
 } // namespace
 
 int main() {
-    std::printf("Waltz CPU C-API acceptance: AVX2=%d\n", waltz_cpu_has_avx2());
+    std::printf("Waltz CPU C-API acceptance: AVX2=%d\n", Waltz_cpu_has_avx2());
     type_suite<float>();
     type_suite<double>();
     malformed_archives();

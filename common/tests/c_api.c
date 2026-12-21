@@ -1,17 +1,21 @@
-#include "waltz_cpu.h"
+#include "waltz.h"
 #include <string.h>
 
 int main(void) {
-    const waltz_cpu_config cfg = {2, 2, 1, FP32, 0.0, WALTZ_CPU_AUTO};
+    WaltzConfig cfg = {.dimx = 2, .dimy = 2, .dimz = 1, .ndims = 2, .num = 4,
+                       .type = FP32, .errorBoundMode = WALTZ_REL, .relErrorBound = 1e-3};
     const float values[] = {3.25f, 3.25f, 3.25f, 3.25f};
     float decoded[4];
     unsigned char archive[32];
-    size_t used = 0;
     if (FP32 != sizeof(float) || FP64 != sizeof(double) ||
-        waltz_cpu_max_compressed_bytes(&cfg) != sizeof(archive)) return 1;
-    int failed = waltz_cpu_compress(&cfg, values, archive, sizeof(archive), &used) ||
-                 used != sizeof(archive) ||
-                 waltz_cpu_decompress(&cfg, archive, used, decoded, sizeof(decoded)) ||
-                 memcmp(values, decoded, sizeof(values));
-    return failed;
+        Waltz_cpu_value_range(values, 4, FP32) != 0) return 1;
+    const size_t used = Waltz_cpu_compress(&cfg, values, archive, sizeof(archive));
+    if (used != sizeof(archive)) return 2;
+    if (Waltz_cpu_decompress(&cfg, archive, used, decoded, sizeof(decoded) - 1) ||
+        !*Waltz_cpu_last_error()) return 3;
+    if (Waltz_cpu_decompress(&cfg, archive, used, decoded, sizeof(decoded)) != sizeof(decoded) ||
+        *Waltz_cpu_last_error() || memcmp(values, decoded, sizeof(values))) return 4;
+    cfg.errorBoundMode = WALTZ_ABS;
+    if (Waltz_cpu_compressed_buffer_capacity(&cfg) != sizeof(archive)) return 5;
+    return 0;
 }

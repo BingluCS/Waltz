@@ -4,7 +4,7 @@
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #endif
-#include "waltz_cpu.h"
+#include "types.h"
 #include "transform.hpp"
 
 #ifdef _OPENMP

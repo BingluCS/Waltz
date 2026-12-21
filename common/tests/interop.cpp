@@ -1,6 +1,5 @@
 #include "runtime.cuh"
-#include "waltz_cpu.h"
-#include "waltz.hpp"
+#include "waltz.h"
 #include "format/Blob.hpp"
 #include "packed_pwe.hpp"
 #include <vector>
@@ -16,11 +15,6 @@
 #include <limits.h>
 
 namespace {
-#if WALTZ_HIP
-namespace api = WALTZ::hip;
-#else
-namespace api = WALTZ::cuda;
-#endif
 unsigned checks = 0, failures = 0, cases = 0;
 bool offset_io = false;
 const char* dump_prefix = nullptr;
@@ -59,7 +53,7 @@ struct Device {
 
 bool loaded_expected_library() {
     Dl_info info{};
-    const auto symbol = &api::compress<float>;
+    const auto symbol = &WALTZ_GPU_API(compress);
     if (!dladdr(reinterpret_cast<const void*>(symbol), &info) || !info.dli_fname) {
         std::fprintf(stderr, "cannot resolve loaded GPU library identity\n"); return false;
     }
@@ -72,12 +66,12 @@ bool loaded_expected_library() {
 }
 
 template <typename T>
-void fill(T* values, const waltz_cpu_config& c, unsigned pattern) {
+void fill(T* values, const WaltzConfig& c, unsigned pattern) {
     uint32_t rng = 0x39a4b1d7;
-    for (uint32_t z = 0; z < c.nz; ++z)
-        for (uint32_t y = 0; y < c.ny; ++y)
-            for (uint32_t x = 0; x < c.nx; ++x) {
-                const size_t i = (size_t(z) * c.ny + y) * c.nx + x;
+    for (uint32_t z = 0; z < c.dimz; ++z)
+        for (uint32_t y = 0; y < c.dimy; ++y)
+            for (uint32_t x = 0; x < c.dimx; ++x) {
+                const size_t i = (size_t(z) * c.dimy + y) * c.dimx + x;
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                 double value;
                 if (pattern == 0) value = 0;
@@ -190,17 +184,16 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     ++cases;
     const unsigned before = failures;
     const size_t n = size_t(nx) * ny * nz, bytes = n * sizeof(T);
-    waltz_cpu_config cc{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64, bound, WALTZ_CPU_SCALAR};
-    WALTZ::Config gc = plane ? WALTZ::Config(nx, ny) : WALTZ::Config(nx, ny, nz);
-    gc.type = cc.type;
-    gc.errorBoundMode = WALTZ_ABS;
-    gc.absErrorBound = bound;
+    WaltzConfig cfg = plane ? WaltzConfig(nx, ny) : WaltzConfig(nx, ny, nz);
+    cfg.type = WALTZ::sample_type<T>();
+    cfg.absErrorBound = bound;
+    cfg.backend = WALTZ_CPU_SCALAR;
     if (plane) {
-        check(gc.ndims == 2 && gc.dimx == nx && gc.dimy == ny && gc.dimz == 1 && gc.num == n,
+        check(cfg.ndims == 2 && cfg.dimx == nx && cfg.dimy == ny && cfg.dimz == 1 && cfg.num == n,
               "2D public configuration preserves both declared axes");
     }
-    const size_t cpu_capacity = waltz_cpu_max_compressed_bytes(&cc);
-    const size_t gpu_capacity = api::compressed_buffer_capacity(gc);
+    const size_t cpu_capacity = Waltz_cpu_compressed_buffer_capacity(&cfg);
+    const size_t gpu_capacity = WALTZ_GPU_API(compressed_buffer_capacity)(&cfg);
     const size_t capacity = cpu_capacity > gpu_capacity ? cpu_capacity : gpu_capacity;
     Host input(bytes), saved(bytes), cpu_decoded(bytes), gpu_decoded(bytes), alternate(bytes), archive(capacity), cpu_archive(capacity);
     const size_t offset = offset_io ? sizeof(T) : 0;
@@ -214,9 +207,9 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
         const T* first = reinterpret_cast<T*>(input.data);
         const auto extremes = std::minmax_element(first, first + n);
         bound *= double(*extremes.second) - double(*extremes.first);
-        cc.absolute_error = gc.absErrorBound = bound;
+        cfg.absErrorBound = bound;
     } else {
-        fill(reinterpret_cast<T*>(input.data), cc, pattern);
+        fill(reinterpret_cast<T*>(input.data), cfg, pattern);
     }
     std::memcpy(saved.data, input.data, bytes);
     std::printf("CASE f%zu %ux%ux%u pattern=%u eb=%.17g\n", 8 * sizeof(T), nx, ny, nz, pattern, bound);
@@ -224,48 +217,44 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     // CPU -> GPU. Each decoder sees this very same byte stream. Comparing
     // independently encoded streams would conflate atomic residual ordering
     // with a decoding/arithmetic interoperability defect.
-    size_t written = 0;
-    int rc = waltz_cpu_compress(&cc, input.data, archive.data, archive.bytes, &written);
-    if (rc) std::fprintf(stderr, "CPU encode: %s\n", waltz_cpu_last_error());
-    check(rc == 0 && written <= capacity, "CPU archive encode");
-    if (rc || written > capacity) return;
+    size_t written = Waltz_cpu_compress(&cfg, input.data, archive.data, archive.bytes);
+    if (!written) std::fprintf(stderr, "CPU encode: %s\n", Waltz_cpu_last_error());
+    check(written && written <= capacity, "CPU archive encode");
+    if (!written || written > capacity) return;
     if (bound == 0) check(written == WALTZ::BlobSize, "constant archive length");
     header(archive, written, "CPU");
     dump<T>(archive, written, nx, ny, nz, pattern, bound, "CPU");
     const size_t cpu_written = written;
     std::memcpy(cpu_archive.data, archive.data, cpu_written);
     check(std::memcmp(input.data, saved.data, bytes) == 0, "CPU encode preserves input");
-    rc = waltz_cpu_decompress(&cc, archive.data, written, cpu_decoded.data, bytes);
-    if (rc) std::fprintf(stderr, "CPU decode CPU stream: %s\n", waltz_cpu_last_error());
-    check(rc == 0, "CPU decode CPU archive");
-    if (rc) return;
+    size_t decoded = Waltz_cpu_decompress(&cfg, archive.data, written, cpu_decoded.data, bytes);
+    if (decoded != bytes) std::fprintf(stderr, "CPU decode CPU stream: %s\n", Waltz_cpu_last_error());
+    check(decoded == bytes, "CPU decode CPU archive");
+    if (decoded != bytes) return;
     if (bound == 0 && !field)
         check(!std::memcmp(input.data, cpu_decoded.data, bytes), "constant sample bits");
     if (!gpu_ok(WALTZ_GPU(Memcpy)(device_archive.data, archive.data, written, WALTZ_GPU(MemcpyHostToDevice)), "upload CPU archive")) return;
-    const size_t gpu_bytes = api::decompress(gc, static_cast<char*>(device_archive.data), written,
-                                             static_cast<T*>(device_output.data));
+    const size_t gpu_bytes = WALTZ_GPU_API(decompress)(&cfg, device_archive.data, written, device_output.data, bytes, nullptr);
     check(gpu_bytes == bytes, "GPU decode CPU archive output length");
     if (!gpu_ok(WALTZ_GPU(Memcpy)(gpu_decoded.data, device_output.data, bytes, WALTZ_GPU(MemcpyDeviceToHost)), "download CPU->GPU reconstruction")) return;
     same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(gpu_decoded.data), n, "CPU archive CPU/GPU decode", &archive);
     bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(cpu_decoded.data), n, bound, "CPU archive CPU strict bound");
     bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(gpu_decoded.data), n, bound, "CPU archive GPU strict bound");
 
-    if (waltz_cpu_has_avx2()) {
-        cc.backend = WALTZ_CPU_AVX2;
-        size_t avx_written = 0;
-        rc = waltz_cpu_compress(&cc, input.data, archive.data, capacity, &avx_written);
-        check(rc == 0, "AVX2 archive encode");
-        check(!rc && avx_written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, cpu_written),
+    if (Waltz_cpu_has_avx2()) {
+        cfg.backend = WALTZ_CPU_AVX2;
+        const size_t avx_written = Waltz_cpu_compress(&cfg, input.data, archive.data, capacity);
+        check(avx_written != 0, "AVX2 archive encode");
+        check(avx_written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, cpu_written),
               "scalar/AVX2 complete encoded archive bytes");
-        if (!rc) dump<T>(archive, avx_written, nx, ny, nz, pattern, bound, "AVX2");
-        cc.backend = WALTZ_CPU_SCALAR;
+        if (avx_written) dump<T>(archive, avx_written, nx, ny, nz, pattern, bound, "AVX2");
+        cfg.backend = WALTZ_CPU_SCALAR;
     }
 
     // The ordinary encoder must emit CPU-identical bytes with default settings.
     if (!gpu_ok(WALTZ_GPU(Memcpy)(device_input.data, input.data, bytes, WALTZ_GPU(MemcpyHostToDevice)), "upload original data")) return;
     const auto start = std::chrono::steady_clock::now();
-    written = api::compress(gc, static_cast<T*>(device_input.data),
-                                static_cast<char*>(device_archive.data));
+    written = WALTZ_GPU_API(compress)(&cfg, device_input.data, device_archive.data, capacity, nullptr);
     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::printf("  WALL GPU_compress_ms=%.6f\n", wall_ms);
     check(written >= WALTZ::BlobSize && written <= capacity, "GPU archive length");
@@ -285,26 +274,24 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     // Poison unused storage before encoding again so nondeterministic
     // ordering or uncleared padding cannot accidentally compare equal.
     if (!gpu_ok(WALTZ_GPU(Memset)(device_archive.data, 0xa5, capacity), "poison archive")) return;
-    const size_t repeat = api::compress(gc, static_cast<T*>(device_input.data),
-                                static_cast<char*>(device_archive.data));
+    const size_t repeat = WALTZ_GPU_API(compress)(&cfg, device_input.data, device_archive.data, capacity, nullptr);
     if (!gpu_ok(WALTZ_GPU(Memcpy)(archive.data, device_archive.data, written, WALTZ_GPU(MemcpyDeviceToHost)), "download repeated encoding")) return;
     check(repeat == cpu_written && written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written),
           "repeated ordinary encoding matches CPU archive");
-    const size_t gpu_bytes2 = api::decompress(gc, static_cast<char*>(device_archive.data), written,
-                                             static_cast<T*>(device_output.data));
+    const size_t gpu_bytes2 = WALTZ_GPU_API(decompress)(&cfg, device_archive.data, written, device_output.data, bytes, nullptr);
     check(gpu_bytes2 == bytes, "GPU decode GPU archive output length");
     if (!gpu_ok(WALTZ_GPU(Memcpy)(gpu_decoded.data, device_output.data, bytes, WALTZ_GPU(MemcpyDeviceToHost)), "download GPU->GPU reconstruction")) return;
-    rc = waltz_cpu_decompress(&cc, archive.data, written, cpu_decoded.data, bytes);
-    if (rc) std::fprintf(stderr, "CPU decode GPU stream: %s\n", waltz_cpu_last_error());
-    check(rc == 0, "CPU decode GPU archive");
-    if (!rc) {
+    decoded = Waltz_cpu_decompress(&cfg, archive.data, written, cpu_decoded.data, bytes);
+    if (decoded != bytes) std::fprintf(stderr, "CPU decode GPU stream: %s\n", Waltz_cpu_last_error());
+    check(decoded == bytes, "CPU decode GPU archive");
+    if (decoded == bytes) {
         same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(gpu_decoded.data), n, "GPU archive CPU/GPU decode", &archive);
         bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(cpu_decoded.data), n, bound, "GPU archive CPU strict bound");
-        if (waltz_cpu_has_avx2()) {
-            cc.backend = WALTZ_CPU_AVX2;
-            rc = waltz_cpu_decompress(&cc, archive.data, written, alternate.data, bytes);
-            check(rc == 0, "AVX2 decode GPU archive");
-            if (!rc) same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(alternate.data), n,
+        if (Waltz_cpu_has_avx2()) {
+            cfg.backend = WALTZ_CPU_AVX2;
+            decoded = Waltz_cpu_decompress(&cfg, archive.data, written, alternate.data, bytes);
+            check(decoded == bytes, "AVX2 decode GPU archive");
+            if (decoded == bytes) same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(alternate.data), n,
                                "GPU archive scalar/AVX2 decode");
         }
     }

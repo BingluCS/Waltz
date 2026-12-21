@@ -15,7 +15,7 @@ namespace WALTZ {
 enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 // Little-endian archive header; 8-byte-aligned sections follow:
 // WZP magnitude/sign stream, PWE indices/errors, quantization outlier indices/values.
-// Dimensions and element count come from Config; element size is checked on decode.
+// Dimensions and element count come from WaltzConfig. Decode checks the element size.
 // Bits 7..3 select sparse bitplanes and all-level lifting. Bits 2..0 encode
 // FP64, packed repairs and the dyadic schedule, respectively.
 struct WaltzBlobHeader {

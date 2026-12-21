@@ -1,4 +1,4 @@
-#include "waltz.hpp"
+#include "waltz.h"
 
 #include <cerrno>
 #include <charconv>
@@ -14,23 +14,12 @@
 
 #if defined(WALTZ_CLI_CPU)
 #include <chrono>
-namespace backend = WALTZ::cpu;
+#define WALTZ_API(name) Waltz_cpu_##name
 #else
 #include "runtime.cuh"
 #include <optional>
 
-// The CLI validates the host archive before upload. Reuse the device decoder
-// without copying the archive back for every warm-up and timed call.
-namespace WALTZ::gpu {
-template<class T>
-size_t decompress_impl(char* archive, T* output, const Config& config, Stream stream);
-}
-
-#if defined(WALTZ_CLI_CUDA)
-namespace backend = WALTZ::cuda;
-#else
-namespace backend = WALTZ::hip;
-#endif
+#define WALTZ_API(name) WALTZ_GPU_API(name)
 #endif
 
 namespace {
@@ -61,9 +50,13 @@ const char* next_arg(int argc, char** argv, int& i, std::string_view flag) {
     return argv[i];
 }
 
-WALTZ::Config parse(int argc, char** argv, const char*& input,
+WaltzConfig parse(int argc, char** argv, const char*& input,
                     const char*& archive, const char*& output) {
-    WALTZ::Config cfg;
+    waltz_type type = FP32;
+    int rank = 0;
+    uint32_t dims[3] = {};
+    waltz_error_mode error_mode = WALTZ_ABS;
+    double bound = 0;
     input = archive = output = nullptr;
     bool has_bound = false;
     for (int i = 1; i < argc; ++i) {
@@ -72,7 +65,7 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
             usage(argv[0]);
             std::exit(EXIT_SUCCESS);
         } else if (flag == "-f" || flag == "-d") {
-            cfg.type = flag == "-d" ? FP64 : FP32;
+            type = flag == "-d" ? FP64 : FP32;
         } else if (flag == "-i") {
             input = next_arg(argc, argv, i, flag);
         } else if (flag == "-z") {
@@ -80,8 +73,7 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
         } else if (flag == "-o") {
             output = next_arg(argc, argv, i, flag);
         } else if (flag == "-2" || flag == "-3") {
-            const int rank = flag[1] - '0';
-            uint32_t dims[3];
+            rank = flag[1] - '0';
             for (int axis = 0; axis < rank; ++axis) {
                 const std::string_view token = next_arg(argc, argv, i, flag);
                 const char* end = token.data() + token.size();
@@ -89,21 +81,18 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
                 if (result.ec != std::errc{} || result.ptr != end)
                     throw std::invalid_argument("Invalid dimension");
             }
-            cfg.setDims(dims, dims + rank);
         } else if (flag == "-M") {
             const std::string_view mode = next_arg(argc, argv, i, flag);
             const char* value = next_arg(argc, argv, i, flag);
             char* end;
             errno = 0;
-            const double bound = std::strtod(value, &end);
+            bound = std::strtod(value, &end);
             if (value == end || *end || errno == ERANGE)
                 throw std::invalid_argument("Invalid error bound");
             if (mode == "REL" || mode == "rel") {
-                cfg.errorBoundMode = WALTZ_REL;
-                cfg.relErrorBound = bound;
+                error_mode = WALTZ_REL;
             } else if (mode == "ABS" || mode == "abs") {
-                cfg.errorBoundMode = WALTZ_ABS;
-                cfg.absErrorBound = bound;
+                error_mode = WALTZ_ABS;
             } else {
                 throw std::invalid_argument("Expected -M REL or -M ABS");
             }
@@ -114,8 +103,13 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
     }
     if (!archive || (input != nullptr) != has_bound || (!input && !output))
         throw std::invalid_argument("Use -i and -M with -z to compress, or -z and -o to decompress");
-    if (input) cfg.validate();
-    else cfg.validateShape();
+    if (!rank) throw std::invalid_argument("Use -2 or -3 to specify the field dimensions");
+    WaltzConfig cfg = rank == 2 ? WaltzConfig(dims[0], dims[1]) : WaltzConfig(dims[0], dims[1], dims[2]);
+    cfg.type = type;
+    cfg.errorBoundMode = error_mode;
+    if (error_mode == WALTZ_REL) cfg.relErrorBound = bound;
+    else cfg.absErrorBound = bound;
+    cfg.validate();
     return cfg;
 }
 
@@ -131,7 +125,7 @@ void print_time(const char* operation, size_t bytes, double ms) {
 }
 
 template<class T>
-void compress(WALTZ::Config cfg, const char* input, const char* archive, int warmups) {
+void compress(WaltzConfig cfg, const char* input, const char* archive, int warmups) {
     T* ori_data = WALTZ::readfile<T>(input, cfg.num);
 #if !defined(WALTZ_CLI_CPU)
     T* d_ori_data = nullptr;
@@ -144,40 +138,46 @@ void compress(WALTZ::Config cfg, const char* input, const char* archive, int war
     // Scan once before warm-up and timing. ABS does not need a range scan.
     if (cfg.errorBoundMode == WALTZ_REL) {
 #if defined(WALTZ_CLI_CPU)
-        const double range = backend::value_range(ori_data, cfg.num);
+        const double range = Waltz_cpu_value_range(ori_data, cfg.num, cfg.type);
 #else
-        const double range = backend::value_range(d_ori_data, cfg.num, stream);
+        const double range = WALTZ_GPU_API(value_range)(d_ori_data, cfg.num, cfg.type, stream);
 #endif
+        if (range < 0) throw std::runtime_error(WALTZ_API(last_error)());
         cfg.absErrorBound = cfg.relErrorBound * range;
         if (!std::isfinite(cfg.absErrorBound) || (range != 0 && cfg.absErrorBound == 0))
             throw std::range_error("REL bound is outside the absolute error range");
         cfg.errorBoundMode = WALTZ_ABS;
     }
 
+    const size_t capacity = WALTZ_API(compressed_buffer_capacity)(&cfg);
+    if (!capacity) throw std::runtime_error(WALTZ_API(last_error)());
 #if defined(WALTZ_CLI_CPU)
-    const size_t capacity = backend::compressed_buffer_capacity(cfg);
     char* comp_data = new char[capacity];
     for (int i = 0; i < warmups; ++i)
-        backend::compress(cfg, ori_data, comp_data, capacity);
+        if (!Waltz_cpu_compress(&cfg, ori_data, comp_data, capacity))
+            throw std::runtime_error(WALTZ_API(last_error)());
 
     const std::chrono::steady_clock::time_point start =
         report_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const size_t used = backend::compress(cfg, ori_data, comp_data, capacity);
+    const size_t used = Waltz_cpu_compress(&cfg, ori_data, comp_data, capacity);
+    if (!used) throw std::runtime_error(WALTZ_API(last_error)());
     if (report_time) {
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
         print_time("compress", cfg.bytes(), elapsed.count());
     }
     std::printf("  Compression Ratio = %.5f\n", double(cfg.bytes()) / used);
 #else
-    check(WALTZ_GPU(Malloc)(&d_comp_data, backend::compressed_buffer_capacity(cfg)));
+    check(WALTZ_GPU(Malloc)(&d_comp_data, capacity));
     WALTZ::Waltz_report_enabled = false;
     for (int i = 0; i < warmups; ++i)
-        backend::compress(cfg, d_ori_data, d_comp_data, stream);
+        if (!WALTZ_GPU_API(compress)(&cfg, d_ori_data, d_comp_data, capacity, stream))
+            throw std::runtime_error(WALTZ_API(last_error)());
     WALTZ::Waltz_report_enabled = true;
 
     std::optional<WALTZ::gpu::Timer> timer;
     if (report_time) timer.emplace().start(stream);
-    const size_t used = backend::compress(cfg, d_ori_data, d_comp_data, stream);
+    const size_t used = WALTZ_GPU_API(compress)(&cfg, d_ori_data, d_comp_data, capacity, stream);
+    if (!used) throw std::runtime_error(WALTZ_API(last_error)());
     if (timer) {
         timer->record_stop(stream);
         check(WALTZ_GPU(EventSynchronize)(timer->end));
@@ -197,12 +197,13 @@ void compress(WALTZ::Config cfg, const char* input, const char* archive, int war
 }
 
 template<class T>
-void decompress(const WALTZ::Config& cfg, const char* archive, const char* output, const char* original, int warmups) {
+void decompress(const WaltzConfig& cfg, const char* archive, const char* output, const char* original, int warmups) {
     std::ifstream file(archive, std::ios::binary | std::ios::ate);
     if (!file || file.tellg() < static_cast<std::streamoff>(WALTZ::BlobSize))
         throw std::runtime_error("Cannot read compressed file or header is incomplete");
     const size_t size = static_cast<size_t>(file.tellg());
-    const size_t limit = backend::archive_size_limit(cfg);
+    const size_t limit = WALTZ_API(archive_size_limit)(&cfg);
+    if (!limit) throw std::runtime_error(WALTZ_API(last_error)());
     if (size > limit) throw std::runtime_error("Archive exceeds capacity for this shape");
     char* comp_data = new char[size];
     if (!file.seekg(0) || !file.read(comp_data, size)) {
@@ -213,11 +214,13 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
 #if defined(WALTZ_CLI_CPU)
     T* decomp_data = new T[cfg.num];
     for (int i = 0; i < warmups; ++i)
-        backend::decompress(cfg, comp_data, size, decomp_data);
+        if (!Waltz_cpu_decompress(&cfg, comp_data, size, decomp_data, cfg.bytes()))
+            throw std::runtime_error(WALTZ_API(last_error)());
 
     const std::chrono::steady_clock::time_point start =
         report_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const size_t bytes = backend::decompress(cfg, comp_data, size, decomp_data);
+    const size_t bytes = Waltz_cpu_decompress(&cfg, comp_data, size, decomp_data, cfg.bytes());
+    if (!bytes) throw std::runtime_error(WALTZ_API(last_error)());
     if (report_time) {
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
         print_time("decompress", cfg.bytes(), elapsed.count());
@@ -235,12 +238,12 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
     check(WALTZ_GPU(MemcpyAsync)(d_comp_data, comp_data, size, WALTZ_GPU(MemcpyHostToDevice), stream));
     WALTZ::Waltz_report_enabled = false;
     for (int i = 0; i < warmups; ++i)
-        WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
+        WALTZ::gpu::decompress(cfg, comp_data, d_comp_data, d_decomp_data, stream);
     WALTZ::Waltz_report_enabled = true;
 
     std::optional<WALTZ::gpu::Timer> timer;
     if (report_time) timer.emplace().start(stream);
-    const size_t bytes = WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
+    const size_t bytes = WALTZ::gpu::decompress(cfg, comp_data, d_comp_data, d_decomp_data, stream);
     if (timer) {
         timer->record_stop(stream);
         check(WALTZ_GPU(EventSynchronize)(timer->end));
@@ -274,7 +277,7 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
 }
 
 template<class T>
-void run(const WALTZ::Config& cfg, const char* input, const char* archive, const char* output) {
+void run(const WaltzConfig& cfg, const char* input, const char* archive, const char* output) {
     int warmups = 0;
     if (const char* value = std::getenv("WALTZ_WARMUP")) {
         const char* end = value + std::string_view(value).size();
@@ -294,7 +297,7 @@ int main(int argc, char** argv) try {
         return EXIT_FAILURE;
     }
     const char *input, *archive, *output;
-    const WALTZ::Config cfg = parse(argc, argv, input, archive, output);
+    const WaltzConfig cfg = parse(argc, argv, input, archive, output);
     if (cfg.type == FP64) run<double>(cfg, input, archive, output);
     else run<float>(cfg, input, archive, output);
     return EXIT_SUCCESS;

@@ -1,7 +1,6 @@
 # Waltz CPU
 
-The CPU library supports the [shared C++ API](../../README.md#library-api)
-and a [C99 API](#c99-api).
+The CPU library shares the [C99 and C++17 API](../../README.md#library-api) with CUDA and HIP.
 CPU builds work independently of the CUDA and HIP toolchains.
 [include/](include/) contains private CPU headers, [src/](src/) contains
 the C++ source files, and [tests/](tests/) contains CPU tests. Only the
@@ -16,29 +15,19 @@ ctest --test-dir build-cpu --output-on-failure
 cmake --install build-cpu --prefix "$PWD/install-cpu"
 ```
 
-## C++ API
+## C and C++ API
 
-Include `<waltz.hpp>` and link `waltz_cpu` (in-tree target `Waltz::cpu`).
-The [host example](../../README.md#host-round-trip-and-quality-analysis)
-uses `WALTZ::cpu::compress` and `WALTZ::cpu::decompress` with host buffers.
-Pass either ABS or REL directly to `compress`. Use `WALTZ::cpu::value_range`
-if you need the input range separately.
+Include [waltz.h](../../include/waltz.h) and link `waltz_cpu` (CMake target
+`Waltz::cpu`). The [C99 test](../../common/tests/c_api.c) and
+[C++ example](../../README.md#host-round-trip-and-quality-analysis) call
+`Waltz_cpu_compress` and `Waltz_cpu_decompress` with the same `WaltzConfig`.
+Use ABS or REL directly. Both calls return bytes written or zero on error.
+Read `Waltz_cpu_last_error()` before the next operation on the calling thread.
 
-## C99 API
-
-Include [waltz_cpu.h](../../include/waltz_cpu.h). Set `waltz_cpu_config.type`
-to `FP32` or `FP64` from the shared [waltz_type](../../include/types.h) enum.
-
-Set `nz = 1` for a 2D field and supply a resolved `absolute_error` when
-encoding. For REL use `fraction * (maximum - minimum)`. A zero tolerance
-requires a constant field. Allocate the archive with
-`waltz_cpu_max_compressed_bytes(&cfg)`. Pass the configuration directly to
-`waltz_cpu_compress` and `waltz_cpu_decompress`. Both return 0 on success
-and -1 on failure. Read `waltz_cpu_last_error()` on the calling thread
-before its next compression or decompression.
-
-Both APIs reuse temporary memory on the calling thread. The allocation
-grows with the largest field processed and is freed when the thread exits.
+The default `backend` value, `WALTZ_CPU_AUTO`, selects AVX-512, AVX2 or scalar
+code at runtime. Use `WALTZ_CPU_SCALAR` or `WALTZ_CPU_AVX2` to force a backend.
+The latter requires AVX2, FMA and BMI2. Temporary memory grows to fit the
+largest field on each calling thread and is freed when the thread exits.
 
 ## Command line
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "types.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <stdexcept>
 #include <type_traits>
 
@@ -15,42 +17,36 @@ template<class T> constexpr waltz_type sample_type() {
     return std::is_same_v<T, float> ? FP32 : FP64;
 }
 
-struct Config {
-    // X is contiguous. Explicit rank preserves singleton axes, even (x,y,1).
-    uint32_t dimx = 1, dimy = 1, dimz = 1;
-    uint8_t ndims = 0;
-    uint64_t num = 0;
-    waltz_type type = FP32;
-    waltz_error_mode errorBoundMode = WALTZ_ABS;
-    double absErrorBound = 0;
-    double relErrorBound = 0;
+} // namespace WALTZ
+#endif
 
-    Config() = default;
-    template<class... Dims, std::enable_if_t<(std::is_integral_v<Dims> && ...), int> = 0>
-    explicit Config(Dims... dims) {
-        const uint64_t extents[] = {static_cast<uint64_t>(dims)...};
-        setDims(extents, extents + sizeof...(dims));
+/* X varies fastest. For 2D set dimz=1 and ndims=2. num is dimx*dimy*dimz. */
+typedef struct WaltzConfig {
+    uint32_t dimx, dimy, dimz;
+    uint8_t ndims;
+    uint64_t num;
+    waltz_type type;
+    waltz_error_mode errorBoundMode;
+    double absErrorBound, relErrorBound;
+    waltz_cpu_backend backend;  /* CPU only. Zero selects automatic dispatch. */
+
+#ifdef __cplusplus
+    WaltzConfig() : dimx(1), dimy(1), dimz(1), ndims(0), num(0), type(FP32),
+                    errorBoundMode(WALTZ_ABS), absErrorBound(0), relErrorBound(0),
+                    backend(WALTZ_CPU_AUTO) {}
+
+    WaltzConfig(uint64_t x, uint64_t y) : WaltzConfig(x, y, 1) {
+        ndims = 2;
     }
 
-    template<class Iter> uint64_t setDims(Iter first, Iter last) {
-        uint32_t d[3] = {1, 1, 1};
-        uint8_t rank = 0;
-        uint64_t count = 1;
-        for (; first != last; ++first) {
-            const uint64_t n = static_cast<uint64_t>(*first);
-            if (rank == 3 || !n || n > UINT32_MAX)
-                throw std::invalid_argument("Expected two or three positive uint32 dimensions");
-            if (count > UINT64_MAX / n)
-                throw std::overflow_error("Waltz element count overflow");
-            d[rank++] = static_cast<uint32_t>(n);
-            count *= n;
-        }
-        if (rank < 2) throw std::invalid_argument("Waltz requires a 2D or 3D shape");
-        ndims = rank;
-        dimx = d[0];
-        dimy = d[1];
-        dimz = d[2];
-        return num = count;
+    WaltzConfig(uint64_t x, uint64_t y, uint64_t z) : WaltzConfig() {
+        if (!x || !y || !z || x > (UINT32_MAX / 2u) / y / z)
+            throw std::invalid_argument("Invalid Waltz dimensions");
+        dimx = uint32_t(x);
+        dimy = uint32_t(y);
+        dimz = uint32_t(z);
+        ndims = 3;
+        num = x * y * z;
     }
 
     // Decode only uses the shape and sample type. The error bound is stored
@@ -66,11 +62,6 @@ struct Config {
             throw std::overflow_error("Waltz field exceeds address space");
     }
 
-    template<class T> void checkType() const {
-        if (type != sample_type<T>())
-            throw std::invalid_argument("Buffer type disagrees with Config::type");
-    }
-
     // For a validated shape. validateShape() checks the product fits size_t.
     size_t bytes() const noexcept { return size_t(num) * unsigned(type); }
 
@@ -83,6 +74,9 @@ struct Config {
             throw std::invalid_argument("Expected ABS or a finite, positive REL bound");
         }
     }
-};
+#endif
+} WaltzConfig;
 
-} // namespace WALTZ
+#ifdef __cplusplus
+static_assert(std::is_standard_layout_v<WaltzConfig> && std::is_trivially_copyable_v<WaltzConfig>);
+#endif

@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -30,10 +29,12 @@ template <typename T> T* readfile(const char* path, std::size_t count) {
         throw std::invalid_argument(std::string("Cannot open input: ") + path);
     if (static_cast<std::streamoff>(file.tellg()) != bytes)
         throw std::invalid_argument("File size is not equal to the input setting");
-    std::unique_ptr<T[]> data(new T[count]);
-    if (!file.seekg(0) || !file.read(reinterpret_cast<char*>(data.get()), bytes))
+    T* data = new T[count];
+    if (!file.seekg(0) || !file.read(reinterpret_cast<char*>(data), bytes)) {
+        delete[] data;
         throw std::runtime_error(std::string("Cannot read input: ") + path);
-    return data.release();
+    }
+    return data;
 }
 
 template <typename T>

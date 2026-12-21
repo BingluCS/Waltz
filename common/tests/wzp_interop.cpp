@@ -1,32 +1,14 @@
 #include "fused_line.hpp"
 #include "wzp_cpu.hpp"
-#include <hip/hip_runtime.h>
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
 
 namespace {
-void check(hipError_t status) {
-    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
-}
-template<class T> struct Device {
-    T* data = nullptr;
-    explicit Device(size_t n) { check(hipMalloc(&data, n*sizeof(T))); }
-    ~Device() { if (data) (void)hipFree(data); }
-    Device(const Device&) = delete;
-    void load(const std::vector<T>& v) {
-        check(hipMemcpy(data, v.data(), v.size()*sizeof(T), hipMemcpyHostToDevice));
-    }
-    std::vector<T> read(size_t n) const {
-        std::vector<T> v(n);
-        check(hipMemcpy(v.data(), data, n*sizeof(T), hipMemcpyDeviceToHost));
-        return v;
-    }
-};
+using waltz_test::Device;
 
-void run(unsigned n, unsigned pattern) {
+void run(waltz_test::Encoder& encoder, unsigned n, unsigned pattern) {
     using namespace WALTZ::lossless;
     std::vector<uint16_t> mag(n);
     std::vector<uint32_t> signs((n+31)/32);
@@ -49,22 +31,17 @@ void run(unsigned n, unsigned pattern) {
     const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size(),false);
     expected.resize(size);
     Device<uint16_t> in(n);
-    Device<uint32_t> bits((n+31)/32), result(1);
+    Device<uint32_t> bits(signs.size());
+    Device<uint8_t> out(wzp_maxsize(n)), archive(size);
     in.load(mag);
     bits.load(signs);
-    Device<uint8_t> wire_buffer(wzp_maxsize(n));
-    auto compare=[&] {
-        const size_t actual=wzp_encoded_size(result.read(1)[0]);
-        if(actual!=size) throw std::runtime_error("archive length");
-        std::vector<uint8_t> wire(size);
-        check(hipMemcpy(wire.data(),wire_buffer.data,size,hipMemcpyDeviceToHost));
-        if(wire!=expected) throw std::runtime_error("archive bytes");
-    };
-    encode_into(in.data,bits.data,n,0,result.data,wire_buffer.data,wzp_maxsize(n));
-    compare();
-    Device<uint8_t> archive(size);
+    if (encoder.encode(in.p, bits.p, n, nullptr, out.p, wzp_maxsize(n)) != size)
+        throw std::runtime_error("archive length");
+    std::vector<uint8_t> wire(size);
+    out.read(wire);
+    if (wire != expected) throw std::runtime_error("archive bytes");
     archive.load(expected);
-    if (!waltz_test::FusedLine(n).verify(archive.data, mag, signs))
+    if (!waltz_test::FusedLine(n).verify(archive.p, mag, signs))
         throw std::runtime_error("decoded magnitudes or signs");
 }
 }
@@ -72,9 +49,10 @@ void run(unsigned n, unsigned pattern) {
 int main() {
     unsigned n=0, pattern=0;
     try {
+        waltz_test::Encoder encoder;
         for (unsigned size : {1u,31u,32u,8191u,8192u,8193u,16u*8192+31u,19u*8192+7u}) {
             n=size;
-            for (pattern=0;pattern<5;++pattern) run(n,pattern);
+            for (pattern=0;pattern<5;++pattern) run(encoder,n,pattern);
         }
         std::puts("40/40 scalar-wire and device-decode fixtures passed");
         return 0;

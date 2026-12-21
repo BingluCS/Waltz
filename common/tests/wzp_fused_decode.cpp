@@ -1,6 +1,5 @@
 // Check fused inverse reorder/dequant against an independent CPU octree traversal.
-#include "wzp.hpp"
-#include "Config.hpp"
+#include "fused_line.hpp"
 #include "reorder.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -9,16 +8,13 @@
 #include <type_traits>
 #include <vector>
 
-static void check(cudaError_t e) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s\n", cudaGetErrorString(e));
-        std::exit(2);
-    }
-}
+using WALTZ::gpu::check;
+using waltz_test::Device;
 
 template <typename T>
 static unsigned run(bool small) {
     using namespace WALTZ::lossless;
+    waltz_test::Encoder encoder;
     unsigned cases = 0;
     for (dim3 dims : {dim3(1, 1, 1), dim3(7, 9, 3), dim3(33, 17, 5),
                       dim3(65, 49, 37), dim3(128, 128, 32), dim3(129, 113, 67)}) {
@@ -47,17 +43,13 @@ static unsigned run(bool small) {
                         visit(x, y, z, std::min(16U, dims.x - x),
                               std::min(16U, dims.y - y), std::min(bz, dims.z - z));
             if (permutation.size() != n) std::abort();
-            uint16_t* input;
-            uint32_t *signs, *table;
-            T* output;
             const size_t sign_words = ((n + 8191ULL) / 8192) * 256;
-            check(cudaMalloc(&input, n * sizeof(uint16_t)));
-            check(cudaMalloc(&signs, sign_words * sizeof(uint32_t)));
-            check(cudaMalloc(&table, 8U * 256U * bz * sizeof(uint32_t)));
-            check(cudaMalloc(&output, (n + 1U) * sizeof(T)));
-            WALTZ::lossless::d_build_block_ioffset<<<dim3(bz, 8), 256>>>(
-                table, 16, 16, bz, dims.x, static_cast<size_t>(dims.x) * dims.y, dims);
-            check(cudaGetLastError());
+            Device<uint16_t> input(n);
+            Device<uint32_t> signs(sign_words), table(8U * 256U * bz);
+            Device<T> output(n + 1U);
+            d_build_block_ioffset<<<dim3(bz, 8), 256>>>(
+                table.p, 16, 16, bz, dims.x, static_cast<size_t>(dims.x) * dims.y, dims);
+            check(WALTZ_GPU(GetLastError)());
             std::vector<uint16_t> values(n);
             std::vector<uint32_t> bits(sign_words);
             std::vector<T> expected(n), actual(n);
@@ -75,18 +67,17 @@ static unsigned run(bool small) {
                     const T value = static_cast<T>(values[i]) * q;
                     expected[permutation[i]] = negative ? -value : value;
                 }
-                check(cudaMemcpy(input, values.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice));
-                check(cudaMemcpy(signs, bits.data(), sign_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                encode_into(input, signs, n, 0, nullptr, 0);
-                finish_encode();
+                input.load(values);
+                signs.load(bits);
+                encoder.encode(input.p, signs.p, n);
                 // Exercise the regular-bz2 zero-store path with both allocation
                 // bases and naturally T-aligned subviews (not 16-byte aligned).
                 for (unsigned shift = 0; shift < (bz == 2U ? 2U : 1U); ++shift) {
-                    T* const destination = output + shift;
-                    check(cudaMemset(destination, 0xff, n * sizeof(T)));
+                    T* const destination = output.p + shift;
+                    check(WALTZ_GPU(Memset)(destination, 0xff, n * sizeof(T)));
                     wzp_decode_reordered<T>(WALTZ::WZPConfig::cmpdata, n, destination,
-                                            table, q, dims, bz, nullptr);
-                    check(cudaMemcpy(actual.data(), destination, n * sizeof(T), cudaMemcpyDeviceToHost));
+                                            table.p, q, dims, bz, nullptr);
+                    output.read(actual, shift);
                     for (uint32_t i = 0; i < n; ++i) {
                         if (actual[i] != expected[i]) {
                             std::fprintf(stderr, "FAIL sizeof(T)=%zu dims=%u,%u,%u bz=%u pattern=%u shift=%u i=%u\n",
@@ -97,8 +88,6 @@ static unsigned run(bool small) {
                     ++cases;
                 }
             }
-            check(cudaFree(input)); check(cudaFree(signs));
-            check(cudaFree(table)); check(cudaFree(output));
         }
     }
     return cases;

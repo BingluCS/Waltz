@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <memory>
 #include <string>
 #include <string_view>
 
@@ -111,23 +110,32 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
 
 #if !defined(WALTZ_CLI_CPU)
 using WALTZ::gpu::check;
-
-struct Stream {
-    WALTZ::gpu::Stream handle{};
-    Stream() { check(WALTZ_GPU(StreamCreate)(&handle)); }
-    ~Stream() { (void)WALTZ_GPU(StreamDestroy)(handle); }
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-};
-
-template<class T>
-auto allocate(size_t count) {
-    void* ptr = nullptr;
-    check(WALTZ_GPU(Malloc)(&ptr, count * sizeof(T)));
-    auto release = [](T* p) { (void)WALTZ_GPU(Free)(p); };
-    return std::unique_ptr<T, decltype(release)>(static_cast<T*>(ptr), release);
-}
 #endif
+
+// One set of buffers per CLI operation. Release partial allocations on errors too.
+template<class T> struct Buffers {
+    T* samples = nullptr;
+    T* original = nullptr;
+    char* encoded = nullptr;
+#if !defined(WALTZ_CLI_CPU)
+    T* d_samples = nullptr;
+    char* d_encoded = nullptr;
+    WALTZ::gpu::Stream stream = nullptr;
+#endif
+    Buffers() = default;
+    Buffers(const Buffers&) = delete;
+    Buffers& operator=(const Buffers&) = delete;
+    ~Buffers() {
+#if !defined(WALTZ_CLI_CPU)
+        if (d_encoded) (void)WALTZ_GPU(Free)(d_encoded);
+        if (d_samples) (void)WALTZ_GPU(Free)(d_samples);
+        if (stream) (void)WALTZ_GPU(StreamDestroy)(stream);
+#endif
+        delete[] encoded;
+        delete[] samples;
+        delete[] original;
+    }
+};
 
 template<class F>
 size_t measure(const char* operation, size_t bytes, F call, [[maybe_unused]] void* stream = nullptr) {
@@ -156,30 +164,31 @@ size_t measure(const char* operation, size_t bytes, F call, [[maybe_unused]] voi
 
 template<class T>
 void compress(const WALTZ::Config& cfg, const char* input, const char* archive) {
-    std::unique_ptr<T[]> samples(WALTZ::readfile<T>(input, cfg.num));
+    Buffers<T> b;
+    b.samples = WALTZ::readfile<T>(input, cfg.num);
 #if defined(WALTZ_CLI_CPU)
-    const auto resolved = backend::resolve(cfg, samples.get());
+    const auto resolved = backend::resolve(cfg, b.samples);
     const size_t capacity = backend::compressed_buffer_capacity(resolved);
-    std::unique_ptr<char[]> encoded(new char[capacity]);
+    b.encoded = new char[capacity];
     const size_t used = measure("compress", cfg.bytes(), [&] {
-        return backend::compress(resolved, samples.get(), encoded.get(), capacity);
+        return backend::compress(resolved, b.samples, b.encoded, capacity);
     });
     std::printf("  Compression Ratio = %.5f\n", double(cfg.bytes()) / used);
 #else
-    Stream stream;
-    auto src = allocate<T>(cfg.num);
-    check(WALTZ_GPU(Memcpy)(src.get(), samples.get(), cfg.bytes(), WALTZ_GPU(MemcpyHostToDevice)));
-    const auto resolved = backend::resolve(cfg, src.get(), stream.handle);
-    auto dst = allocate<char>(backend::compressed_buffer_capacity(resolved));
+    check(WALTZ_GPU(StreamCreate)(&b.stream));
+    check(WALTZ_GPU(Malloc)(&b.d_samples, cfg.bytes()));
+    check(WALTZ_GPU(Memcpy)(b.d_samples, b.samples, cfg.bytes(), WALTZ_GPU(MemcpyHostToDevice)));
+    const auto resolved = backend::resolve(cfg, b.d_samples, b.stream);
+    check(WALTZ_GPU(Malloc)(&b.d_encoded, backend::compressed_buffer_capacity(resolved)));
     const size_t used = measure("compress", cfg.bytes(), [&] {
-        return backend::compress(resolved, src.get(), dst.get(), stream.handle);
-    }, stream.handle);
+        return backend::compress(resolved, b.d_samples, b.d_encoded, b.stream);
+    }, b.stream);
     if (resolved.absErrorBound == 0)
         std::printf("  Compression Ratio = %.5f (constant field, %zu bytes)\n", double(cfg.bytes()) / used, used);
-    std::unique_ptr<char[]> encoded(new char[used]);
-    check(WALTZ_GPU(Memcpy)(encoded.get(), dst.get(), used, WALTZ_GPU(MemcpyDeviceToHost)));
+    b.encoded = new char[used];
+    check(WALTZ_GPU(Memcpy)(b.encoded, b.d_encoded, used, WALTZ_GPU(MemcpyDeviceToHost)));
 #endif
-    WALTZ::writefile(archive, encoded.get(), used);
+    WALTZ::writefile(archive, b.encoded, used);
 }
 
 template<class T>
@@ -194,34 +203,35 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
     const size_t limit = WALTZ::compressed_buffer_capacity<T>(cfg.num);
 #endif
     if (size > limit) throw std::runtime_error("Archive exceeds capacity for this shape");
-    std::unique_ptr<char[]> encoded(new char[size]);
-    if (!file.seekg(0) || !file.read(encoded.get(), size))
+    Buffers<T> b;
+    b.encoded = new char[size];
+    if (!file.seekg(0) || !file.read(b.encoded, size))
         throw std::runtime_error("Cannot read compressed file");
 
 #if defined(WALTZ_CLI_CPU)
-    std::unique_ptr<T[]> samples(new T[cfg.num]);
+    b.samples = new T[cfg.num];
     const size_t bytes = measure("decompress", cfg.bytes(), [&] {
-        return backend::decompress(cfg, encoded.get(), size, samples.get());
+        return backend::decompress(cfg, b.encoded, size, b.samples);
     });
     std::printf("  Compression Ratio = %.5f\n", double(bytes) / size);
 #else
     // Validate the host archive once before upload and use the trusted device entry point.
-    WALTZ::validate_archive<T>(encoded.get(), size, cfg.dimx, cfg.dimy, cfg.dimz);
-    Stream stream;
-    auto src = allocate<char>(size);
-    auto dst = allocate<T>(cfg.num);
-    check(WALTZ_GPU(MemcpyAsync)(src.get(), encoded.get(), size, WALTZ_GPU(MemcpyHostToDevice), stream.handle));
+    WALTZ::validate_archive<T>(b.encoded, size, cfg.dimx, cfg.dimy, cfg.dimz);
+    check(WALTZ_GPU(StreamCreate)(&b.stream));
+    check(WALTZ_GPU(Malloc)(&b.d_encoded, size));
+    check(WALTZ_GPU(Malloc)(&b.d_samples, cfg.bytes()));
+    check(WALTZ_GPU(MemcpyAsync)(b.d_encoded, b.encoded, size, WALTZ_GPU(MemcpyHostToDevice), b.stream));
     const size_t bytes = measure("decompress", cfg.bytes(), [&] {
-        return WALTZ::d_decompress<T>(cfg, src.get(), dst.get(), nullptr, stream.handle);
-    }, stream.handle);
-    std::unique_ptr<T[]> samples(new T[cfg.num]);
-    check(WALTZ_GPU(Memcpy)(samples.get(), dst.get(), cfg.bytes(), WALTZ_GPU(MemcpyDeviceToHost)));
+        return WALTZ::d_decompress<T>(cfg, b.d_encoded, b.d_samples, nullptr, b.stream);
+    }, b.stream);
+    b.samples = new T[cfg.num];
+    check(WALTZ_GPU(Memcpy)(b.samples, b.d_samples, cfg.bytes(), WALTZ_GPU(MemcpyDeviceToHost)));
 #endif
     if (bytes != cfg.bytes()) throw std::runtime_error("Unexpected decompressed size");
-    WALTZ::writefile(output, samples.get(), cfg.num);
+    WALTZ::writefile(output, b.samples, cfg.num);
     if (original) {
-        std::unique_ptr<T[]> input(WALTZ::readfile<T>(original, cfg.num));
-        statistic(input.get(), samples.get(), cfg.num);
+        b.original = WALTZ::readfile<T>(original, cfg.num);
+        statistic(b.original, b.samples, cfg.num);
     }
 }
 

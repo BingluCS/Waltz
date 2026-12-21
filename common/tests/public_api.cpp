@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -45,21 +44,21 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
             cfg.errorBoundMode == mode, "bound resolution");
     const waltz_cpu_config c{uint32_t(cfg.dimx), uint32_t(cfg.dimy), uint32_t(cfg.dimz),
                              cfg.type, eb, WALTZ_CPU_AUTO};
-    std::unique_ptr<waltz_cpu_workspace, decltype(&waltz_cpu_destroy)>
-        ws(waltz_cpu_create(), waltz_cpu_destroy);
     std::vector<char> expected(waltz_cpu_max_compressed_bytes(&c));
     size_t size = 0;
-    require(ws && !waltz_cpu_compress(ws.get(), &c, x.data(), expected.data(), expected.size(), &size),
-            "C encode failed");
     std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
     const size_t used = cpu::compress(cfg, x.data(), archive.data(), archive.size());
+    waltz_cpu_workspace* ws = waltz_cpu_create();
+    const bool encoded = ws && !waltz_cpu_compress(ws, &c, x.data(), expected.data(), expected.size(), &size);
+    const bool decoded = encoded && !waltz_cpu_decompress(ws, &c, archive.data(), used, ref.data(), cfg.bytes());
+    waltz_cpu_destroy(ws);
+    require(encoded, "C encode failed");
+    require(decoded, "C decode failed");
     require(used == size && !std::memcmp(archive.data(), expected.data(), size), "archive mismatch");
     WALTZ::validate_archive<T>(archive.data(), used, cfg.dimx, cfg.dimy, cfg.dimz);
     require(cpu::compress(resolved, x.data(), archive.data()) == used &&
             !std::memcmp(archive.data(), expected.data(), size), "resolved archive mismatch");
     if (constant) require(used == 32, "constant REL did not produce a 32-byte record");
-    require(!waltz_cpu_decompress(ws.get(), &c, archive.data(), used, ref.data(), cfg.bytes()),
-            "C decode failed");
     Config reader = cfg;
     reader.errorBoundMode = WALTZ_REL;
     reader.relErrorBound = 0; // A reader does not need the encoder's bound.

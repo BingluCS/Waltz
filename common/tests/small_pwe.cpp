@@ -1,17 +1,15 @@
 #include "packed_pwe.cuh"
 #include "packed_pwe.hpp"
+#include "gpu_test.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
 namespace pw=WALTZ::packed_pwe;
 
-static void check(WALTZ::gpu::Error e){if(e!=WALTZ_GPU(Success))throw std::runtime_error(WALTZ_GPU(GetErrorString)(e));}
-template<class T> struct Device {
-    T* p{};
-    explicit Device(size_t n){check(WALTZ_GPU(Malloc)(&p,n*sizeof(T)));}
-    ~Device(){(void)WALTZ_GPU(Free)(p);}
-};
+using waltz_test::Device;
+using WALTZ::gpu::check;
+
 template<class T> void test(unsigned n,unsigned pattern) {
     const unsigned ng=pw::groups(n), volume=n*9+1;
     const double step=1.875;
@@ -27,19 +25,19 @@ template<class T> void test(unsigned n,unsigned pattern) {
     waltz_cpu_detail::pack_repairs(ix.data(),residual.data(),n,step,expected.data());
     Device<unsigned> keys(n),sizes(ng),offsets(ng+1);
     Device<T> values(n),out(volume);Device<uint8_t> slots(ng*pw::slot_bytes<T>),archive(length);
-    check(WALTZ_GPU(Memcpy)(keys.p,ix.data(),4*n,WALTZ_GPU(MemcpyHostToDevice)));
-    check(WALTZ_GPU(Memcpy)(values.p,residual.data(),sizeof(T)*n,WALTZ_GPU(MemcpyHostToDevice)));
+    keys.load(ix);
+    values.load(residual);
     pw::encode_groups<T><<<ng,128>>>(keys.p,values.p,n,step,slots.p,sizes.p);
     pw::directory<<<1,256>>>(sizes.p,offsets.p,ng);
     unsigned bytes;check(WALTZ_GPU(Memcpy)(&bytes,offsets.p+ng,4,WALTZ_GPU(MemcpyDeviceToHost)));
     if(bytes!=length)throw std::runtime_error("CPU/GPU PWE size mismatch");
     pw::assemble<T><<<ng,128>>>(slots.p,offsets.p,step,archive.p);
-    check(WALTZ_GPU(Memcpy)(wire.data(),archive.p,length,WALTZ_GPU(MemcpyDeviceToHost)));
+    archive.read(wire);
     if(wire!=expected)throw std::runtime_error("CPU/GPU PWE wire mismatch");
     std::fill(restored.begin(),restored.end(),T(10));
-    check(WALTZ_GPU(Memcpy)(out.p,restored.data(),volume*sizeof(T),WALTZ_GPU(MemcpyHostToDevice)));
+    out.load(restored);
     pw::apply<T><<<ng,128>>>(out.p,archive.p,n,bytes,volume);
-    check(WALTZ_GPU(Memcpy)(restored.data(),out.p,volume*sizeof(T),WALTZ_GPU(MemcpyDeviceToHost)));
+    out.read(restored);
     if(std::memcmp(ref.data(),restored.data(),volume*sizeof(T)))throw std::runtime_error("nonidentical PWE reconstruction");
 }
 int main()try {

@@ -7,7 +7,6 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -61,8 +60,10 @@ void files(const char* path) {
 
     const float samples[] = {-0.0f, -1.25f, 10.5f};
     WALTZ::writefile(path, samples, 3);
-    std::unique_ptr<float[]> read(WALTZ::readfile<float>(path, 3));
-    check(!std::memcmp(read.get(), samples, sizeof(samples)), "binary file round trip");
+    float* read = WALTZ::readfile<float>(path, 3);
+    const bool exact = !std::memcmp(read, samples, sizeof(samples));
+    delete[] read;
+    check(exact, "binary file round trip");
     rejects([&] { delete[] WALTZ::readfile<float>(path, 4); });
 
     const unsigned char partial[sizeof(float) + 1]{};

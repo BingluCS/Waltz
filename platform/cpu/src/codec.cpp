@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -521,10 +520,13 @@ int waltz_cpu_decompress(waltz_cpu_workspace *w, const waltz_cpu_config *c, cons
 namespace WALTZ::cpu {
 namespace {
 waltz_cpu_workspace* workspace() {
-    static thread_local std::unique_ptr<waltz_cpu_workspace, decltype(&waltz_cpu_destroy)>
-        cached(waltz_cpu_create(), waltz_cpu_destroy);
-    if (!cached) throw std::bad_alloc();
-    return cached.get();
+    struct Cache {
+        waltz_cpu_workspace* ptr = waltz_cpu_create();
+        ~Cache() { waltz_cpu_destroy(ptr); }
+    };
+    static thread_local Cache cached;
+    if (!cached.ptr) throw std::bad_alloc();
+    return cached.ptr;
 }
 } // namespace
 

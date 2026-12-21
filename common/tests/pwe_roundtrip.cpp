@@ -1,6 +1,6 @@
 // Public headers must compile before either GPU runtime is included.
 #include "waltz.hpp"
-#include "gpu_compat.cuh"
+#include "gpu_test.hpp"
 #include "format/Blob.hpp"
 #include <algorithm>
 #include <cmath>
@@ -11,16 +11,11 @@
 #include <string>
 #include <vector>
 
-static void ck(WALTZ::gpu::Error status) {
-    if (status != WALTZ_GPU(Success)) throw std::runtime_error(WALTZ_GPU(GetErrorString)(status));
-}
+using WALTZ::gpu::check;
+using waltz_test::Device;
+
 static void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
-}
-template<class T> T* gpu(size_t n) {
-    T* data = nullptr;
-    ck(WALTZ_GPU(Malloc)(&data, n*sizeof(T)));
-    return data;
 }
 static size_t align8(size_t n) { return (n+7U)&~size_t(7U); }
 static unsigned compact_cases = 0, native_cases = 0, zero_cases = 0;
@@ -39,17 +34,20 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
     config.errorBoundMode = WALTZ_ABS;
     config.absErrorBound = bound;
     WALTZ::gpu::Stream stream;
-    ck(WALTZ_GPU(StreamCreateWithFlags)(&stream,WALTZ_GPU(StreamNonBlocking)));
-    T* source=gpu<T>(n), *decoded=gpu<T>(n);
+    check(WALTZ_GPU(StreamCreateWithFlags)(&stream,WALTZ_GPU(StreamNonBlocking)));
+    Device<T> src(n), dst(n);
+    T* source = src.p;
+    T* decoded = dst.p;
     const size_t capacity=WALTZ::compressed_buffer_capacity<T>(n);
-    char* archive=gpu<char>(capacity);
-    ck(WALTZ_GPU(MemcpyAsync)(source,input.data(),n*sizeof(T),WALTZ_GPU(MemcpyHostToDevice),stream));
+    Device<char> buffer(capacity);
+    char* archive = buffer.p;
+    check(WALTZ_GPU(MemcpyAsync)(source,input.data(),n*sizeof(T),WALTZ_GPU(MemcpyHostToDevice),stream));
     {
         const size_t bytes=WALTZ::d_compress<T>(config,source,archive,nullptr,stream);
-        ck(WALTZ_GPU(StreamSynchronize)(stream));
+        check(WALTZ_GPU(StreamSynchronize)(stream));
         require(bytes<=capacity,"compressed capacity exceeded");
         WALTZ::WaltzBlobHeader header{};
-        ck(WALTZ_GPU(Memcpy)(&header,archive,sizeof(header),WALTZ_GPU(MemcpyDeviceToHost)));
+        check(WALTZ_GPU(Memcpy)(&header,archive,sizeof(header),WALTZ_GPU(MemcpyDeviceToHost)));
         if (plane)
             require(config.ndims == 2 && header.levels_z == 0 && header.reorder_bz == 1,
                     "native plane acquired a Z level or a multi-plane reorder band");
@@ -60,7 +58,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             require(align8(header.pwe_bytes)<align8(size_t(header.n_pwe)*sizeof(T))+align8(size_t(header.n_pwe)*4),
                     "packed representation expanded");
             double step;
-            ck(WALTZ_GPU(Memcpy)(&step,archive+align8(sizeof(header)+header.mag_comp_bytes),8,WALTZ_GPU(MemcpyDeviceToHost)));
+            check(WALTZ_GPU(Memcpy)(&step,archive+align8(sizeof(header)+header.mag_comp_bytes),8,WALTZ_GPU(MemcpyDeviceToHost)));
             require(step==1.875*bound,"wrong stored repair step");
         } else {
             ++native_cases;
@@ -68,13 +66,14 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         }
         if (!header.n_pwe) ++zero_cases;
         WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream);
-        ck(WALTZ_GPU(Memcpy)(output.data(),decoded,n*sizeof(T),WALTZ_GPU(MemcpyDeviceToHost)));
+        check(WALTZ_GPU(StreamSynchronize)(stream));
+        dst.read(output);
         for (size_t i=0; i<n; ++i) {
             long double error=fabsl(static_cast<long double>(output[i])-input[i]);
             require(std::isfinite(output[i]) && error<=static_cast<long double>(bound),"strict pointwise failure");
         }
         std::vector<char> saved(bytes);
-        ck(WALTZ_GPU(Memcpy)(saved.data(),archive,bytes,WALTZ_GPU(MemcpyDeviceToHost)));
+        buffer.read(saved);
         bool truncated = false;
         try { WALTZ::validate_archive<T>(saved.data(), bytes - 1, dims.x, dims.y, dims.z); }
         catch (const std::runtime_error&) { truncated = true; }
@@ -88,25 +87,38 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             section_offset=align8(end);
         }
         require(section_offset==bytes,"archive section size mismatch");
-        ck(WALTZ_GPU(MemsetAsync)(archive,0,capacity,stream));
-        ck(WALTZ_GPU(MemsetAsync)(decoded,0xff,n*sizeof(T),stream));
-        ck(WALTZ_GPU(MemcpyAsync)(archive,saved.data(),bytes,WALTZ_GPU(MemcpyHostToDevice),stream));
-        WALTZ::d_decompress_checked<T>(config,archive,bytes,decoded,nullptr,stream);
-        ck(WALTZ_GPU(Memcpy)(again.data(),decoded,n*sizeof(T),WALTZ_GPU(MemcpyDeviceToHost)));
-        require(std::memcmp(again.data(),output.data(),n*sizeof(T))==0,"archive round-trip mismatch");
-        auto invalid=header;
-        invalid.flags = 0xd8U | (header.flags & 7U); // Previous transform format.
-        ck(WALTZ_GPU(MemcpyAsync)(archive,&invalid,sizeof(invalid),WALTZ_GPU(MemcpyHostToDevice),stream));
-        bool rejected=false;
-        try { WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream); }
-        catch(const std::runtime_error&) { rejected=true; }
-        require(rejected,"invalid archive flags accepted");
+        const size_t repeated = WALTZ::d_compress<T>(config, source, archive, nullptr, stream);
+        check(WALTZ_GPU(StreamSynchronize)(stream));
+        require(repeated == bytes, "repeated compression changed archive size");
+        std::vector<char> copy(bytes);
+        buffer.read(copy);
+        require(copy == saved, "repeated compression changed archive bytes");
+
+        // Decode an independently allocated, exact-size copy with a poisoned destination.
+        Device<char> fresh(bytes);
+        fresh.load(copy);
+        check(WALTZ_GPU(MemsetAsync)(decoded, 0xff, n * sizeof(T), stream));
+        WALTZ::d_decompress_checked<T>(config, fresh.p, bytes, decoded, nullptr, stream);
+        check(WALTZ_GPU(StreamSynchronize)(stream));
+        dst.read(again);
+        require(!std::memcmp(again.data(), output.data(), n * sizeof(T)),
+                "archive round-trip mismatch");
+
+        auto invalid = header;
+        for (unsigned flags : {0u, 0x20u, 0x57u, 0xc8u, 0xd0u, 0xf8u, 255u, 0xd8u | (header.flags & 7u)}) {
+            invalid.flags = uint8_t(flags);
+            check(WALTZ_GPU(MemcpyAsync)(fresh.p, &invalid, sizeof(invalid), WALTZ_GPU(MemcpyHostToDevice), stream));
+            bool rejected = false;
+            try { WALTZ::d_decompress<T>(config, fresh.p, decoded, nullptr, stream); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "invalid archive flags accepted");
+        }
         std::cout<<"PASS type="<<sizeof(T)<<" shape="<<dims.x<<"x"<<dims.y<<"x"<<dims.z
                  <<" constant="<<constant<<" offset="<<offset<<" pwe="<<header.n_pwe<<"\n";
     }
     if (constant) {
         const T nan=std::numeric_limits<T>::quiet_NaN();
-        ck(WALTZ_GPU(MemcpyAsync)(source,&nan,sizeof(nan),WALTZ_GPU(MemcpyHostToDevice),stream));
+        check(WALTZ_GPU(MemcpyAsync)(source,&nan,sizeof(nan),WALTZ_GPU(MemcpyHostToDevice),stream));
         bool rejected=false;
         try { WALTZ::d_compress<T>(config,source,archive,nullptr,stream); }
         catch(const std::runtime_error&) { rejected=true; }
@@ -116,11 +128,24 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         catch(const std::invalid_argument&) { rejected=true; }
         require(rejected,"default encoder accepted overlapping buffers");
     }
-    ck(WALTZ_GPU(Free)(source));ck(WALTZ_GPU(Free)(decoded));ck(WALTZ_GPU(Free)(archive));ck(WALTZ_GPU(StreamDestroy)(stream));
+    check(WALTZ_GPU(StreamDestroy)(stream));
 }
 
-int main() try {
-    ck(WALTZ_GPU(SetDevice)(0));WALTZ::Waltz_report_enabled=false;
+int main(int argc, char** argv) try {
+    check(WALTZ_GPU(SetDevice)(0));WALTZ::Waltz_report_enabled=false;
+    if (argc == 2 && std::string(argv[1]) == "--halo") {
+        // Short or odd axes, partial tiles and non-power-of-two Morton brick depths.
+        for (dim3 d : {dim3(65,65,65), dim3(65,67,33), dim3(64,64,64), dim3(128,128,128),
+                       dim3(192,192,192), dim3(48,48,48), dim3(32,32,3), dim3(32,32,12),
+                       dim3(17,19,8193), dim3(9,9,9), dim3(7,7,7), dim3(2,2,32), dim3(32,32,2),
+                       dim3(17,19,129), dim3(32,32,98), dim3(32,32,100)}) {
+            roundtrip<float>(d, false, 100.0);
+            roundtrip<double>(d, false, 100.0);
+        }
+        roundtrip<float>(dim3(257,257,257), false, 100.0);
+        roundtrip<double>(dim3(256,256,256), false, 100.0);
+        return 0;
+    }
     for (dim3 dims : {dim3(65,67,33),dim3(64,64,64)}) {
         roundtrip<float>(dims,false,100.0);roundtrip<double>(dims,false,100.0);
         roundtrip<float>(dims,true,0.0);roundtrip<double>(dims,true,0.0);

@@ -41,7 +41,7 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [common/tests](common/tests/) | Public API, analysis, GPU regression and interchange tests |
 | [docs](docs/) | Bitplane stream specification |
 | [platform/cuda](platform/cuda/) | CUDA scheduling, transforms, lossless kernels, tests and diagnostic tool |
-| [platform/hip](platform/hip/) | HIP scheduling, wave64 transforms, lossless kernels and tests |
+| [platform/hip](platform/hip/) | HIP scheduling, wave64 transforms and lossless kernels |
 | [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, and tests |
 | [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
 | [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |

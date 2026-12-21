@@ -5,7 +5,6 @@
 #include "waltz.hpp"
 #include "Precision.hpp"
 #include <limits>
-#include <memory>
 #include <vector>
 
 namespace WALTZ {
@@ -72,9 +71,15 @@ template<class T>
 static size_t decode_device(const Config& config, char* archive, T* output, const char* path, void* stream) {
     const size_t bytes = decompress_impl(archive, output, config, stream);
     if (path) { // Optional dump applies to constant and transformed fields alike.
-        std::unique_ptr<T[]> host(new T[config.num]);
-        gpu::check(WALTZ_GPU(Memcpy)(host.get(), output, bytes, WALTZ_GPU(MemcpyDeviceToHost)));
-        WALTZ::writefile(path, host.get(), config.num);
+        T* host = new T[config.num];
+        try {
+            gpu::check(WALTZ_GPU(Memcpy)(host, output, bytes, WALTZ_GPU(MemcpyDeviceToHost)));
+            WALTZ::writefile(path, host, config.num);
+        } catch (...) {
+            delete[] host;
+            throw;
+        }
+        delete[] host;
     }
     return bytes;
 }

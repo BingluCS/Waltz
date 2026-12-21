@@ -11,6 +11,11 @@
 #include <string>
 #include <vector>
 
+#if WALTZ_HIP
+namespace api = WALTZ::hip;
+#else
+namespace api = WALTZ::cuda;
+#endif
 using WALTZ::gpu::check;
 using waltz_test::Device;
 
@@ -31,6 +36,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
     }
     const double bound = constant ? 0.01 : (high-low)*1e-3;
     WALTZ::Config config = plane ? WALTZ::Config(dims.x, dims.y) : WALTZ::Config(dims.x, dims.y, dims.z);
+    config.type = WALTZ::sample_type<T>();
     config.errorBoundMode = WALTZ_ABS;
     config.absErrorBound = bound;
     WALTZ::gpu::Stream stream;
@@ -38,12 +44,12 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
     Device<T> src(n), dst(n);
     T* source = src.p;
     T* decoded = dst.p;
-    const size_t capacity=WALTZ::compressed_buffer_capacity<T>(n);
+    const size_t capacity=api::compressed_buffer_capacity(config);
     Device<char> buffer(capacity);
     char* archive = buffer.p;
     check(WALTZ_GPU(MemcpyAsync)(source,input.data(),n*sizeof(T),WALTZ_GPU(MemcpyHostToDevice),stream));
     {
-        const size_t bytes=WALTZ::d_compress<T>(config,source,archive,nullptr,stream);
+        const size_t bytes=api::compress(config, source, archive, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         require(bytes<=capacity,"compressed capacity exceeded");
         WALTZ::WaltzBlobHeader header{};
@@ -65,7 +71,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             require(header.pwe_bytes==size_t(header.n_pwe)*sizeof(T),"wrong native residual length");
         }
         if (!header.n_pwe) ++zero_cases;
-        WALTZ::d_decompress<T>(config,archive,decoded,nullptr,stream);
+        api::decompress(config, archive, bytes, decoded, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         dst.read(output);
         for (size_t i=0; i<n; ++i) {
@@ -87,7 +93,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             section_offset=align8(end);
         }
         require(section_offset==bytes,"archive section size mismatch");
-        const size_t repeated = WALTZ::d_compress<T>(config, source, archive, nullptr, stream);
+        const size_t repeated = api::compress(config, source, archive, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         require(repeated == bytes, "repeated compression changed archive size");
         std::vector<char> copy(bytes);
@@ -98,7 +104,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         Device<char> fresh(bytes);
         fresh.load(copy);
         check(WALTZ_GPU(MemsetAsync)(decoded, 0xff, n * sizeof(T), stream));
-        WALTZ::d_decompress_checked<T>(config, fresh.p, bytes, decoded, nullptr, stream);
+        api::decompress(config, fresh.p, bytes, decoded, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         dst.read(again);
         require(!std::memcmp(again.data(), output.data(), n * sizeof(T)),
@@ -109,7 +115,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             invalid.flags = uint8_t(flags);
             check(WALTZ_GPU(MemcpyAsync)(fresh.p, &invalid, sizeof(invalid), WALTZ_GPU(MemcpyHostToDevice), stream));
             bool rejected = false;
-            try { WALTZ::d_decompress<T>(config, fresh.p, decoded, nullptr, stream); }
+            try { api::decompress(config, fresh.p, bytes, decoded, stream); }
             catch (const std::runtime_error&) { rejected = true; }
             require(rejected, "invalid archive flags accepted");
         }
@@ -120,11 +126,11 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         const T nan=std::numeric_limits<T>::quiet_NaN();
         check(WALTZ_GPU(MemcpyAsync)(source,&nan,sizeof(nan),WALTZ_GPU(MemcpyHostToDevice),stream));
         bool rejected=false;
-        try { WALTZ::d_compress<T>(config,source,archive,nullptr,stream); }
+        try { api::compress(config, source, archive, stream); }
         catch(const std::runtime_error&) { rejected=true; }
         require(rejected,"default encoder accepted a nonfinite input");
         rejected=false;
-        try { WALTZ::d_compress<T>(config,source,reinterpret_cast<char*>(source),nullptr,stream); }
+        try { api::compress(config, source, reinterpret_cast<char*>(source), stream); }
         catch(const std::invalid_argument&) { rejected=true; }
         require(rejected,"default encoder accepted overlapping buffers");
     }

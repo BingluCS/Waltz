@@ -82,7 +82,7 @@ This installs `install/bin/waltz_cpu` and `install/bin/waltz_cuda` together.
 Tests include 2D and 3D CPU/CUDA interchange. Use `-DWALTZ_BUILD_CPU=OFF` to omit
 the CPU library, or see the [standalone CUDA build](platform/cuda/README.md).
 The installed CUDA package supports `find_package(Waltz CONFIG REQUIRED)`
-and `target_link_libraries(myapp PRIVATE Waltz::waltz)`.
+and `target_link_libraries(myapp PRIVATE Waltz::cuda)`.
 
 ### HIP and CPU
 
@@ -228,16 +228,14 @@ CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
 Include [waltz.hpp](include/waltz.hpp) in C++17. The three backends share
 [Config](include/Config.hpp) and the [type and error mode enums](include/types.h).
 
-| Namespace | Library | Buffers | Optional final argument to `compress` |
+| Namespace | Library | Buffers | Final argument to `compress` |
 | --- | --- | --- | --- |
 | `WALTZ::cpu` | `waltz_cpu` | Host | Archive capacity in bytes |
-| `WALTZ::cuda` | `waltz` | CUDA device | CUDA stream |
-| `WALTZ::hip` | `waltz_hip` | HIP device | HIP stream |
+| `WALTZ::cuda` | `waltz` | CUDA device | Optional CUDA stream |
+| `WALTZ::hip` | `waltz_hip` | HIP device | Optional HIP stream |
 
 The caller owns all buffers. The C++ functions return byte counts and
-throw exceptions on failure. If you omit the CPU archive capacity, the
-encoder assumes the buffer holds `WALTZ::cpu::compressed_buffer_capacity(cfg)`
-bytes.
+throw exceptions on failure. Pass the actual output buffer capacity to the CPU encoder.
 
 ### Host round trip and quality analysis
 
@@ -269,12 +267,14 @@ For an absolute tolerance set
 `WALTZ_REL`, each encoder resolves the bound from the input range. To reuse
 that bound for repeated encodes of the same field, call `resolve(cfg, input)`
 in the selected backend namespace and pass the returned ABS configuration
-to `compress`. Device versions also accept a stream. The CPU, CUDA and HIP
-backends resolve REL on the host in double precision with round-to-nearest
-and gradual underflow. A constant field gives a positive zero bound.
-The same host arithmetic applies when converting the archive's quantization
-step during decoding. The caller's floating-point environment is restored
-on return or exception.
+to `compress`. Device versions also accept a stream. All backends compute the bound on
+the host in double precision. A constant field gives a positive zero bound.
+
+Use the default floating-point environment on all calling and worker threads
+for compression and decompression (round to nearest, ties to even, with
+gradual underflow). Waltz leaves these settings to the caller. Nondefault
+rounding or flushing subnormals to zero can change archive bytes and
+reconstructed values.
 
 To compute just the range, call `WALTZ::cpu::value_range(input, n)`,
 `WALTZ::cuda::value_range(device_input, n, stream)` or
@@ -311,20 +311,10 @@ and sample type. Each named GPU decoder copies the archive
 to host memory for structural validation before decoding. A stream of
 `nullptr` selects the default stream. The format has no checksum.
 
-### Existing callers
-
-Rebuild C++ applications with the new headers and matching libraries.
-`Config` changed layout. Replace direct `utils/` includes with `waltz.hpp`
-or the specific public header, such as `Config.hpp`, `IO.hpp` or
-`Statistics.hpp`. This API change leaves the archive format unchanged.
-
-The GPU entry points `WALTZ::d_compress<T>`, `d_decompress<T>` and
-`d_decompress_checked<T>` remain available. Continue to pass a resolved
-absolute tolerance to `d_compress`. Use `d_decompress` only on
-trusted device input. The GPU CLIs validate external files with
-`WALTZ::validate_archive<T>(host, bytes, nx, ny, nz)` before upload.
-The [CPU C99 API](platform/cpu/README.md#c99-api) retains explicit workspace
-management and takes a resolved absolute tolerance.
+Use `archive_size_limit(cfg)` in the selected namespace to check file size
+before allocating a buffer. The GPU CLIs validate the archive on the host
+before upload. The [CPU C99 API](platform/cpu/README.md#c99-api) supports
+explicit workspace management and takes an absolute tolerance.
 
 ## Licensing
 

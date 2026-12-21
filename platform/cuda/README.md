@@ -36,7 +36,7 @@ CPU/CUDA interchange tests.
 ## C++ API
 
 Include `<waltz.hpp>`. Link `Waltz::cuda` in the build tree or use
-`find_package(Waltz CONFIG REQUIRED)` and link `Waltz::waltz` after
+`find_package(Waltz CONFIG REQUIRED)` and link `Waltz::cuda` after
 installation. The [device example](../../README.md#device-buffers-and-archive-validation)
 uses `WALTZ::cuda::compress` and `WALTZ::cuda::decompress` with device
 buffers and an optional CUDA stream. Allocate the archive with at least

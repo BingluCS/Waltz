@@ -1,9 +1,9 @@
 #pragma once
+#include "backend.hpp"
 // This translation unit is built in a scalar namespace and a separate
 // AVX2/BMI2 namespace. Both variants share the directory and tag writer.
 #include <stdexcept>
 #include <vector>
-#include "runtime.hpp"
 #if WALTZ_VECTOR
 #include <immintrin.h>
 #endif

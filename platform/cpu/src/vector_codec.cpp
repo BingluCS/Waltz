@@ -1,7 +1,4 @@
 #include "backend.hpp"
-#include "quantize_avx2.hpp"
-#include "morton_decode_avx2.hpp"
-#include "repair_avx2.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>

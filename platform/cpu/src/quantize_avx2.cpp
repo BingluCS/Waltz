@@ -1,7 +1,5 @@
-#include "transform.hpp"
-#include "quantize_avx2.hpp"
+#include "backend.hpp"
 
-#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -23,16 +21,6 @@
 
 namespace waltz_cpu_detail {
 namespace {
-
-bool environment_ok() noexcept {
-    if (std::fegetround() != FE_TONEAREST) return false;
-#if WALTZ_QUANT_X86
-    // Inspect only rounding, FTZ and DAZ, not sticky exception flags. The
-    // enclosing codec restores all of its caller's floating-point state.
-    if (_mm_getcsr() & ((3U << 13) | (1U << 15) | (1U << 6))) return false;
-#endif
-    return true;
-}
 
 template <class T>
 bool valid_arguments(T* data, std::uint32_t n, T q, T inv, std::int32_t* codes) noexcept {

@@ -1,4 +1,4 @@
-#include "runtime.hpp"
+#include "backend.hpp"
 #include <cstdlib>
 #include <cstring>
 #if WALTZ_X86
@@ -10,7 +10,7 @@ namespace waltz_cpu_detail {
 // The optional ceiling only disables instructions, never forces unsupported ones.
 static Isa detect() {
     unsigned a, b, c, d;
-    auto limit = std::getenv("WALTZ_LIMIT_ISA");
+    const char* limit = std::getenv("WALTZ_LIMIT_ISA");
     if (limit && !std::strcmp(limit, "scalar")) return Isa::Scalar;
     if (__get_cpuid_max(0, nullptr) < 7) return Isa::Scalar;
     __cpuid_count(1, 0, a, b, c, d);
@@ -38,7 +38,7 @@ static Isa detect() {
 #endif
 Isa best_isa() noexcept {
 #if WALTZ_X86
-    static const auto selected = detect();
+    static const Isa selected = detect();
     return selected;
 #else
     return Isa::Scalar;

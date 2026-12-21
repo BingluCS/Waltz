@@ -31,9 +31,8 @@ find_package(CUDAToolkit REQUIRED)
 add_library(waltz_shared src/waltz.cu src/lossless/wzp.cu)
 waltz_public_api(waltz_shared)
 add_library(Waltz::cuda ALIAS waltz_shared)
-add_library(Waltz::waltz ALIAS waltz_shared)
 
-set_target_properties(waltz_shared PROPERTIES OUTPUT_NAME waltz EXPORT_NAME waltz
+set_target_properties(waltz_shared PROPERTIES OUTPUT_NAME waltz EXPORT_NAME cuda
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_compile_features(waltz_shared PRIVATE cuda_std_17)
 target_compile_definitions(
@@ -56,7 +55,7 @@ if(WALTZ_BUILD_TOOLS)
     add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)
     target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common"
         "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests")
-    target_link_libraries(wzp_gpu_bench PRIVATE Waltz::waltz)
+    target_link_libraries(wzp_gpu_bench PRIVATE Waltz::cuda)
 endif()
 
 if(WALTZ_BUILD_TESTS)
@@ -68,7 +67,7 @@ if(WALTZ_BUILD_TESTS)
             "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/src")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
-        target_link_libraries(${target} PRIVATE Waltz::waltz)
+        target_link_libraries(${target} PRIVATE Waltz::cuda)
         add_test(NAME ${name} COMMAND ${target})
         set_tests_properties(${name} PROPERTIES LABELS GPU RUN_SERIAL TRUE)
     endfunction()

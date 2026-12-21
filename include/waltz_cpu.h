@@ -20,7 +20,8 @@ typedef struct {
     waltz_cpu_backend backend;
 } waltz_cpu_config;
 typedef struct waltz_cpu_workspace waltz_cpu_workspace;
-/* Caller owns input/output/archive. Workspace is reusable but not concurrently
+/* Use round-to-nearest (ties to even) and gradual underflow on all threads.
+ * Caller owns input/output/archive. Workspace is reusable but not concurrently
  * shareable. Input samples require natural type alignment. Provide the same
  * shape on decode. Constant records also check the supplied dimensions. Codec functions return 0 on
  * success and -1 on failure; last_error contains the diagnostic. Compression

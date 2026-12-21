@@ -1,15 +1,11 @@
 #pragma once
 
 #include "waltz.hpp"
-#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 
 template<class T, class Range>
 void check_value_range(Range range) {
@@ -52,16 +48,9 @@ void check_relative_bounds(Resolve resolve) {
         const auto result = resolve(c, data);
         if (result.errorBoundMode != WALTZ_ABS ||
             std::memcmp(&expected, &result.absErrorBound, sizeof(double)))
-            throw std::runtime_error("REL resolution depends on the caller's FP environment");
+            throw std::runtime_error("Incorrect absolute bound for REL");
     };
 
-    std::fenv_t saved;
-    if (std::fegetenv(&saved) || std::fesetround(FE_UPWARD))
-        throw std::runtime_error("Cannot set test rounding mode");
-#if defined(__SSE__)
-    constexpr unsigned flush = (1u << 15) | (1u << 6); // FTZ and DAZ
-    _mm_setcsr(_mm_getcsr() | flush);
-#endif
     check(T(1), T(8), 1e-4, 0.0007);
     check(T(0), T(-0.0), 1.0, 0.0);
     constexpr double smallest = std::numeric_limits<T>::denorm_min();
@@ -74,11 +63,12 @@ void check_relative_bounds(Resolve resolve) {
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
-    bool restored = std::fegetround() == FE_UPWARD;
-#if defined(__SSE__)
-    restored = restored && (_mm_getcsr() & flush) == flush;
-#endif
-    std::fesetenv(&saved);
-    if (!rejected || !restored)
-        throw std::runtime_error("Invalid extrema or caller FP environment mishandled");
+    if (!rejected) throw std::runtime_error("Accepted infinite input");
+
+    for (double rel : {std::numeric_limits<double>::max(), std::numeric_limits<double>::denorm_min()}) {
+        try {
+            check(T(0), rel > 1 ? T(2) : T(0.25), rel, 0.0);
+            throw std::runtime_error("Accepted overflow or underflow in REL conversion");
+        } catch (const std::range_error&) {}
+    }
 }

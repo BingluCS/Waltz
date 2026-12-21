@@ -22,18 +22,9 @@ bool transform_has_avx2() noexcept;
 // Compile transform.cpp with -ffp-contract=off -fno-fast-math. The caller must
 // use round-to-nearest and preserve subnormals for GPU bitwise compatibility.
 // Inverse endpoint expressions preserve the GPU arithmetic profile.
-void forward_f32(float* data, float* scratch, Shape shape,
-                 std::uint8_t levels_xy, std::uint8_t levels_z,
-                 bool dyadic, bool avx2);
-void forward_f64(double* data, double* scratch, Shape shape,
-                 std::uint8_t levels_xy, std::uint8_t levels_z,
-                 bool dyadic, bool avx2);
-void inverse_f32(float* data, float* scratch, Shape shape,
-                 std::uint8_t levels_xy, std::uint8_t levels_z,
-                 bool dyadic, bool avx2);
-void inverse_f64(double* data, double* scratch, Shape shape,
-                 std::uint8_t levels_xy, std::uint8_t levels_z,
-                 bool dyadic, bool avx2);
+template<class T, bool Inverse>
+void transform(T* data, T* scratch, Shape shape, unsigned levels_xy, unsigned levels_z,
+               bool dyadic, bool avx2 = false);
 
 } // namespace waltz_cpu
 

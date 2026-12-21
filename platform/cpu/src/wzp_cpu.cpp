@@ -1,5 +1,5 @@
+#include "backend.hpp"
 #include "wzp_cpu.hpp"
-#include "runtime.hpp"
 #include "format/Bitplanes.hpp"
 #include "format/Layout.hpp"
 #define WALTZ_VECTOR 0
@@ -21,7 +21,7 @@ size_t wzp_max_bytes(uint32_t n) {
 size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out, size_t cap, bool vector) {
     if (!n) return 0;
     if (!x || !s || !out || !cap) throw std::runtime_error("invalid WZP buffers");
-    const auto limit = wzp_max_bytes(n);
+    const size_t limit = wzp_max_bytes(n);
     auto fn = scalar_planes::encode;
 #if WALTZ_X86
     if (vector && best_isa() != Isa::Scalar) fn = vector_planes::encode;
@@ -30,7 +30,7 @@ size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out
 #endif
     std::vector<uint8_t> tmp;
     if (cap < limit) tmp.resize(limit);
-    auto len = fn(x, s, n, tmp.empty() ? out : tmp.data());
+    const size_t len = fn(x, s, n, tmp.empty() ? out : tmp.data());
     if (len > cap || len > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
     if (!tmp.empty()) memcpy(out, tmp.data(), len);
     return len;

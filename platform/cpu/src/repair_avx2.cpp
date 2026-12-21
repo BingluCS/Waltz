@@ -1,7 +1,5 @@
-#include "transform.hpp"
-#include "repair_avx2.hpp"
+#include "backend.hpp"
 
-#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -25,14 +23,6 @@
 namespace waltz_cpu_detail {
 namespace {
 
-bool environment_ok() noexcept {
-    if (std::fegetround() != FE_TONEAREST) return false;
-#if WALTZ_REPAIR_X86
-    if (_mm_getcsr() & ((3U << 13) | (1U << 15) | (1U << 6))) return false;
-#endif
-    return true;
-}
-
 template <class T>
 bool finite_one(T value) noexcept {
     if constexpr (sizeof(T) == 4) {
@@ -44,15 +34,6 @@ bool finite_one(T value) noexcept {
         std::memcpy(&bits, &value, sizeof(bits));
         return (bits & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000);
     }
-}
-
-bool within_bound(double value, double original, double bound) noexcept {
-    const double high = value - original, magnitude = std::fabs(high);
-    if (!finite_one(high) || magnitude > bound) return false;
-    if (magnitude < bound) return true;
-    const double bv = value - high, av = high + bv;
-    const double br = bv - original, ar = value - av, low = ar + br;
-    return !((high > 0 && low > 0) || (high < 0 && low < 0));
 }
 
 template <class T>

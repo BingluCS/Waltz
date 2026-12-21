@@ -47,32 +47,29 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     c.errorBoundMode = mode;
     c.relErrorBound = 1e-3;
     c.absErrorBound = 0.002;
-    std::vector<T> x(c.num, T(-3.25)), old(c.num), out(c.num);
+    std::vector<T> x(c.num, T(-3.25)), first(c.num), out(c.num);
     if (!constant)
         for (size_t i = 0; i < c.num; ++i) x[i] = T(int(i % 17) - 8) / 2;
-    // Independently resolve the known [-4, 4] range for the template API.
-    auto legacy = c;
-    legacy.errorBoundMode = WALTZ_ABS;
-    if (mode == WALTZ_REL) legacy.absErrorBound = constant ? 0 : 8 * c.relErrorBound;
+    const double expected = mode == WALTZ_ABS ? c.absErrorBound : (constant ? 0 : 8 * c.relErrorBound);
 
     const size_t cap = api::compressed_buffer_capacity(c);
     Device<T> input(c.num), output(c.num);
     Device<char> archive(cap);
     input.load(x);
-    const auto resolved = api::resolve(c, input.p);
-    require(resolved.errorBoundMode == WALTZ_ABS && resolved.absErrorBound == legacy.absErrorBound &&
+    const WALTZ::Config resolved = api::resolve(c, input.p);
+    require(resolved.errorBoundMode == WALTZ_ABS && resolved.absErrorBound == expected &&
             c.errorBoundMode == mode, "bound resolution");
     const size_t n = api::compress(c, input.p, archive.p);
     require(n > 0 && n <= cap && (!constant || n == 32), "unexpected encoded size");
     std::vector<char> a(n), b(n);
     archive.read(a);
-    require(WALTZ::d_decompress<T>(legacy, archive.p, output.p, nullptr, nullptr) == c.bytes(),
-            "template decoder failed");
-    output.read(old);
+    require(api::decompress(c, archive.p, n, output.p) == c.bytes(),
+            "device decoder failed");
+    output.read(first);
 
     check(WALTZ_GPU(Memset)(archive.p, 0xa5, cap));
-    require(WALTZ::d_compress<T>(legacy, input.p, archive.p, nullptr, nullptr) == n,
-            "template encoder length mismatch");
+    require(api::compress(resolved, input.p, archive.p) == n,
+            "resolved encoder length mismatch");
     archive.read(b);
     require(a == b, "device archive mismatch");
     check(WALTZ_GPU(Memset)(output.p, 0xff, c.bytes()));
@@ -81,35 +78,15 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     reader.relErrorBound = 0;
     require(api::decompress(reader, archive.p, n, output.p) == c.bytes(), "device decode length");
     output.read(out);
-    require(!std::memcmp(old.data(), out.data(), c.bytes()), "device reconstruction mismatch");
-    // Casting the archived double quantum to float must match compression.
-    if (sizeof(T) == 4 && !constant) {
-        std::fenv_t saved;
-        require(std::fegetenv(&saved) == 0, "cannot save FP environment");
-        for (int rounding : {FE_UPWARD, FE_DOWNWARD}) {
-            require(std::fesetround(rounding) == 0, "cannot set rounding mode");
-            require(api::compress(c, input.p, archive.p) == n, "archive length depends on rounding");
-            require(std::fegetround() == rounding, "compress changed rounding");
-            archive.read(b);
-            require(a == b, "archive depends on rounding");
-            api::decompress(reader, archive.p, n, output.p);
-            require(std::fegetround() == rounding, "decode changed rounding");
-            output.read(out);
-            require(!std::memcmp(old.data(), out.data(), c.bytes()), "reconstruction depends on rounding");
-        }
-        std::fesetenv(&saved);
-    }
+    require(!std::memcmp(first.data(), out.data(), c.bytes()), "device reconstruction mismatch");
     for (size_t i = 0; i < c.num; ++i)
-        require(std::fabs(double(out[i]) - double(x[i])) <= legacy.absErrorBound, "bound violation");
+        require(std::fabs(double(out[i]) - double(x[i])) <= expected, "bound violation");
     rejects([&] { api::decompress(c, archive.p, n - 1, output.p); }, "accepted truncation");
+    require(api::archive_size_limit(reader) >= n, "archive exceeds reader limit");
+    reader = c;
     ++reader.num;
     rejects([&] { api::decompress(reader, archive.p, n, output.p); }, "ignored stale decode count");
-    rejects([&] { WALTZ::d_decompress<T>(reader, archive.p, output.p, nullptr, nullptr); },
-            "trusted decoder ignored stale count");
-    ++legacy.num;
-    rejects([&] { api::compress(legacy, input.p, archive.p); }, "ignored stale encoder count");
-    rejects([&] { WALTZ::d_compress<T>(legacy, input.p, archive.p, nullptr, nullptr); },
-            "template encoder ignored stale count");
+    rejects([&] { api::compress(reader, input.p, archive.p); }, "ignored stale encoder count");
     c.type = sizeof(T) == 4 ? FP64 : FP32;
     rejects([&] { api::decompress(c, archive.p, n, output.p); }, "ignored output type");
     rejects([&] { api::compress(c, input.p, archive.p); }, "ignored input type");

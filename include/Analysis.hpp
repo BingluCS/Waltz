@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <limits>
 #include <stdexcept>
 
@@ -64,16 +63,3 @@ Analysis analyze(const T* original, const T* decoded, std::size_t n, std::size_t
 }
 
 } // namespace WALTZ
-
-// Keep the command-line report format for existing callers.
-template <class T>
-void statistic(const T* original, const T* decoded, std::size_t n) {
-    const auto a = WALTZ::analyze(original, decoded, n);
-    std::printf("  Max_E  = %.15lf, idx = %zu\n", a.max_error, a.max_error_index);
-    if (a.range == 0) {
-        std::printf("  Max_RE, PSNR, NRMSE = N/A (constant input)\n");
-        return;
-    }
-    std::printf("  Max_RE = %G\n", a.max_relative_error);
-    std::printf("  PSNR = %.7lf, NRMSE = %.10G\n", a.psnr, a.nrmse);
-}

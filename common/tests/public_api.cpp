@@ -56,7 +56,7 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
     require(decoded, "C decode failed");
     require(used == size && !std::memcmp(archive.data(), expected.data(), size), "archive mismatch");
     WALTZ::validate_archive<T>(archive.data(), used, cfg.dimx, cfg.dimy, cfg.dimz);
-    require(cpu::compress(resolved, x.data(), archive.data()) == used &&
+    require(cpu::compress(resolved, x.data(), archive.data(), archive.size()) == used &&
             !std::memcmp(archive.data(), expected.data(), size), "resolved archive mismatch");
     if (constant) require(used == 32, "constant REL did not produce a 32-byte record");
     Config reader = cfg;
@@ -71,7 +71,7 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
     rejects([&] { cpu::compress(cfg, x.data(), archive.data(), used - 1); }, "ignored capacity");
     rejects([&] { cpu::compress(cfg, x.data(), nullptr, archive.size()); }, "accepted null archive");
     rejects([&] { cpu::decompress<T>(reader, archive.data(), used, nullptr); }, "accepted null output");
-    rejects([&] { cpu::compress(cfg, x.data(), reinterpret_cast<char*>(x.data())); }, "accepted alias");
+    rejects([&] { cpu::compress(cfg, x.data(), reinterpret_cast<char*>(x.data()), archive.size()); }, "accepted alias");
     rejects([&] { cpu::decompress<T>(reader, archive.data(), used, reinterpret_cast<T*>(archive.data())); },
             "accepted overlapping decode buffers");
     ++reader.num;
@@ -106,7 +106,7 @@ int main() try {
     rejects([&] { cpu::archive_size_limit(Config(32768, 32768)); }, "accepted oversized CPU volume");
     double x[15]{};
     std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
-    rejects([&] { cpu::compress(cfg, x, archive.data()); }, "accepted FP64 input for FP32");
+    rejects([&] { cpu::compress(cfg, x, archive.data(), archive.size()); }, "accepted FP64 input for FP32");
     ++cfg.num;
     rejects([&] { cfg.validate(); }, "accepted stale count");
     rejects([&] { cpu::archive_size_limit(cfg); }, "ignored stale reader count");

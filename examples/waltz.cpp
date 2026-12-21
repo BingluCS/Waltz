@@ -1,5 +1,4 @@
 #include "waltz.hpp"
-#include "Precision.hpp"
 
 #include <cerrno>
 #include <charconv>
@@ -141,8 +140,7 @@ void compress(WALTZ::Config cfg, const char* input, const char* archive, int war
 #else
         const double range = backend::value_range(d_ori_data, cfg.num, stream);
 #endif
-        WALTZ::detail::FPGuard guard;
-        cfg.absErrorBound = WALTZ::detail::absolute_bound(cfg.relErrorBound, range);
+        cfg.absErrorBound = cfg.relErrorBound * range;
         cfg.errorBoundMode = WALTZ_ABS;
     }
 
@@ -194,11 +192,7 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
     if (!file || file.tellg() < static_cast<std::streamoff>(WALTZ::BlobSize))
         throw std::runtime_error("Cannot read compressed file or header is incomplete");
     const size_t size = static_cast<size_t>(file.tellg());
-#if defined(WALTZ_CLI_CPU)
     const size_t limit = backend::archive_size_limit(cfg);
-#else
-    const size_t limit = WALTZ::compressed_buffer_capacity<T>(cfg.num);
-#endif
     if (size > limit) throw std::runtime_error("Archive exceeds capacity for this shape");
     char* comp_data = new char[size];
     if (!file.seekg(0) || !file.read(comp_data, size)) {
@@ -231,12 +225,12 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
     check(WALTZ_GPU(MemcpyAsync)(d_comp_data, comp_data, size, WALTZ_GPU(MemcpyHostToDevice), stream));
     WALTZ::Waltz_report_enabled = false;
     for (int i = 0; i < warmups; ++i)
-        WALTZ::d_decompress<T>(cfg, d_comp_data, d_decomp_data, nullptr, stream);
+        WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
     WALTZ::Waltz_report_enabled = true;
 
     std::optional<GPUTimer> timer;
     if (report_time) timer.emplace().start(stream);
-    const size_t bytes = WALTZ::d_decompress<T>(cfg, d_comp_data, d_decomp_data, nullptr, stream);
+    const size_t bytes = WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
     if (timer) {
         timer->record_stop(stream);
         check(WALTZ_GPU(EventSynchronize)(timer->end));
@@ -256,7 +250,14 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
     WALTZ::writefile(output, decomp_data, cfg.num);
     if (original) {
         T* ori_data = WALTZ::readfile<T>(original, cfg.num);
-        statistic(ori_data, decomp_data, cfg.num);
+        const WALTZ::Analysis a = WALTZ::analyze(ori_data, decomp_data, cfg.num);
+        std::printf("  Max_E  = %.15lf, idx = %zu\n", a.max_error, a.max_error_index);
+        if (a.range == 0) {
+            std::printf("  Max_RE, PSNR, NRMSE = N/A (constant input)\n");
+        } else {
+            std::printf("  Max_RE = %G\n", a.max_relative_error);
+            std::printf("  PSNR = %.7lf, NRMSE = %.10G\n", a.psnr, a.nrmse);
+        }
         delete[] ori_data;
     }
     delete[] decomp_data;

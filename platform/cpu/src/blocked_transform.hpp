@@ -1,5 +1,5 @@
 #pragma once
-#include "runtime.hpp"
+#include "backend.hpp"
 #include <unistd.h>
 #include <immintrin.h>
 #include <vector>
@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include "transform.hpp"
 namespace waltz_cpu_detail::WALTZ_BACKEND::tile {
 using std::min;
 using waltz_cpu::Shape;
@@ -60,38 +59,48 @@ struct Options {
         }
     }
 };
-using u32 = uint32_t;
+
+// AVX2 and AVX-512 use the same lifting order. Only the vector operations differ.
 template <class T> struct Vec {
-    using V = typename std::conditional<sizeof(T) == 4, __m256, __m256d>::type;
-    static constexpr int W = 32 / sizeof(T);
+#if WALTZ_WIDE
+    using V = std::conditional_t<sizeof(T) == 4, __m512, __m512d>;
+#else
+    using V = std::conditional_t<sizeof(T) == 4, __m256, __m256d>;
+#endif
+    static constexpr int W = sizeof(V) / sizeof(T);
     static inline V load(const T *p) {
         V v;
-        memcpy(&v, p, 32);
+        memcpy(&v, p, sizeof(V));
         return v;
     }
-    static inline void store(T *p, V v) { memcpy(p, &v, 32); }
-    static inline V fill(T a) { return V{} + a; }
-    static inline V fma(T a, V x, V y) {
-        if constexpr (sizeof(T) == 4)
-            return _mm256_fmadd_ps(_mm256_set1_ps(a), x, y);
-        else
-            return _mm256_fmadd_pd(_mm256_set1_pd(a), x, y);
-    }
+    static inline void store(T *p, V v) { memcpy(p, &v, sizeof(V)); }
     static constexpr T a = T(-1.586134342059924), b = T(-0.052980118572961), g = T(0.882911075530934),
                        d = T(0.443506852043971), k = T(1.1496043988602418), ik = T(1) / k;
 #if WALTZ_WIDE
+    static inline V fma(T a, V x, V y) {
+        if constexpr (sizeof(T) == 4)
+            return _mm512_fmadd_ps(_mm512_set1_ps(a), x, y);
+        else
+            return _mm512_fmadd_pd(_mm512_set1_pd(a), x, y);
+    }
     static inline void put(T *p, V v, int n) {
         if (n >= W)
             store(p, v);
         else if (n > 0) {
             const unsigned mask = (1u << n) - 1;
             if constexpr (sizeof(T) == 4)
-                _mm256_mask_storeu_ps(p, mask, v);
+                _mm512_mask_storeu_ps(p, mask, v);
             else
-                _mm256_mask_storeu_pd(p, mask, v);
+                _mm512_mask_storeu_pd(p, mask, v);
         }
     }
 #else
+    static inline V fma(T a, V x, V y) {
+        if constexpr (sizeof(T) == 4)
+            return _mm256_fmadd_ps(_mm256_set1_ps(a), x, y);
+        else
+            return _mm256_fmadd_pd(_mm256_set1_pd(a), x, y);
+    }
     static inline void put(T *p, V v, int n) {
         if (n >= W)
             store(p, v);
@@ -159,38 +168,44 @@ template <class T> struct Vec {
     // no contracted endpoint. Two discarded pairs remain on either side.
 #if WALTZ_WIDE
     static inline V back(V a, V b) {
-        return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, 8 - sizeof(T) / 4);
+        return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, 16 - sizeof(T) / 4);
     }
     static inline V joined(V a, V b) {
-        if constexpr (W == 4)
-            return b;
-        else
-            return (V)_mm256_alignr_epi32((__m256i)b, (__m256i)a, sizeof(T));
+        return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, sizeof(T));
     }
     template <int B> static inline V split(V x, V y) {
         if constexpr (sizeof(T) == 4)
-            return (V)_mm256_permutex2var_epi32(
-                (__m256i)x,
-                _mm256_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B)),
-                (__m256i)y);
+            return (V)_mm512_permutex2var_epi32((__m512i)x,
+                                                _mm512_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B),
+                                                                  (10 + B), (12 + B), (14 + B), (16 + B),
+                                                                  (18 + B), (20 + B), (22 + B), (24 + B),
+                                                                  (26 + B), (28 + B), (30 + B)),
+                                                (__m512i)y);
         else
-            return (V)_mm256_permutex2var_epi64(
-                (__m256i)x, _mm256_setr_epi64x((0 + B), (2 + B), (4 + B), (6 + B)), (__m256i)y);
+            return (V)_mm512_permutex2var_epi64(
+                (__m512i)x,
+                _mm512_setr_epi64((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B)),
+                (__m512i)y);
     }
     template <int B> static inline V merge(V x, V y) {
         if constexpr (sizeof(T) == 4)
-            return (V)_mm256_permutex2var_epi32((__m256i)x,
-                                                _mm256_setr_epi32((0 + B * 4), (8 + B * 4), (1 + B * 4),
+            return (V)_mm512_permutex2var_epi32(
+                (__m512i)x,
+                _mm512_setr_epi32((0 + B * 8), (16 + B * 8), (1 + B * 8), (17 + B * 8), (2 + B * 8),
+                                  (18 + B * 8), (3 + B * 8), (19 + B * 8), (4 + B * 8), (20 + B * 8),
+                                  (5 + B * 8), (21 + B * 8), (6 + B * 8), (22 + B * 8), (7 + B * 8),
+                                  (23 + B * 8)),
+                (__m512i)y);
+        else
+            return (V)_mm512_permutex2var_epi64((__m512i)x,
+                                                _mm512_setr_epi64((0 + B * 4), (8 + B * 4), (1 + B * 4),
                                                                   (9 + B * 4), (2 + B * 4), (10 + B * 4),
                                                                   (3 + B * 4), (11 + B * 4)),
-                                                (__m256i)y);
-        else
-            return (V)_mm256_permutex2var_epi64(
-                (__m256i)x, _mm256_setr_epi64x((0 + B * 2), (4 + B * 2), (1 + B * 2), (5 + B * 2)), (__m256i)y);
+                                                (__m512i)y);
     }
 #else
     static inline V back(V a, V b) {
-        auto low = _mm256_permute2x128_si256((__m256i)a, (__m256i)b, 0x21);
+        const __m256i low = _mm256_permute2x128_si256((__m256i)a, (__m256i)b, 0x21);
         return (V)_mm256_alignr_epi8((__m256i)b, low, 16 - sizeof(T));
     }
     static inline V joined(V a, V b) {
@@ -273,183 +288,6 @@ template <class T> struct Vec {
         }
     }
 };
-#if WALTZ_WIDE
-template <class T> struct Wide {
-    using V = typename std::conditional<sizeof(T) == 4, __m512, __m512d>::type;
-    static constexpr int W = 64 / sizeof(T);
-    static inline V load(const T *p) {
-        V v;
-        memcpy(&v, p, 64);
-        return v;
-    }
-    static inline void store(T *p, V v) { memcpy(p, &v, 64); }
-    static inline V fill(T a) { return V{} + a; }
-    static inline V fma(T a, V x, V y) {
-        if constexpr (sizeof(T) == 4)
-            return _mm512_fmadd_ps(_mm512_set1_ps(a), x, y);
-        else
-            return _mm512_fmadd_pd(_mm512_set1_pd(a), x, y);
-    }
-    static constexpr T a = T(-1.586134342059924), b = T(-0.052980118572961), g = T(0.882911075530934),
-                       d = T(0.443506852043971), k = T(1.1496043988602418), ik = T(1) / k;
-    static inline void put(T *p, V v, int n) {
-        if (n >= W)
-            store(p, v);
-        else if (n > 0) {
-            const unsigned mask = (1u << n) - 1;
-            if constexpr (sizeof(T) == 4)
-                _mm512_mask_storeu_ps(p, mask, v);
-            else
-                _mm512_mask_storeu_pd(p, mask, v);
-        }
-    }
-    // Forward/inverse streaming lifting. Only a single previous value of each
-    // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
-    template <bool I, int N, class Load, class Save>
-    __attribute__((always_inline)) static inline void vertical(Load in, Save out) {
-        constexpr int P = N / 2 + 4;
-        V e{}, o{}, f{}, r{};
-        if constexpr (!I) {
-            e = in(0);
-            o = fma(a, e + in(2), in(1));
-            e = in(2);
-            V x = fma(a, e + in(4), in(3));
-            f = fma(b, o + x, e);
-            e = in(4);
-            o = x;
-            V y = fma(a, e + in(6), in(5));
-            V h = fma(b, o + y, e);
-            r = fma(g, f + h, o);
-            e = in(6);
-            o = y;
-            f = h;
-#pragma GCC unroll 16
-            for (int j = 3; j < P - 1; j++) {
-                V en = in(2 * j + 2), on = fma(a, e + en, in(2 * j + 1));
-                V fn = fma(b, o + on, e), rn = fma(g, f + fn, o);
-                out(2 * j - 6, fma(d, r + rn, f) * k, rn * (-ik));
-                e = en;
-                o = on;
-                f = fn;
-                r = rn;
-            }
-        } else {
-            o = in(3) * (-k);
-            e = fma(-d, fma(-k, in(1), o), in(2) * ik);
-            V x = in(5) * (-k), h = fma(-d, o + x, in(4) * ik);
-            f = fma(-g, e + h, o);
-            e = h;
-            o = x;
-            V y = in(7) * (-k), t = fma(-d, o + y, in(6) * ik), u = fma(-g, e + t, o);
-            r = fma(-b, f + u, e);
-            e = t;
-            o = y;
-            f = u;
-#pragma GCC unroll 16
-            for (int j = 4; j < P; j++) {
-                V raw = in(2 * j + 1), on = raw * (-k);
-                V sum = j == P - 1 ? fma(-k, raw, o) : o + on;
-                V en = fma(-d, sum, in(2 * j) * ik);
-                V fn = fma(-g, e + en, o), rn = fma(-b, f + fn, e);
-                out(2 * j - 8, r, fma(-a, r + rn, f));
-                e = en;
-                o = on;
-                f = fn;
-                r = rn;
-            }
-        }
-    }
-    // Consecutive X cores can share interior pair calculations since X has
-    // no contracted endpoint. Two discarded pairs remain on either side.
-    static inline V back(V a, V b) {
-        return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, 16 - sizeof(T) / 4);
-    }
-    static inline V joined(V a, V b) {
-        if constexpr (W == 4)
-            return b;
-        else
-            return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, sizeof(T));
-    }
-    template <int B> static inline V split(V x, V y) {
-        if constexpr (sizeof(T) == 4)
-            return (V)_mm512_permutex2var_epi32((__m512i)x,
-                                                _mm512_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B),
-                                                                  (10 + B), (12 + B), (14 + B), (16 + B),
-                                                                  (18 + B), (20 + B), (22 + B), (24 + B),
-                                                                  (26 + B), (28 + B), (30 + B)),
-                                                (__m512i)y);
-        else
-            return (V)_mm512_permutex2var_epi64(
-                (__m512i)x,
-                _mm512_setr_epi64((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B)),
-                (__m512i)y);
-    }
-    template <int B> static inline V merge(V x, V y) {
-        if constexpr (sizeof(T) == 4)
-            return (V)_mm512_permutex2var_epi32(
-                (__m512i)x,
-                _mm512_setr_epi32((0 + B * 8), (16 + B * 8), (1 + B * 8), (17 + B * 8), (2 + B * 8),
-                                  (18 + B * 8), (3 + B * 8), (19 + B * 8), (4 + B * 8), (20 + B * 8),
-                                  (5 + B * 8), (21 + B * 8), (6 + B * 8), (22 + B * 8), (7 + B * 8),
-                                  (23 + B * 8)),
-                (__m512i)y);
-        else
-            return (V)_mm512_permutex2var_epi64((__m512i)x,
-                                                _mm512_setr_epi64((0 + B * 4), (8 + B * 4), (1 + B * 4),
-                                                                  (9 + B * 4), (2 + B * 4), (10 + B * 4),
-                                                                  (3 + B * 4), (11 + B * 4)),
-                                                (__m512i)y);
-    }
-    template <bool I, bool OnlyLow = false>
-    static inline void horizontal(const T *__restrict p, T *__restrict q, int n, const T *hi = nullptr, T *detail = nullptr) {
-        V e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
-        int m = n / 2;
-        for (int i = 0; i <= m; i += W) {
-            V en, on, an, bn, gn, dn, fn;
-            if constexpr (I) {
-                en = load(p + i) * ik;
-                on = OnlyLow ? V{} * (-k) : load((hi ? hi : p + m + 4) + i) * (-k);
-                V op = back(o, on);
-                an = fma(-d, op + on, en);
-                V ap = back(va, an);
-                bn = fma(-g, ap + an, op);
-                V bp = back(vb, bn);
-                gn = fma(-b, bp + bn, ap);
-                dn = back(vg, gn);
-                fn = fma(-a, dn + gn, bp);
-                if (i) {
-                    V a0 = joined(vd, dn), a1 = joined(vf, fn);
-                    store(q + 2 * (i - W), merge<0>(a0, a1));
-                    store(q + 2 * (i - W) + W, merge<1>(a0, a1));
-                }
-            } else {
-                V x = load(p + 2 * i), y = load(p + 2 * i + W);
-                en = split<0>(x, y);
-                on = split<1>(x, y);
-                V ep = back(e, en);
-                an = fma(a, ep + en, back(o, on));
-                V ap = back(va, an);
-                bn = fma(b, ap + an, ep);
-                V bp = back(vb, bn);
-                gn = fma(g, bp + bn, ap);
-                dn = fma(d, back(vg, gn) + gn, bp);
-                fn = gn;
-                if (i) {
-                    store(q + i - W, joined(vd, dn) * k);
-                    store((detail ? detail : q + m) + i - W, joined(vf, fn) * (-ik));
-                }
-            }
-            e = en;
-            o = on;
-            va = an;
-            vb = bn;
-            vg = gn;
-            vd = dn;
-            vf = fn;
-        }
-    }
-};
-#endif
 // Prepared in existing quantization/reordering loops. A missing flag
 // proves all coefficients in its 16 x 16 x bz brick are +0.
 struct Activity {
@@ -476,8 +314,8 @@ struct Activity {
                     for (int x = a; x <= b; x++)
                         if (p[x]) return true;
 #else
-                        for (int x = x0 / 16; x <= x1 / 16; x++)
-                            if (p[x]) return true;
+                for (int x = x0 / 16; x <= x1 / 16; x++)
+                    if (p[x]) return true;
 #endif
             }
         return false;
@@ -488,29 +326,24 @@ inline thread_local Activity activity;
 struct Region {
     int x, y, z, w, h, l;
 };
+template <class T> static inline typename Vec<T>::V gather_edge(const T *p, const int *idx) {
 #if WALTZ_WIDE
-template <class T> static inline auto gather_edge(const T *p, const int *idx) {
     if constexpr (sizeof(T) == 4)
         return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, 4);
     else
         return _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i *)idx), p, 8);
-}
-template <class T> struct Block : Wide<T> {
-    using S = Wide<T>;
-    using V = typename S::V;
-    static constexpr int W = S::W;
 #else
-template <class T> static inline auto gather_edge(const T *p, const int *idx) {
     if constexpr (sizeof(T) == 4)
         return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(idx)), 4);
     else
         return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i *>(idx)), 8);
+#endif
 }
-template <class T> struct Block : Vec<T> {
+
+template <class T> struct Block {
     using S = Vec<T>;
     using V = typename S::V;
     static constexpr int W = S::W;
-#endif
     const Activity *const mask = &activity;
     const T *src;
     T *dst;
@@ -1130,13 +963,8 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
 // in the worker's private cache, stream the detail bands once.
 template <class T, bool I, class Hook>
 void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
-#if WALTZ_WIDE
-    using S = Wide<T>;
+    using S = Vec<T>;
     using V = typename S::V;
-#else
-            using S = Vec<T>;
-            using V = typename S::V;
-#endif
     constexpr int Z = sizeof(T) == 4 ? 16 : 8, W = S::W;
     size_t plane = size_t(s.nx) * s.ny;
     constexpr bool linear=std::is_same_v<Hook,NoHook>;
@@ -1146,8 +974,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
         // serial execution pair two X cache strips without changing
         // the microtile length along Z. Repeated (x,y) boundary tails
         // collapse to a single masked vector for the full XY domain.
-        if (omp_get_max_threads()==1) bx*=2;
-
+        if (omp_get_max_threads() == 1) bx *= 2;
     }
     const size_t chunks=linear ? (plane+bx-1)/bx : size_t(s.ny)*ceildiv(s.nx,bx);
     for (int i = 0; i < levels; i++) n[i + 1] = half(n[i]);
@@ -1158,7 +985,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
 #if WALTZ_WIDE
         if (pool.size() < cap * 2 + 64 / sizeof(T)) pool.resize(cap * 2 + 64 / sizeof(T));
 #else
-                if (pool.size() < cap * 2) pool.resize(cap * 2);
+        if (pool.size() < cap * 2) pool.resize(cap * 2);
 #endif
 #pragma omp for schedule(static)
         for (size_t row=0;row<chunks;row++){
@@ -1176,7 +1003,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
             T *prior = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63)),
               *next = prior + cap;
 #else
-                    T *prior = pool.data(), *next = prior + cap;
+            T *prior = pool.data(), *next = prior + cap;
 #endif
             for (int k = 0; k < levels; k++) {
                 int l = I ? levels - 1 - k : k, lo = n[l + 1];

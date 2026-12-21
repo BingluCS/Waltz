@@ -382,6 +382,8 @@ void validate(T* data,T* scratch,Shape shape,unsigned lxy,unsigned lz,bool dyadi
     if(lxy>5 || lz>5 || (dyadic && lxy!=lz))throw std::invalid_argument("Waltz CPU: invalid transform levels");
 }
 
+} // namespace
+
 template<class T,bool Inverse>
 void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic,bool avx2) {
     validate(data,scratch,full,lxy,lz,dyadic);
@@ -435,8 +437,6 @@ void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadi
     else { z_levels();xy_levels(); }
 }
 
-} // namespace
-
 std::size_t workspace_elements(Shape shape) {
     if(!shape.nx || !shape.ny || !shape.nz)throw std::invalid_argument("Waltz CPU: dimensions must be positive");
     const std::size_t maximum=std::numeric_limits<std::size_t>::max();
@@ -458,17 +458,9 @@ bool transform_has_avx2() noexcept {
 #endif
 }
 
-void forward_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
-    transform<float,false>(data,scratch,s,xy,z,d,avx2);
-}
-void forward_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
-    transform<double,false>(data,scratch,s,xy,z,d,avx2);
-}
-void inverse_f32(float* data,float* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
-    transform<float,true>(data,scratch,s,xy,z,d,avx2);
-}
-void inverse_f64(double* data,double* scratch,Shape s,std::uint8_t xy,std::uint8_t z,bool d,bool avx2) {
-    transform<double,true>(data,scratch,s,xy,z,d,avx2);
-}
+template void transform<float, false>(float*, float*, Shape, unsigned, unsigned, bool, bool);
+template void transform<float, true>(float*, float*, Shape, unsigned, unsigned, bool, bool);
+template void transform<double, false>(double*, double*, Shape, unsigned, unsigned, bool, bool);
+template void transform<double, true>(double*, double*, Shape, unsigned, unsigned, bool, bool);
 
 } // namespace waltz_cpu

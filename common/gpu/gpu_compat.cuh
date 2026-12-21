@@ -14,6 +14,8 @@
 #define WALTZ_GPU(name) cuda##name
 #endif
 
+namespace WALTZ { struct Config; }
+
 namespace WALTZ::gpu {
 using Stream = WALTZ_GPU(Stream_t);
 using Event = WALTZ_GPU(Event_t);
@@ -23,4 +25,8 @@ inline void check(Error status) {
     if (status != WALTZ_GPU(Success))
         throw std::runtime_error(WALTZ_GPU(GetErrorString)(status));
 }
+
+// Internal path for archives already validated in host memory by the CLI.
+template<class T>
+size_t decompress_impl(char* archive, T* output, const Config& config, Stream stream);
 } // namespace WALTZ::gpu

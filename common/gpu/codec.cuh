@@ -393,7 +393,6 @@ static void check_section_capacity(const WaltzConfig* c) {
 } // namespace gpu
 } // namespace WALTZ
 
-extern "C" {
 const char* WALTZ_GPU_API(last_error)(void) {
     return last_error;
 }
@@ -469,4 +468,3 @@ size_t WALTZ_GPU_API(decompress)(const WaltzConfig* c, const void* archive, size
     save_error();
     return 0;
 }
-} // extern "C"

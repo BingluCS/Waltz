@@ -450,7 +450,6 @@ void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
 }
 } // namespace
 
-extern "C" {
 const char* Waltz_cpu_last_error(void) {
     return last_error;
 }
@@ -520,4 +519,3 @@ size_t Waltz_cpu_decompress(const WaltzConfig* c, const void* archive, size_t by
     save_error();
     return 0;
 }
-} // extern "C"

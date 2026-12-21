@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "gpu_compat.cuh"
+#include "runtime.cuh"
 #include "format/Layout.hpp"
 
 namespace WALTZ {

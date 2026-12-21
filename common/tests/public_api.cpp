@@ -39,25 +39,24 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
     const auto mm = std::minmax_element(x.begin(), x.end());
     const double eb = mode == WALTZ_REL
         ? cfg.relErrorBound * (double(*mm.second) - double(*mm.first)) : cfg.absErrorBound;
-    const Config resolved = cpu::resolve(cfg, x.data());
-    require(resolved.errorBoundMode == WALTZ_ABS && resolved.absErrorBound == eb &&
-            cfg.errorBoundMode == mode, "bound resolution");
+    Config absolute = cfg;
+    absolute.errorBoundMode = WALTZ_ABS;
+    absolute.absErrorBound = eb;
     const waltz_cpu_config c{uint32_t(cfg.dimx), uint32_t(cfg.dimy), uint32_t(cfg.dimz),
                              cfg.type, eb, WALTZ_CPU_AUTO};
     std::vector<char> expected(waltz_cpu_max_compressed_bytes(&c));
     size_t size = 0;
     std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
     const size_t used = cpu::compress(cfg, x.data(), archive.data(), archive.size());
-    waltz_cpu_workspace* ws = waltz_cpu_create();
-    const bool encoded = ws && !waltz_cpu_compress(ws, &c, x.data(), expected.data(), expected.size(), &size);
-    const bool decoded = encoded && !waltz_cpu_decompress(ws, &c, archive.data(), used, ref.data(), cfg.bytes());
-    waltz_cpu_destroy(ws);
+    require(cfg.errorBoundMode == mode, "compress changed input configuration");
+    const bool encoded = !waltz_cpu_compress(&c, x.data(), expected.data(), expected.size(), &size);
+    const bool decoded = encoded && !waltz_cpu_decompress(&c, archive.data(), used, ref.data(), cfg.bytes());
     require(encoded, "C encode failed");
     require(decoded, "C decode failed");
     require(used == size && !std::memcmp(archive.data(), expected.data(), size), "archive mismatch");
     WALTZ::validate_archive<T>(archive.data(), used, cfg.dimx, cfg.dimy, cfg.dimz);
-    require(cpu::compress(resolved, x.data(), archive.data(), archive.size()) == used &&
-            !std::memcmp(archive.data(), expected.data(), size), "resolved archive mismatch");
+    require(cpu::compress(absolute, x.data(), archive.data(), archive.size()) == used &&
+            !std::memcmp(archive.data(), expected.data(), size), "ABS archive mismatch");
     if (constant) require(used == 32, "constant REL did not produce a 32-byte record");
     Config reader = cfg;
     reader.errorBoundMode = WALTZ_REL;
@@ -82,8 +81,12 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
 int main() try {
     check_value_range<float>(cpu::value_range<float>);
     check_value_range<double>(cpu::value_range<double>);
-    check_relative_bounds<float>(cpu::resolve<float>);
-    check_relative_bounds<double>(cpu::resolve<double>);
+    char small[32];
+    const auto compress = [&](const Config& c, const auto* data) {
+        cpu::compress(c, data, small, sizeof(small));
+    };
+    check_relative_bounds<float>(compress);
+    check_relative_bounds<double>(compress);
     const Config plane(1, 19), volume(1, 19, 1);
     require(plane.ndims == 2 && volume.ndims == 3 && plane.num == 19 && volume.num == 19,
             "declared rank lost on singleton axes");
@@ -101,7 +104,7 @@ int main() try {
     cfg.relErrorBound = 0;
     rejects([&] { cfg.validate(); }, "accepted zero REL");
     float samples[15]{};
-    rejects([&] { cpu::resolve(cfg, samples); }, "resolved invalid REL");
+    rejects([&] { compress(cfg, samples); }, "accepted invalid REL");
     cfg.relErrorBound = 1e-3;
     rejects([&] { cpu::archive_size_limit(Config(32768, 32768)); }, "accepted oversized CPU volume");
     double x[15]{};

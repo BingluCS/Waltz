@@ -82,7 +82,7 @@ template <class T> void validate_input(const T *x, U n) {
 }
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
-template <class T> U pack_q(waltz_cpu_workspace &w, Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
+template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
 
     size_t plane = size_t(s.nx) * s.ny;
     U bx = (s.nx + 15) / 16, by = (s.ny + 15) / 16, bricks = bx * by * ((s.nz + bz - 1) / bz);
@@ -114,7 +114,7 @@ template <class T> U pack_q(waltz_cpu_workspace &w, Buffers<T> b, U n, Shape s, 
                 U dx = std::min(16U, s.nx - x0), dy = std::min(16U, s.ny - y0), dz = std::min(bz, s.nz - z0);
                 size_t base = plane * z0 + size_t(y0) * s.nx * dz + size_t(x0) * dy * dz;
                 U slot = (dx != 16) + 2 * (dy != 16) + 4 * (dz != bz), len = dx * dy * dz, shift = base & 31;
-                const H *ranks = w.rank + 8192 * slot;
+                const H *ranks = b.rank + 8192 * slot;
                 H *dst = b.mag + base;
                 memset(dst, 0, len * 2);
                 U any = 0;
@@ -257,7 +257,7 @@ template <class T> struct Repair {
     }
 };
 template <class T>
-void inverse_reorder(waltz_cpu_workspace &w, Shape d, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
+void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
                      T *output, T q) {
     size_t plane = size_t(d.nx) * d.ny;
     uint32_t bx = (d.nx + 15) / 16, by = (d.ny + 15) / 16, bricks = bx * by * ((d.nz + bz - 1) / bz);
@@ -270,7 +270,7 @@ void inverse_reorder(waltz_cpu_workspace &w, Shape d, uint32_t bz, const uint16_
         const uint32_t nx = std::min(16U, d.nx - x0), ny = std::min(16U, d.ny - y0),
                        nz = std::min(bz, d.nz - z0);
         const unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
-        const uint16_t *r = w.rank + s * 8192;
+        const uint16_t *r = ranks + s * 8192;
         T *tile = output + size_t(z0) * plane + size_t(y0) * d.nx + x0;
         live[k] = 1;
         bool done = false;
@@ -356,14 +356,14 @@ void inverse_reorder(waltz_cpu_workspace &w, Shape d, uint32_t bz, const uint16_
 }
 
 template <class T>
-void forward(waltz_cpu_workspace &w, Buffers<T> b, Shape s, U bz, int lx, int lz, bool dyadic, const T *input,
+void forward(Buffers<T> b, Shape s, U bz, int lx, int lz, bool dyadic, const T *input,
              T q, T inv, double bound, U &nq, U &np) {
     U n = s.nx * s.ny * s.nz;
     validate_input(input, n);
     // Repair values are collected only after both transforms finish.
     tile::run<T, false>(input, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
     tile::activity.init(s, bz);
-    nq = pack_q(w, b, n, s, bz, q, inv);
+    nq = pack_q(b, n, s, bz, q, inv);
     T *target = (!dyadic && lz && lx) ? b.data : b.scratch;
     tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, target, b.errors);
     constexpr U chunk = 65536;
@@ -372,9 +372,9 @@ void forward(waltz_cpu_workspace &w, Buffers<T> b, Shape s, U bz, int lx, int lz
     for (size_t j = 0; j < r.counts.size(); j++) r.collect(j * chunk, std::min<U>(chunk, n - j * chunk), j);
     np = r.merge(chunk);
 }
-template <class T> void restore(waltz_cpu_workspace &w, Buffers<T> b, Shape s, U bz, T q) {
+template <class T> void restore(Buffers<T> b, Shape s, U bz, T q) {
     tile::activity.init(s, bz);
-    inverse_reorder(w, s, bz, b.mag, b.sign, b.data, q);
+    inverse_reorder(b.rank, s, bz, b.mag, b.sign, b.data, q);
 }
 template <class T> void inverse(Buffers<T> b, Shape s, int lx, int lz, bool dyadic, T *out) {
     // During decompression the two consecutive n * sizeof(uint32_t)

@@ -2,7 +2,6 @@
 
 #include "waltz.hpp"
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -22,6 +21,10 @@ void check_value_range(Range range) {
     x[1] = T(0);
     const double zero = range(x, 2);
     if (zero != 0 || std::signbit(zero)) throw std::runtime_error("Expected positive zero");
+    for (T tiny : {std::numeric_limits<T>::denorm_min(), std::numeric_limits<T>::min()}) {
+        const T pair[] = {T(0), tiny};
+        if (range(pair, 2) != double(tiny)) throw std::runtime_error("Lost small value in range");
+    }
     for (size_t i : {0, 7, 16, 63, 64}) {
         x[i] = T(-7);
         if (range(x, 65) != 8.0) throw std::runtime_error("Missed interior minimum");
@@ -36,30 +39,16 @@ void check_value_range(Range range) {
     }
 }
 
-// Compare the public result by bits, including signed zero and subnormals.
-template<class T, class Resolve>
-void check_relative_bounds(Resolve resolve) {
+template<class T, class Compress>
+void check_relative_bounds(Compress compress) {
     WALTZ::Config c(2, 1);
     c.type = WALTZ::sample_type<T>();
     c.errorBoundMode = WALTZ_REL;
-    const auto check = [&](T lo, T hi, double rel, double expected) {
-        c.relErrorBound = rel;
-        const T data[] = {lo, hi};
-        const auto result = resolve(c, data);
-        if (result.errorBoundMode != WALTZ_ABS ||
-            std::memcmp(&expected, &result.absErrorBound, sizeof(double)))
-            throw std::runtime_error("Incorrect absolute bound for REL");
-    };
-
-    check(T(1), T(8), 1e-4, 0.0007);
-    check(T(0), T(-0.0), 1.0, 0.0);
-    constexpr double smallest = std::numeric_limits<T>::denorm_min();
-    constexpr double half_min = double(std::numeric_limits<T>::min()) * 0.5;
-    check(T(0), std::numeric_limits<T>::denorm_min(), 1.0, smallest);
-    check(T(0), std::numeric_limits<T>::min(), 0.5, half_min);
+    const T invalid[] = {T(0), std::numeric_limits<T>::infinity()};
+    c.relErrorBound = 1.0;
     bool rejected = false;
     try {
-        check(T(0), std::numeric_limits<T>::infinity(), 1.0, 0.0);
+        compress(c, invalid);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -67,7 +56,9 @@ void check_relative_bounds(Resolve resolve) {
 
     for (double rel : {std::numeric_limits<double>::max(), std::numeric_limits<double>::denorm_min()}) {
         try {
-            check(T(0), rel > 1 ? T(2) : T(0.25), rel, 0.0);
+            c.relErrorBound = rel;
+            const T data[] = {T(0), rel > 1 ? T(2) : T(0.25)};
+            compress(c, data);
             throw std::runtime_error("Accepted overflow or underflow in REL conversion");
         } catch (const std::range_error&) {}
     }

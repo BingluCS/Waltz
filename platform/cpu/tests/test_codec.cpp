@@ -39,13 +39,6 @@ struct Buffer {
     }
 };
 
-struct Workspace {
-    waltz_cpu_workspace* value;
-    Workspace() : value(waltz_cpu_create()) {
-        if (!value) { std::fprintf(stderr, "workspace allocation failed\n"); std::exit(2); }
-    }
-    ~Workspace() { waltz_cpu_destroy(value); }
-};
 
 uint32_t u32(const unsigned char* p) {
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -115,17 +108,17 @@ bool within_bound(const T* input, const T* output, size_t n, double bound, doubl
     return good;
 }
 
-bool decode(Workspace& w, const waltz_cpu_config& c, const Buffer& archive,
+bool decode(const waltz_cpu_config& c, const Buffer& archive,
             size_t written, Buffer& output, const char* what) {
-    const int rc = waltz_cpu_decompress(w.value, &c, archive.data, written, output.data, output.size);
-    if (rc) std::fprintf(stderr, "  %s: %s\n", what, waltz_cpu_last_error(w.value));
+    const int rc = waltz_cpu_decompress(&c, archive.data, written, output.data, output.size);
+    if (rc) std::fprintf(stderr, "  %s: %s\n", what, waltz_cpu_last_error());
     check(rc == 0, what);
     check(output.guards(), "decode output guards");
     return rc == 0;
 }
 
 template <typename T>
-void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound) {
+void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound) {
     ++cases;
     waltz_cpu_config c{nx, ny, nz, sizeof(T) == 4 ? FP32 : FP64,
                        bound, WALTZ_CPU_SCALAR};
@@ -137,9 +130,9 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     fill(reinterpret_cast<T*>(input.data), c, pattern);
     std::memcpy(saved.data, input.data, bytes);
     size_t written = 0, written2 = 0;
-    int rc = waltz_cpu_compress(w.value, &c, input.data, scalar.data, scalar.size, &written);
+    int rc = waltz_cpu_compress(&c, input.data, scalar.data, scalar.size, &written);
     if (rc) std::fprintf(stderr, "  case f%zu %ux%ux%u pattern=%u eb=%.17g: %s\n",
-                         8 * sizeof(T), nx, ny, nz, pattern, bound, waltz_cpu_last_error(w.value));
+                         8 * sizeof(T), nx, ny, nz, pattern, bound, waltz_cpu_last_error());
     check(rc == 0, "scalar compression");
     if (rc) return;
     check(written >= 32 && written <= capacity, "archive written length within capacity");
@@ -150,35 +143,35 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
     check(scalar.data[1] == lxy && scalar.data[2] == lz && (scalar.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");
     double max_error = 0;
-    if (!decode(w, c, scalar, written, output, "scalar decode")) return;
+    if (!decode(c, scalar, written, output, "scalar decode")) return;
     check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, bound, &max_error),
           "strict pointwise absolute error");
-    rc = waltz_cpu_compress(w.value, &c, input.data, other.data, other.size, &written2);
+    rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
     check(rc == 0 && written == written2 && std::memcmp(scalar.data, other.data, written) == 0,
-          "reused workspace deterministic scalar archive");
+          "deterministic scalar archive on repeat");
     c.backend = WALTZ_CPU_AUTO;
-    rc = waltz_cpu_compress(w.value, &c, input.data, other.data, other.size, &written2);
+    rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
     check(rc == 0 && written == written2 && !std::memcmp(scalar.data, other.data, written),
           "AUTO/scalar complete encoded archive bytes");
-    if (decode(w, c, scalar, written, output2, "AUTO decode"))
+    if (decode(c, scalar, written, output2, "AUTO decode"))
         check(std::memcmp(output.data, output2.data, bytes) == 0, "AUTO/scalar same-archive decoded bits");
     if (waltz_cpu_has_avx2()) {
         c.backend = WALTZ_CPU_AVX2;
-        if (decode(w, c, scalar, written, output2, "AVX2 decode scalar archive"))
+        if (decode(c, scalar, written, output2, "AVX2 decode scalar archive"))
             check(std::memcmp(output.data, output2.data, bytes) == 0, "AVX2/scalar same-archive decoded bits");
-        rc = waltz_cpu_compress(w.value, &c, input.data, other.data, other.size, &written2);
+        rc = waltz_cpu_compress(&c, input.data, other.data, other.size, &written2);
         check(rc == 0, "AVX2 compression");
         if (!rc) {
             const bool equal = written == written2 && std::memcmp(scalar.data, other.data, written) == 0;
             if (equal) ++equal_archives;
             check(equal, "scalar/AVX2 complete encoded archive bytes");
-            if (decode(w, c, other, written2, output2, "AVX2 decode AVX2 archive")) {
+            if (decode(c, other, written2, output2, "AVX2 decode AVX2 archive")) {
                 check(std::memcmp(output.data, output2.data, bytes) == 0, "scalar/AVX2 encoder reconstruction bits");
                 check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output2.data), n, bound, &max_error),
                       "AVX2 strict pointwise absolute error");
             }
             c.backend = WALTZ_CPU_SCALAR;
-            if (decode(w, c, other, written2, output2, "scalar decode AVX2 archive"))
+            if (decode(c, other, written2, output2, "scalar decode AVX2 archive"))
                 check(std::memcmp(output.data, output2.data, bytes) == 0, "scalar accepts AVX2 archive bits");
         }
     }
@@ -186,14 +179,14 @@ void roundtrip(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pat
                 8 * sizeof(T), nx, ny, nz, lxy == lz ? "dyadic" : "plane", pattern, bound, written, max_error);
 }
 
-void rejected(Workspace& w, const waltz_cpu_config& c, const Buffer& archive, size_t bytes,
+void rejected(const waltz_cpu_config& c, const Buffer& archive, size_t bytes,
               Buffer& output, const char* what) {
-    check(waltz_cpu_decompress(w.value, &c, archive.data, bytes, output.data, output.size) != 0, what);
+    check(waltz_cpu_decompress(&c, archive.data, bytes, output.data, output.size) != 0, what);
     check(output.guards(), "malformed decode output guards");
 }
 
 template <typename T>
-void invalid_inputs(Workspace& w) {
+void invalid_inputs() {
     waltz_cpu_config c{9, 11, 17, sizeof(T) == 4 ? FP32 : FP64, 0.001, WALTZ_CPU_SCALAR};
     const size_t bytes = size_t(c.nx) * c.ny * c.nz * sizeof(T);
     Buffer input(bytes), archive(waltz_cpu_max_compressed_bytes(&c));
@@ -205,46 +198,46 @@ void invalid_inputs(Workspace& w) {
     size_t written = 0;
     for (T v : invalid) {
         values[7] = v;
-        check(waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written) != 0,
+        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
               "reject NaN and infinity input");
-        check(waltz_cpu_last_error(w.value) && *waltz_cpu_last_error(w.value), "diagnostic on rejected input");
+        check(waltz_cpu_last_error() && *waltz_cpu_last_error(), "diagnostic on rejected input");
     }
     values[7] = original;
     const double invalid_bounds[] = {0, -1, std::numeric_limits<double>::quiet_NaN(),
                                      std::numeric_limits<double>::infinity()};
     for (double eb : invalid_bounds) {
         c.absolute_error = eb;
-        check(waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written) != 0,
+        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
               "reject nonpositive/nonfinite error bound");
     }
     c.absolute_error = 0.001;
     c.nx = 0;
     check(waltz_cpu_max_compressed_bytes(&c) == 0, "zero dimension capacity rejection");
-    check(waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written) != 0, "reject zero dimension");
+    check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0, "reject zero dimension");
     c.nx = 9;
-    check(waltz_cpu_compress(w.value, &c, input.data, archive.data, 1, &written) != 0,
+    check(waltz_cpu_compress(&c, input.data, archive.data, 1, &written) != 0,
           "reject undersized archive capacity");
     if (!waltz_cpu_has_avx2()) {
         c.backend = WALTZ_CPU_AVX2;
-        check(waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written) != 0,
+        check(waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written) != 0,
               "unsupported explicit AVX2 rejects");
     }
     check(archive.guards() && input.guards(), "rejected input buffer guards");
 }
 
-void malformed_archives(Workspace& w) {
+void malformed_archives() {
     waltz_cpu_config c{17, 19, 23, FP64, 0.00001, WALTZ_CPU_SCALAR};
     const size_t n = size_t(c.nx) * c.ny * c.nz;
     Buffer input(n * sizeof(double)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c)), copy(archive.size);
     fill(reinterpret_cast<double*>(input.data), c, 3);
     size_t written = 0;
-    const int rc = waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written);
+    const int rc = waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written);
     check(rc == 0, "malformation fixture compression");
     if (rc) return;
     for (size_t length = 0; length < written; length += written < 8192 ? 1 : (length < 64 ? 1 : 127))
-        rejected(w, c, archive, length, output, "reject truncated archive");
-    rejected(w, c, archive, written - 1, output, "reject final alignment-byte truncation");
-    check(waltz_cpu_decompress(w.value, &c, archive.data, written, output.data, output.size - 1) != 0,
+        rejected(c, archive, length, output, "reject truncated archive");
+    rejected(c, archive, written - 1, output, "reject final alignment-byte truncation");
+    check(waltz_cpu_decompress(&c, archive.data, written, output.data, output.size - 1) != 0,
           "reject undersized output");
     // Header offsets are wire-format constants, not C++ struct layout assumptions.
     struct Mutation { unsigned offset, width; uint64_t value; const char* what; };
@@ -266,22 +259,22 @@ void malformed_archives(Workspace& w) {
         if (m.width == 1) copy.data[m.offset] = static_cast<unsigned char>(m.value);
         else if (m.width == 4) put32(copy.data + m.offset, uint32_t(m.value));
         else put64(copy.data + m.offset, m.value);
-        rejected(w, c, copy, written, output, m.what);
+        rejected(c, copy, written, output, m.what);
     }
     const double invalid_q[] = {0, -1, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()};
     for (double q : invalid_q) {
         std::memcpy(copy.data, archive.data, written);
         put_double(copy.data + 8, q);
-        rejected(w, c, copy, written, output, "reject invalid quantization step");
+        rejected(c, copy, written, output, "reject invalid quantization step");
     }
     std::memcpy(copy.data, archive.data, written);
     put_double(copy.data + 8, std::numeric_limits<double>::max());
-    rejected(w, c, copy, written, output, "reject overflowing reconstructed coefficients");
+    rejected(c, copy, written, output, "reject overflowing reconstructed coefficients");
     const size_t magnitude_bytes = size_t(u64(archive.data + 16));
     const size_t pwe_indices = align8(32 + magnitude_bytes);
     const uint32_t repairs = u32(archive.data + 24), outliers = u32(archive.data + 28);
     Buffer expected(output.size);
-    decode(w,c,archive,written,expected,"reference decode for side-channel permutations");
+    decode(c,archive,written,expected,"reference decode for side-channel permutations");
     const bool packed=archive.data[0]&2U;
     const size_t pvalues=align8(pwe_indices+(packed?0:size_t(repairs)*4));
     const size_t qindices=align8(pvalues+u32(archive.data+4));
@@ -296,40 +289,40 @@ void malformed_archives(Workspace& w) {
         const size_t indices=kind?qindices:pwe_indices,values=kind?qvalues:pvalues;
         std::memcpy(copy.data,archive.data,written);
         swapped(indices,4,count);swapped(values,kind?4:sizeof(double),count);
-        if(decode(w,c,copy,written,output,"accept unsorted valid side-channel pairs"))
+        if(decode(c,copy,written,output,"accept unsorted valid side-channel pairs"))
             check(!std::memcmp(output.data,expected.data,output.size),"side-channel permutation preserves decoded bits");
         put32(copy.data+indices+4,u32(copy.data+indices));
-        rejected(w,c,copy,written,output,"reject duplicate side-channel indices");
+        rejected(c,copy,written,output,"reject duplicate side-channel indices");
     }
     if (repairs) {
         std::memcpy(copy.data, archive.data, written);
         if(packed)put32(copy.data+pvalues+u32(copy.data+pvalues+8),uint32_t(n));
         else put32(copy.data+pwe_indices,uint32_t(n));
-        rejected(w, c, copy, written, output, "reject repair index outside output");
+        rejected(c, copy, written, output, "reject repair index outside output");
     }
     if (outliers) {
         std::memcpy(copy.data, archive.data, written);
         put32(copy.data + qindices, uint32_t(n));
-        rejected(w, c, copy, written, output, "reject coefficient outlier index outside output");
+        rejected(c, copy, written, output, "reject coefficient outlier index outside output");
     }
     check(archive.guards() && copy.guards() && output.guards(), "malformation buffer guards");
-    // A rejected decode must not poison subsequent workspace reuse.
-    decode(w, c, archive, written, output, "valid decode after malformed archives");
+    // A rejected decode must not poison the next decode.
+    decode(c, archive, written, output, "valid decode after malformed archives");
 }
 
 template <typename T>
-void tight_bound_fail_closed(Workspace& w) {
+void tight_bound_fail_closed() {
     waltz_cpu_config c{17, 19, 23, sizeof(T) == 4 ? FP32 : FP64,
                        1e-12, WALTZ_CPU_SCALAR};
     const size_t n = size_t(c.nx) * c.ny * c.nz;
     Buffer input(n * sizeof(T)), output(input.size), archive(waltz_cpu_max_compressed_bytes(&c));
     fill(reinterpret_cast<T*>(input.data), c, 2);
     size_t written = 0;
-    const int rc = waltz_cpu_compress(w.value, &c, input.data, archive.data, archive.size, &written);
+    const int rc = waltz_cpu_compress(&c, input.data, archive.data, archive.size, &written);
     if (rc) {
-        check(waltz_cpu_last_error(w.value) && *waltz_cpu_last_error(w.value), "tight-bound fail-closed diagnostic");
-        std::printf("TIGHT_BOUND f%zu rejected explicitly: %s\n", 8 * sizeof(T), waltz_cpu_last_error(w.value));
-    } else if (decode(w, c, archive, written, output, "tight-bound decode")) {
+        check(waltz_cpu_last_error() && *waltz_cpu_last_error(), "tight-bound fail-closed diagnostic");
+        std::printf("TIGHT_BOUND f%zu rejected explicitly: %s\n", 8 * sizeof(T), waltz_cpu_last_error());
+    } else if (decode(c, archive, written, output, "tight-bound decode")) {
         double error = 0;
         check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, c.absolute_error, &error),
               "tight bound either strictly satisfied or encoding rejected");
@@ -338,7 +331,7 @@ void tight_bound_fail_closed(Workspace& w) {
 }
 
 template <typename T>
-void constant_fields(Workspace& w) {
+void constant_fields() {
     waltz_cpu_config c{13, 17, 1, sizeof(T)==4 ? FP32 : FP64,
                        0.0, WALTZ_CPU_SCALAR};
     constexpr unsigned n = 13*17;
@@ -347,10 +340,10 @@ void constant_fields(Workspace& w) {
     size_t bytes = 0;
     check(waltz_cpu_max_compressed_bytes(&c) == 32, "constant record capacity");
     auto encode = [&](size_t cap) {
-        return waltz_cpu_compress(w.value, &c, input, record, cap, &bytes);
+        return waltz_cpu_compress(&c, input, record, cap, &bytes);
     };
     auto decode = [&](size_t len) {
-        return waltz_cpu_decompress(w.value, &c, record, len, output, sizeof(output));
+        return waltz_cpu_decompress(&c, record, len, output, sizeof(output));
     };
     const T samples[] = {T(0), T(-0.0), T(-7.125), std::numeric_limits<T>::denorm_min(),
                          std::numeric_limits<T>::max()};
@@ -374,33 +367,32 @@ void constant_fields(Workspace& w) {
 }
 
 template <typename T>
-void type_suite(Workspace& w) {
-    constant_fields<T>(w);
+void type_suite() {
+    constant_fields<T>();
     struct Shape { uint32_t x, y, z; };
     const Shape shapes[] = {{1, 1, 1}, {2, 3, 5}, {8, 8, 8}, {16, 16, 16}, {17, 19, 23},
                             {48, 32, 9}, {9, 11, 65}, {1, 17, 33}, {33, 31, 17}, {64, 64, 64}};
     for (const auto& s : shapes)
         for (unsigned pattern = 0; pattern < 5; ++pattern)
-            roundtrip<T>(w, s.x, s.y, s.z, pattern, 0.001);
-    roundtrip<T>(w, 3, 5, 1, 0, 0.001);
-    roundtrip<T>(w, 63, 65, 1, 2, 0.001);
-    roundtrip<T>(w, 129, 97, 1, 3, 0.001);
-    roundtrip<T>(w, 17, 19, 1, 7, std::nextafter(1.0, 0.0));
-    roundtrip<T>(w, 17, 19, 23, 5, 0.00001);
-    roundtrip<T>(w, 9, 11, 17, 6, 0.00001);
-    roundtrip<T>(w, 17, 19, 23, 2, 1e-7);
-    roundtrip<T>(w, 64, 64, 64, 1, 1e-5); // Sparse nonzero quantization outlier list.
-    tight_bound_fail_closed<T>(w);
-    invalid_inputs<T>(w);
+            roundtrip<T>(s.x, s.y, s.z, pattern, 0.001);
+    roundtrip<T>(3, 5, 1, 0, 0.001);
+    roundtrip<T>(63, 65, 1, 2, 0.001);
+    roundtrip<T>(129, 97, 1, 3, 0.001);
+    roundtrip<T>(17, 19, 1, 7, std::nextafter(1.0, 0.0));
+    roundtrip<T>(17, 19, 23, 5, 0.00001);
+    roundtrip<T>(9, 11, 17, 6, 0.00001);
+    roundtrip<T>(17, 19, 23, 2, 1e-7);
+    roundtrip<T>(64, 64, 64, 1, 1e-5); // Sparse nonzero quantization outlier list.
+    tight_bound_fail_closed<T>();
+    invalid_inputs<T>();
 }
 } // namespace
 
 int main() {
-    Workspace w;
     std::printf("Waltz CPU C-API acceptance: AVX2=%d\n", waltz_cpu_has_avx2());
-    type_suite<float>(w);
-    type_suite<double>(w);
-    malformed_archives(w);
+    type_suite<float>();
+    type_suite<double>();
+    malformed_archives();
     std::printf("SUMMARY cases=%u checks=%u failures=%u scalar/AVX2_equal_archives=%u\n",
                 cases, checks, failures, equal_archives);
     return failures ? 1 : 0;

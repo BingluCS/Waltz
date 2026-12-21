@@ -37,7 +37,7 @@ add_library(waltz_hip SHARED src/waltz.hip src/lossless/wzp.hip)
 waltz_public_api(waltz_hip)
 add_library(Waltz::hip ALIAS waltz_hip)
 target_include_directories(waltz_hip PRIVATE include "${WALTZ_ROOT}/common/gpu")
-target_compile_definitions(waltz_hip PUBLIC WALTZ_USE_HIP=1 WALTZ_DCU_TUNED=$<BOOL:${WALTZ_DCU_TUNED}>)
+target_compile_definitions(waltz_hip PUBLIC WALTZ_DCU_TUNED=$<BOOL:${WALTZ_DCU_TUNED}>)
 target_compile_options(waltz_hip PRIVATE -O3 -ffp-contract=off -fno-fast-math
   $<$<COMPILE_LANGUAGE:HIP>:-fdenormal-fp-math=ieee>)
 

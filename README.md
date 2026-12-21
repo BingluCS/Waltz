@@ -264,11 +264,10 @@ the declared rank in `ndims` and the sample count in `num`. Set `type` to
 to check the configuration. The byte count itself is a multiplication.
 For an absolute tolerance set
 `cfg.errorBoundMode = WALTZ_ABS` and `cfg.absErrorBound = 1e-6`. With
-`WALTZ_REL`, each encoder resolves the bound from the input range. To reuse
-that bound for repeated encodes of the same field, call `resolve(cfg, input)`
-in the selected backend namespace and pass the returned ABS configuration
-to `compress`. Device versions also accept a stream. All backends compute the bound on
-the host in double precision. A constant field gives a positive zero bound.
+`WALTZ_REL`, `compress` computes the absolute bound from the input range in
+double precision. A constant field gives a zero bound. For repeated compression
+of an unchanged field, you can call the backend's `value_range` once, set
+`cfg.absErrorBound = cfg.relErrorBound * range`, and switch to `WALTZ_ABS`.
 
 Use the default floating-point environment on all calling and worker threads
 for compression and decompression (round to nearest, ties to even, with
@@ -313,8 +312,7 @@ to host memory for structural validation before decoding. A stream of
 
 Use `archive_size_limit(cfg)` in the selected namespace to check file size
 before allocating a buffer. The GPU CLIs validate the archive on the host
-before upload. The [CPU C99 API](platform/cpu/README.md#c99-api) supports
-explicit workspace management and takes an absolute tolerance.
+before upload. The [CPU C99 API](platform/cpu/README.md#c99-api) takes an absolute tolerance.
 
 ## Licensing
 

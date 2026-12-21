@@ -16,7 +16,6 @@
 #include <stdexcept>
 #include <type_traits>
 
-// The workspace caches one aligned allocation and eight bounded Morton tables.
 namespace {
 using waltz_cpu::Shape;
 using namespace waltz_cpu_detail;
@@ -76,7 +75,7 @@ uint32_t checked_count(const Config& config, bool encoding) {
     if (config.bytes() > UINT32_MAX) fail("volume exceeds section limits");
     return uint32_t(config.num);
 }
-uint32_t validate(const waltz_cpu_config *c, bool encoding) {
+Config validate(const waltz_cpu_config *c, bool encoding) {
     if (!c) fail("missing CPU configuration");
     Config config(c->nx, c->ny, c->nz);
     config.type = c->type;
@@ -84,7 +83,8 @@ uint32_t validate(const waltz_cpu_config *c, bool encoding) {
     if (c->backend < WALTZ_CPU_AUTO || c->backend > WALTZ_CPU_AVX2) fail("invalid backend");
     if (c->backend == WALTZ_CPU_AVX2 && waltz_cpu_detail::best_isa() == waltz_cpu_detail::Isa::Scalar)
         fail("AVX2/FMA and BMI2 backend unavailable");
-    return checked_count(config, encoding);
+    checked_count(config, encoding);
+    return config;
 }
 size_t archive_capacity(uint32_t n, waltz_type type) {
     size_t z = add(BlobSize, align(wzp_max_bytes(n)));
@@ -97,22 +97,18 @@ void disjoint(const void *a, size_t as, const void *b, size_t bs) {
     if (as > UINTPTR_MAX - x || bs > UINTPTR_MAX - y) fail("pointer range overflow");
     if (x < y + bs && y < x + as) fail("input and output must not overlap");
 }
-void ranks(waltz_cpu_workspace &w, Shape d, uint32_t bz) {
-    if (w.nx == d.nx && w.ny == d.ny && w.nz == d.nz && w.bz == bz) return;
+// Only the caller prepares the table. OpenMP workers read the same pointer.
+void ranks(uint16_t *rank, Shape d, uint32_t bz) {
     for (unsigned s = 0; s < 8; ++s) {
         uint32_t nx = s & 1 ? d.nx % 16 : 16, ny = s & 2 ? d.ny % 16 : 16, nz = s & 4 ? d.nz % bz : bz;
         for (uint32_t z = 0; z < nz; ++z)
             for (uint32_t y = 0; y < ny; ++y)
                 for (uint32_t x = 0; x < nx; ++x)
-                    w.rank[s * 8192 + (z * ny + y) * nx + x] = morton_rank(x, y, z, nx, ny, nz);
+                    rank[s * 8192 + (z * ny + y) * nx + x] = morton_rank(x, y, z, nx, ny, nz);
     }
-    w.nx = d.nx;
-    w.ny = d.ny;
-    w.nz = d.nz;
-    w.bz = bz;
 }
-template <class F> void traverse(waltz_cpu_workspace &w, Shape d, uint32_t bz, F fn) {
-    ranks(w, d, bz);
+
+template <class F> void traverse(const uint16_t *rank, Shape d, uint32_t bz, F fn) {
     size_t base = 0, plane = size_t(d.nx) * d.ny;
     for (uint32_t z0 = 0; z0 < d.nz; z0 += bz)
         for (uint32_t y0 = 0; y0 < d.ny; y0 += 16)
@@ -120,7 +116,7 @@ template <class F> void traverse(waltz_cpu_workspace &w, Shape d, uint32_t bz, F
                 uint32_t nx = std::min(16U, d.nx - x0), ny = std::min(16U, d.ny - y0),
                          nz = std::min(bz, d.nz - z0);
                 unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
-                const uint16_t *r = w.rank + s * 8192;
+                const uint16_t *r = rank + s * 8192;
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
                         for (uint32_t x = 0; x < nx; ++x)
@@ -129,7 +125,19 @@ template <class F> void traverse(waltz_cpu_workspace &w, Shape d, uint32_t bz, F
                 base += size_t(nx) * ny * nz;
             }
 }
-template <class T> Buffers<T> buffers(waltz_cpu_workspace &w, uint32_t n, Shape d) {
+
+// One aligned allocation per calling thread, shared by FP32 and FP64.
+// Its first 128 KiB hold Morton ranks for regular and clipped bricks.
+struct AlignedBuffer {
+    void *data = nullptr;
+    size_t capacity = 0;
+    Shape shape{};
+    uint32_t bz = 0;
+    ~AlignedBuffer() { std::free(data); }
+};
+thread_local AlignedBuffer storage;
+
+template <class T> Buffers<T> buffers(uint32_t n, Shape d, uint32_t bz) {
     size_t sizes[] = {mul(n, sizeof(T)),
                       mul(waltz_cpu::workspace_elements(d), sizeof(T)),
                       mul(n, sizeof(T)),
@@ -139,16 +147,25 @@ template <class T> Buffers<T> buffers(waltz_cpu_workspace &w, uint32_t n, Shape 
                       mul(n, 4),
                       mul(n, 4),
                       n};
-    size_t total = 0;
-    for (size_t s : sizes) total = add(total, align(s, 64));
-    if (total > w.capacity) {
-        void *p = std::aligned_alloc(64, align(total, 64));
+    constexpr size_t rank_bytes = 8 * 8192 * sizeof(uint16_t);
+    size_t total = rank_bytes;
+    for (size_t size : sizes) total = add(total, align(size, 64));
+    if (total > storage.capacity) {
+        void *p = std::aligned_alloc(64, total);
         if (!p) throw std::bad_alloc();
-        std::free(w.memory);
-        w.memory = p;
-        w.capacity = total;
+        std::free(storage.data);
+        storage.data = p;
+        storage.capacity = total;
+        storage.bz = 0;
     }
-    uint8_t *p = static_cast<uint8_t *>(w.memory);
+    uint16_t *rank = static_cast<uint16_t *>(storage.data);
+    const Shape prev = storage.shape;
+    if (storage.bz != bz || prev.nx != d.nx || prev.ny != d.ny || prev.nz != d.nz) {
+        ranks(rank, d, bz);
+        storage.shape = d;
+        storage.bz = bz;
+    }
+    uint8_t *p = static_cast<uint8_t *>(storage.data) + rank_bytes;
     void *starts[9];
     for (unsigned i = 0; i < 9; ++i) {
         starts[i] = p;
@@ -158,7 +175,7 @@ template <class T> Buffers<T> buffers(waltz_cpu_workspace &w, uint32_t n, Shape 
             static_cast<T *>(starts[2]),        static_cast<uint16_t *>(starts[3]),
             static_cast<uint32_t *>(starts[4]), static_cast<uint32_t *>(starts[5]),
             static_cast<uint32_t *>(starts[6]), static_cast<uint32_t *>(starts[7]),
-            static_cast<uint8_t *>(starts[8])};
+            static_cast<uint8_t *>(starts[8]), rank};
 }
 void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
     auto sift = [&](uint32_t root, uint32_t end) {
@@ -179,37 +196,43 @@ void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
     }
 }
 template <class T>
-size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input, uint8_t *out, size_t cap,
-              uint32_t n) {
+size_t encode(const Config& c, const T *input, uint8_t *out, size_t cap, waltz_cpu_backend mode) {
+    const uint32_t n = uint32_t(c.num);
     disjoint(input, size_t(n) * sizeof(T), out, cap);
-    if (c.absolute_error == 0) {
+    double bound = c.absErrorBound;
+    if (c.errorBoundMode == WALTZ_REL) {
+        const double range = WALTZ::cpu::value_range(input, n);
+        bound = c.relErrorBound * range;
+        if (!std::isfinite(bound) || (range != 0 && bound == 0))
+            throw std::range_error("REL bound is outside the absolute error range");
+    }
+    if (bound == 0) {
         static_assert(BlobSize == constant::size);
         if (cap < BlobSize) fail("archive capacity too small");
         const T first = input[0];
         if (!std::isfinite(first) || !std::all_of(input + 1, input + n, [first](T v) { return v == first; }))
             fail("zero bound requires a finite constant field");
-        constant::pack(out, first, c.nx, c.ny, c.nz);
+        constant::pack(out, first, c.dimx, c.dimy, c.dimz);
         return BlobSize;
     }
-    Shape s{c.nx, c.ny, c.nz};
-    auto b = buffers<T>(w, n, s);
-    const auto [lx, lz, dyadic, bz] = transform_layout(c.nx, c.ny, c.nz);
-    double quantum = 1.5 * c.absolute_error;
+    Shape s{c.dimx, c.dimy, c.dimz};
+    const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
+    Buffers<T> b = buffers<T>(n, s, bz);
+    double quantum = 1.5 * bound;
     T q = T(quantum), inv = T(1.0 / quantum);
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
-    const auto backend = select_backend<T>(c.backend);
+    const auto backend = select_backend<T>(mode);
     if (backend.forward) {
-        ranks(w, s, bz);
-        backend.forward(w, b, s, bz, lx, lz, dyadic, input, q, inv, c.absolute_error, nq, np);
+        backend.forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
     } else {
         for (uint32_t i = 0; i < n; ++i)
             if (!std::isfinite(input[i])) fail("nonfinite input is unsupported");
         std::memcpy(b.data, input, size_t(n) * sizeof(T));
         waltz_cpu::transform<T, false>(b.data, b.scratch, s, lx, lz, dyadic);
         std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-        traverse(w, s, bz, [&](size_t at, size_t packed) {
+        traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
             bool negative;
             int32_t mag;
             {
@@ -255,14 +278,14 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
     }
     if (!backend.forward) {
         waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
-        const T threshold = T(c.absolute_error);
+        const T threshold = T(bound);
         for (uint32_t i = 0; i < n; ++i) {
             const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
             if (!std::isfinite(error)) fail("nonfinite synthesis/correction unsupported in portable profile");
             if (magnitude < threshold ||
-                (magnitude == threshold && within_bound(double(value), double(input[i]), c.absolute_error)))
+                (magnitude == threshold && within_bound(double(value), double(input[i]), bound)))
                 continue;
-            if (!within_bound(double(T(value - error)), double(input[i]), c.absolute_error))
+            if (!within_bound(double(T(value - error)), double(input[i]), bound))
                 fail("native repair cannot meet strict bound for this input");
             b.pidx[np] = i;
             b.errors[np++] = error;
@@ -272,7 +295,7 @@ size_t encode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const T *input,
     if (nq > (1U << 20) || np > (1U << 22)) fail("portable GPU side-channel capacity exceeded");
     if (cap < BlobSize) fail("archive capacity too small");
     size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize, backend.forward != nullptr);
-    const double repair_step = c.absolute_error * 1.875;
+    const double repair_step = bound * 1.875;
     const size_t raw = mul(np, sizeof(T)), native = align(mul(np, 4)) + align(raw);
     const size_t candidate = np > 1 && std::isfinite(repair_step)
                                  ? pack_repairs(b.pidx, b.errors, np, repair_step, nullptr)
@@ -328,12 +351,12 @@ void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_
     }
 }
 template <class T>
-void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in, size_t size, T *out,
-            uint32_t n) {
+void decode(const Config& c, const uint8_t *in, size_t size, T *out, waltz_cpu_backend mode) {
+    const uint32_t n = uint32_t(c.num);
     disjoint(in, size, out, size_t(n) * sizeof(T));
     if (size >= BlobSize && constant::tagged(in[0])) {
         if (size != BlobSize) fail("invalid constant archive length");
-        const T value = constant::unpack<T>(in, c.nx, c.ny, c.nz);
+        const T value = constant::unpack<T>(in, c.dimx, c.dimy, c.dimz);
         // The API permits unaligned byte buffers for decoded output.
         auto *dst = reinterpret_cast<unsigned char *>(out);
         for (uint32_t i = 0; i < n; ++i) std::memcpy(dst + size_t(i) * sizeof(T), &value, sizeof(T));
@@ -342,7 +365,7 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
     if (size < BlobSize || !WaltzBlobHeader::valid_flags(in[0]) || WaltzBlobHeader::width(in[0]) != sizeof(T))
         fail("invalid Waltz archive header");
     const bool compact = WaltzBlobHeader::repair_of(in[0]) == PweEncoding::Packed;
-    const auto [lx, lz, dyadic, bz] = transform_layout(c.nx, c.ny, c.nz);
+    const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
     if (lx != in[1] || lz != in[2] || dyadic != bool(in[0] & 1) || bz != in[3])
         fail("archive metadata does not match the shape");
     double quantum = read_real<double>(in + BlobQuantum);
@@ -359,15 +382,14 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
     if (compact && (!np || pb < 8 + size_t(pw::groups(np)) * 4 ||
                     align(pb) >= align(mul(np, 4)) + align(mul(np, sizeof(T)))))
         fail("invalid compact correction section");
-    Shape s{c.nx, c.ny, c.nz};
-    auto b = buffers<T>(w, n, s);
-    const auto backend = select_backend<T>(c.backend);
+    Shape s{c.dimx, c.dimy, c.dimz};
+    Buffers<T> b = buffers<T>(n, s, bz);
+    const auto backend = select_backend<T>(mode);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, backend.restore != nullptr);
     if (backend.restore) {
-        ranks(w, s, bz);
-        backend.restore(w, b, s, bz, q);
+        backend.restore(b, s, bz, q);
     } else {
-        traverse(w, s, bz, [&](size_t at, size_t packed) {
+        traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
             const T value = T(b.mag[packed]) * q;
             b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
         });
@@ -421,92 +443,70 @@ void decode(waltz_cpu_workspace &w, const waltz_cpu_config &c, const uint8_t *in
             if (!std::isfinite(b.data[i])) fail("nonfinite reconstruction");
     if (out != b.data) std::memcpy(out, b.data, size_t(n) * sizeof(T));
 }
-void error(waltz_cpu_workspace *w, const char *s) {
-    if (w) std::snprintf(w->error, sizeof(w->error), "%s", s);
-}
-}
+thread_local char last_error[256];
+} // namespace
+
 extern "C" {
-waltz_cpu_workspace *waltz_cpu_create(void) {
-    return static_cast<waltz_cpu_workspace *>(std::calloc(1, sizeof(waltz_cpu_workspace)));
-}
-void waltz_cpu_destroy(waltz_cpu_workspace *w) {
-    if (w) {
-        std::free(w->memory);
-        std::free(w);
-    }
-}
-const char *waltz_cpu_last_error(const waltz_cpu_workspace *w) {
-    return w ? w->error : "null workspace";
+const char *waltz_cpu_last_error(void) {
+    return last_error;
 }
 int waltz_cpu_has_avx2(void) {
     return waltz_cpu_detail::best_isa() != waltz_cpu_detail::Isa::Scalar;
 }
 size_t waltz_cpu_max_compressed_bytes(const waltz_cpu_config *c) {
     try {
-        uint32_t n = validate(c, true);
+        const Config config = validate(c, true);
         if (c->absolute_error == 0) return BlobSize;
-        return archive_capacity(n, c->type);
+        return archive_capacity(config.num, config.type);
     } catch (...) {
         return 0;
     }
 }
-int waltz_cpu_compress(waltz_cpu_workspace *w, const waltz_cpu_config *c, const void *input, void *archive,
+int waltz_cpu_compress(const waltz_cpu_config *c, const void *input, void *archive,
                        size_t cap, size_t *written) {
     if (written) *written = 0;
     try {
-        if (!w || !input || !archive || !written) fail("null argument");
-        w->error[0] = 0;
-        uint32_t n = validate(c, true);
+        if (!input || !archive || !written) fail("null argument");
+        last_error[0] = 0;
+        const Config config = validate(c, true);
         if (reinterpret_cast<uintptr_t>(input) % unsigned(c->type))
             fail("input must have native type alignment");
         *written =
             c->type == FP32
-                ? encode(*w, *c, static_cast<const float *>(input), static_cast<uint8_t *>(archive), cap, n)
-                : encode(*w, *c, static_cast<const double *>(input), static_cast<uint8_t *>(archive), cap, n);
+                ? encode(config, static_cast<const float *>(input), static_cast<uint8_t *>(archive), cap, c->backend)
+                : encode(config, static_cast<const double *>(input), static_cast<uint8_t *>(archive), cap, c->backend);
         return 0;
     } catch (const std::exception &e) {
-        error(w, e.what());
+        std::snprintf(last_error, sizeof(last_error), "%s", e.what());
         return -1;
     } catch (...) {
-        error(w, "unknown compression error");
+        std::snprintf(last_error, sizeof(last_error), "unknown compression error");
         return -1;
     }
 }
-int waltz_cpu_decompress(waltz_cpu_workspace *w, const waltz_cpu_config *c, const void *archive, size_t bytes,
+int waltz_cpu_decompress(const waltz_cpu_config *c, const void *archive, size_t bytes,
                          void *output, size_t output_bytes) {
     try {
-        if (!w || !archive || !output) fail("null argument");
-        w->error[0] = 0;
-        uint32_t n = validate(c, false);
-        size_t needed = size_t(n) * unsigned(c->type);
-        if (output_bytes < needed) fail("output capacity too small");
+        if (!archive || !output) fail("null argument");
+        last_error[0] = 0;
+        const Config config = validate(c, false);
+        if (output_bytes < config.bytes()) fail("output capacity too small");
         if (c->type == FP32)
-            decode(*w, *c, static_cast<const uint8_t *>(archive), bytes, static_cast<float *>(output), n);
+            decode(config, static_cast<const uint8_t *>(archive), bytes, static_cast<float *>(output), c->backend);
         else
-            decode(*w, *c, static_cast<const uint8_t *>(archive), bytes, static_cast<double *>(output), n);
+            decode(config, static_cast<const uint8_t *>(archive), bytes, static_cast<double *>(output), c->backend);
         return 0;
     } catch (const std::exception &e) {
-        error(w, e.what());
+        std::snprintf(last_error, sizeof(last_error), "%s", e.what());
         return -1;
     } catch (...) {
-        error(w, "unknown decompression error");
+        std::snprintf(last_error, sizeof(last_error), "unknown decompression error");
         return -1;
     }
 }
 }
 
 namespace WALTZ::cpu {
-namespace {
-waltz_cpu_workspace* workspace() {
-    struct Cache {
-        waltz_cpu_workspace* ptr = waltz_cpu_create();
-        ~Cache() { waltz_cpu_destroy(ptr); }
-    };
-    static thread_local Cache cached;
-    if (!cached.ptr) throw std::bad_alloc();
-    return cached.ptr;
-}
-} // namespace
 
 size_t archive_size_limit(const Config& c) {
     return archive_capacity(checked_count(c, false), c.type);
@@ -538,44 +538,25 @@ double value_range(const T* input, size_t n) {
 }
 
 template<class T>
-Config resolve(const Config& config, const T* input) {
-    Config c = config;
+size_t compress(const Config& c, const T* input, char* archive, size_t capacity) {
     c.checkType<T>();
     checked_count(c, true);
-    if (!input || uintptr_t(input) % alignof(T))
-        throw std::invalid_argument("Expected aligned CPU input");
-    if (c.errorBoundMode == WALTZ_REL) {
-        const double range = value_range(input, c.num);
-        c.absErrorBound = c.relErrorBound * range;
-        if (!std::isfinite(c.absErrorBound) || (range != 0 && c.absErrorBound == 0))
-            throw std::range_error("REL bound is outside the absolute error range");
-        c.errorBoundMode = WALTZ_ABS;
-    }
-    return c;
-}
-
-template<class T>
-size_t compress(const Config& config, const T* input, char* archive, size_t capacity) {
-    const Config c = resolve(config, input);
-    if (!archive) throw std::invalid_argument("Missing CPU archive buffer");
-    const waltz_cpu_config cfg{c.dimx, c.dimy, c.dimz, c.type, c.absErrorBound, WALTZ_CPU_AUTO};
-    return encode(*workspace(), cfg, input, reinterpret_cast<uint8_t*>(archive), capacity, uint32_t(c.num));
+    if (!input || uintptr_t(input) % alignof(T) || !archive)
+        throw std::invalid_argument("Expected aligned CPU input and an archive buffer");
+    return encode(c, input, reinterpret_cast<uint8_t*>(archive), capacity, WALTZ_CPU_AUTO);
 }
 
 template<class T>
 size_t decompress(const Config& c, const char* archive, size_t bytes, T* output) {
     c.checkType<T>();
-    const uint32_t n = checked_count(c, false);
+    checked_count(c, false);
     if (!archive || !output) throw std::invalid_argument("Missing CPU decode buffer");
-    const waltz_cpu_config cfg{c.dimx, c.dimy, c.dimz, c.type, 0, WALTZ_CPU_AUTO};
-    decode(*workspace(), cfg, reinterpret_cast<const uint8_t*>(archive), bytes, output, n);
+    decode(c, reinterpret_cast<const uint8_t*>(archive), bytes, output, WALTZ_CPU_AUTO);
     return c.bytes();
 }
 
 template double value_range<float>(const float*, size_t);
 template double value_range<double>(const double*, size_t);
-template Config resolve<float>(const Config&, const float*);
-template Config resolve<double>(const Config&, const double*);
 template size_t compress<float>(const Config&, const float*, char*, size_t);
 template size_t compress<double>(const Config&, const double*, char*, size_t);
 template size_t decompress<float>(const Config&, const char*, size_t, float*);

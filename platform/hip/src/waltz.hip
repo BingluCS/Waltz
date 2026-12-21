@@ -1,11 +1,11 @@
-#include "api.cuh"
+#include "codec.cuh"
 
 namespace WALTZ {
 
 // HIP keeps the dependent inverse levels on the caller queue. The auxiliary
 // queue encodes WZP and places its payload length beside the repair counts.
 template<class T>
-size_t EncodeJob<T>::run(hipStream_t stream, GPUTimer* timers,
+size_t EncodeJob<T>::run(hipStream_t stream, gpu::Timer* timers,
                          double& wzp_ms, double& idwt_ms) const {
     const auto& overlap = compression_overlap;
     lossless::encode_into(magnitudes, signs, count, overlap.stream, repairs.count + 3,

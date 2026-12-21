@@ -1,11 +1,9 @@
 #pragma once
-#include "gpu_compat.cuh"
-#if WALTZ_HIP
-#include "utils/wave.hpp"
-#endif
+#include "runtime.cuh"
 #include "format/PackedPwe.hpp"
 #include <type_traits>
 #if WALTZ_HIP
+#include "utils/wave.hpp"
 #include <hipcub/hipcub.hpp>
 #else
 #include <cub/device/device_radix_sort.cuh>

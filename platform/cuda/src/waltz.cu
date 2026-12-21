@@ -1,11 +1,11 @@
-#include "api.cuh"
+#include "codec.cuh"
 
 namespace WALTZ {
 
 // CUDA keeps WZP on the caller stream and runs the inverse transform on
 // the repair stream as soon as the forward transform has finished.
 template<class T>
-size_t EncodeJob<T>::run(cudaStream_t stream, GPUTimer* timers,
+size_t EncodeJob<T>::run(cudaStream_t stream, gpu::Timer* timers,
                          double& wzp_ms, double& idwt_ms) const {
     const auto& overlap = compression_overlap;
     lossless::encode_into(magnitudes, signs, count, stream, payload, capacity);

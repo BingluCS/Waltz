@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu_compat.cuh"
+#include "runtime.cuh"
 #include "format/Layout.hpp"
 #include <cstdint>
 #include <type_traits>

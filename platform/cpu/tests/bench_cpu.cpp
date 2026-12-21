@@ -12,7 +12,7 @@
 #include <stdexcept>
 
 // Standalone full-C-API benchmark. All caller allocations are outside the
-// timed calls; one workspace is reused across warmup, repetitions and backends.
+// timed calls. Warm-up and repetitions run on the same thread.
 // No STL containers are used. Throughput is uncompressed MiB per wall second.
 namespace {
 
@@ -40,23 +40,14 @@ struct Buffer {
     }
 };
 
-struct Workspace {
-    waltz_cpu_workspace* value;
-    Workspace() : value(waltz_cpu_create()) {
-        if (!value) throw std::bad_alloc();
-    }
-    ~Workspace() { waltz_cpu_destroy(value); }
-    Workspace(const Workspace&) = delete;
-    Workspace& operator=(const Workspace&) = delete;
-};
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void api_result(int result, const Workspace& workspace, const char* operation) {
+void api_result(int result, const char* operation) {
     if (result) {
-        std::fprintf(stderr, "%s: %s\n", operation, waltz_cpu_last_error(workspace.value));
+        std::fprintf(stderr, "%s: %s\n", operation, waltz_cpu_last_error());
         throw std::runtime_error("codec API failed");
     }
 }
@@ -111,7 +102,6 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
     Buffer archive(capacity), scalar_archive(capacity);
     fill(reinterpret_cast<T*>(input.data), config);
     std::memcpy(saved_input.data, input.data, bytes);
-    Workspace workspace;
     std::size_t scalar_bytes = 0;
     const waltz_cpu_backend backends[] = {WALTZ_CPU_SCALAR, WALTZ_CPU_AVX2};
     for (waltz_cpu_backend backend : backends) {
@@ -122,20 +112,20 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
         Quality result{};
         for (unsigned run = 0; run <= repeats; ++run) {
             const auto begin_compress = Clock::now();
-            const int compressed = waltz_cpu_compress(workspace.value, &config, input.data,
+            const int compressed = waltz_cpu_compress(&config, input.data,
                                                       archive.data, capacity, &archive_bytes);
             const auto end_compress = Clock::now();
-            api_result(compressed, workspace, "compress");
+            api_result(compressed, "compress");
             require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
             WALTZ::WaltzBlobHeader header{};
             std::memcpy(&header, archive.data, sizeof(header));
             require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
                     "unexpected transform schedule");
             const auto begin_decompress = Clock::now();
-            const int decompressed = waltz_cpu_decompress(workspace.value, &config, archive.data,
+            const int decompressed = waltz_cpu_decompress(&config, archive.data,
                                                           archive_bytes, output.data, bytes);
             const auto end_decompress = Clock::now();
-            api_result(decompressed, workspace, "decompress");
+            api_result(decompressed, "decompress");
             if (run) {
                 compress_seconds += std::chrono::duration<double>(end_compress - begin_compress).count();
                 decompress_seconds += std::chrono::duration<double>(end_decompress - begin_decompress).count();

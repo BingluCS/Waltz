@@ -16,8 +16,16 @@
 #include <chrono>
 namespace backend = WALTZ::cpu;
 #else
-#include "timer.cuh"
+#include "runtime.cuh"
 #include <optional>
+
+// The CLI validates the host archive before upload. Reuse the device decoder
+// without copying the archive back for every warm-up and timed call.
+namespace WALTZ::gpu {
+template<class T>
+size_t decompress_impl(char* archive, T* output, const Config& config, Stream stream);
+}
+
 #if defined(WALTZ_CLI_CUDA)
 namespace backend = WALTZ::cuda;
 #else
@@ -141,6 +149,8 @@ void compress(WALTZ::Config cfg, const char* input, const char* archive, int war
         const double range = backend::value_range(d_ori_data, cfg.num, stream);
 #endif
         cfg.absErrorBound = cfg.relErrorBound * range;
+        if (!std::isfinite(cfg.absErrorBound) || (range != 0 && cfg.absErrorBound == 0))
+            throw std::range_error("REL bound is outside the absolute error range");
         cfg.errorBoundMode = WALTZ_ABS;
     }
 
@@ -165,7 +175,7 @@ void compress(WALTZ::Config cfg, const char* input, const char* archive, int war
         backend::compress(cfg, d_ori_data, d_comp_data, stream);
     WALTZ::Waltz_report_enabled = true;
 
-    std::optional<GPUTimer> timer;
+    std::optional<WALTZ::gpu::Timer> timer;
     if (report_time) timer.emplace().start(stream);
     const size_t used = backend::compress(cfg, d_ori_data, d_comp_data, stream);
     if (timer) {
@@ -228,7 +238,7 @@ void decompress(const WALTZ::Config& cfg, const char* archive, const char* outpu
         WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
     WALTZ::Waltz_report_enabled = true;
 
-    std::optional<GPUTimer> timer;
+    std::optional<WALTZ::gpu::Timer> timer;
     if (report_time) timer.emplace().start(stream);
     const size_t bytes = WALTZ::gpu::decompress_impl(d_comp_data, d_decomp_data, cfg, stream);
     if (timer) {

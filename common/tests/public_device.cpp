@@ -37,7 +37,8 @@ void check_device_bounds() {
     });
     check_relative_bounds<T>([&](const WALTZ::Config& c, const T* data) {
         check(WALTZ_GPU(Memcpy)(input.p, data, c.bytes(), WALTZ_GPU(MemcpyHostToDevice)));
-        return api::resolve(c, input.p);
+        Device<char> archive(api::compressed_buffer_capacity(c));
+        api::compress(c, input.p, archive.p);
     });
 }
 
@@ -56,10 +57,11 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     Device<T> input(c.num), output(c.num);
     Device<char> archive(cap);
     input.load(x);
-    const WALTZ::Config resolved = api::resolve(c, input.p);
-    require(resolved.errorBoundMode == WALTZ_ABS && resolved.absErrorBound == expected &&
-            c.errorBoundMode == mode, "bound resolution");
+    WALTZ::Config absolute = c;
+    absolute.errorBoundMode = WALTZ_ABS;
+    absolute.absErrorBound = expected;
     const size_t n = api::compress(c, input.p, archive.p);
+    require(c.errorBoundMode == mode, "compress changed input configuration");
     require(n > 0 && n <= cap && (!constant || n == 32), "unexpected encoded size");
     std::vector<char> a(n), b(n);
     archive.read(a);
@@ -68,8 +70,8 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     output.read(first);
 
     check(WALTZ_GPU(Memset)(archive.p, 0xa5, cap));
-    require(api::compress(resolved, input.p, archive.p) == n,
-            "resolved encoder length mismatch");
+    require(api::compress(absolute, input.p, archive.p) == n,
+            "ABS encoder length mismatch");
     archive.read(b);
     require(a == b, "device archive mismatch");
     check(WALTZ_GPU(Memset)(output.p, 0xff, c.bytes()));

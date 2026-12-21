@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu_compat.cuh"
+#include "runtime.cuh"
 #include <vector>
 
 namespace waltz_test {

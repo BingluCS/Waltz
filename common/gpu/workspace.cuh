@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gpu_compat.cuh"
+#include "runtime.cuh"
 #include <cstdint>
 
 namespace WALTZ {
@@ -11,6 +11,7 @@ inline constexpr uint32_t max_quant_outliers = 1u << 20;
 // Reuse only temporary storage, never coefficients or results. Calls already
 // synchronize before returning; the next call overwrites all required contents.
 class CompressionWorkspace {
+    const unsigned timer_count;
     char* data = nullptr;
     size_t capacity = 0;
     int device = -1;
@@ -21,42 +22,42 @@ class CompressionWorkspace {
         int previous = 0;
         if (WALTZ_GPU(GetDevice)(&previous) == WALTZ_GPU(Success)) {
             (void)WALTZ_GPU(SetDevice)(device);
+            delete[] timers;
             (void)WALTZ_GPU(Free)(data);
             (void)WALTZ_GPU(SetDevice)(previous);
         }
+        timers = nullptr;
         data = nullptr;
         capacity = 0;
     }
 
   public:
-    CompressionWorkspace() = default;
+    gpu::Timer* timers = nullptr;
+    // Dimensions of the rank or offset table stored at the start of this buffer.
+    dim3 dims{0, 0, 0};
+    uint32_t bz = 0;
+
+    explicit CompressionWorkspace(unsigned count = 0) : timer_count(count) {}
     CompressionWorkspace(const CompressionWorkspace&) = delete;
     CompressionWorkspace& operator=(const CompressionWorkspace&) = delete;
     ~CompressionWorkspace() { release(); }
 
-    char* reserve(size_t bytes, bool* reallocated = nullptr) {
+    char* reserve(size_t bytes) {
         int current = 0;
         gpu::check(WALTZ_GPU(GetDevice)(&current));
-        const bool grow = device != current || capacity < bytes;
-        if (reallocated) *reallocated = grow;
-        if (grow) {
+        if (device != current || capacity < bytes) {
             release();
+            bz = 0;
             device = current;
             gpu::check(WALTZ_GPU(Malloc)(reinterpret_cast<void**>(&data), bytes));
             capacity = bytes;
         }
+        if (timer_count && !timers) timers = new gpu::Timer[timer_count];
         return data;
     }
 };
 
-static thread_local CompressionWorkspace compression_workspace;
-// Rank data occupies the first aligned slice and is shared by both value types.
-struct CompressionRankGeometry {
-    dim3 dims{0,0,0};
-    uint32_t bz = 0;
-};
-static thread_local CompressionRankGeometry compression_rank;
-
+static thread_local CompressionWorkspace compression_workspace(WALTZ_HIP ? 3 : 2);
 
 // The API joins this stream before returning. Reusing its handles does not
 // cache reconstruction or coefficients, and avoids per-call create/destroy.

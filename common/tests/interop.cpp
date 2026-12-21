@@ -1,4 +1,4 @@
-#include "gpu_compat.cuh"
+#include "runtime.cuh"
 #include "waltz_cpu.h"
 #include "waltz.hpp"
 #include "format/Blob.hpp"
@@ -55,11 +55,6 @@ struct Device {
     ~Device() { if (allocation) (void)WALTZ_GPU(Free)(allocation); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
-};
-struct Workspace {
-    waltz_cpu_workspace* data = waltz_cpu_create();
-    Workspace() { if (!data) { std::fprintf(stderr, "workspace allocation failed\n"); std::exit(2); } }
-    ~Workspace() { waltz_cpu_destroy(data); }
 };
 
 bool loaded_expected_library() {
@@ -190,7 +185,7 @@ void dump(const Host& archive, size_t bytes, uint32_t nx, uint32_t ny, uint32_t 
 }
 
 template <typename T>
-void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound,
+void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bound,
               bool plane = false, const char* field = nullptr) {
     ++cases;
     const unsigned before = failures;
@@ -230,8 +225,8 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     // independently encoded streams would conflate atomic residual ordering
     // with a decoding/arithmetic interoperability defect.
     size_t written = 0;
-    int rc = waltz_cpu_compress(w.data, &cc, input.data, archive.data, archive.bytes, &written);
-    if (rc) std::fprintf(stderr, "CPU encode: %s\n", waltz_cpu_last_error(w.data));
+    int rc = waltz_cpu_compress(&cc, input.data, archive.data, archive.bytes, &written);
+    if (rc) std::fprintf(stderr, "CPU encode: %s\n", waltz_cpu_last_error());
     check(rc == 0 && written <= capacity, "CPU archive encode");
     if (rc || written > capacity) return;
     if (bound == 0) check(written == WALTZ::BlobSize, "constant archive length");
@@ -240,8 +235,8 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     const size_t cpu_written = written;
     std::memcpy(cpu_archive.data, archive.data, cpu_written);
     check(std::memcmp(input.data, saved.data, bytes) == 0, "CPU encode preserves input");
-    rc = waltz_cpu_decompress(w.data, &cc, archive.data, written, cpu_decoded.data, bytes);
-    if (rc) std::fprintf(stderr, "CPU decode CPU stream: %s\n", waltz_cpu_last_error(w.data));
+    rc = waltz_cpu_decompress(&cc, archive.data, written, cpu_decoded.data, bytes);
+    if (rc) std::fprintf(stderr, "CPU decode CPU stream: %s\n", waltz_cpu_last_error());
     check(rc == 0, "CPU decode CPU archive");
     if (rc) return;
     if (bound == 0 && !field)
@@ -258,7 +253,7 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
     if (waltz_cpu_has_avx2()) {
         cc.backend = WALTZ_CPU_AVX2;
         size_t avx_written = 0;
-        rc = waltz_cpu_compress(w.data, &cc, input.data, archive.data, capacity, &avx_written);
+        rc = waltz_cpu_compress(&cc, input.data, archive.data, capacity, &avx_written);
         check(rc == 0, "AVX2 archive encode");
         check(!rc && avx_written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, cpu_written),
               "scalar/AVX2 complete encoded archive bytes");
@@ -299,15 +294,15 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
                                              static_cast<T*>(device_output.data));
     check(gpu_bytes2 == bytes, "GPU decode GPU archive output length");
     if (!gpu_ok(WALTZ_GPU(Memcpy)(gpu_decoded.data, device_output.data, bytes, WALTZ_GPU(MemcpyDeviceToHost)), "download GPU->GPU reconstruction")) return;
-    rc = waltz_cpu_decompress(w.data, &cc, archive.data, written, cpu_decoded.data, bytes);
-    if (rc) std::fprintf(stderr, "CPU decode GPU stream: %s\n", waltz_cpu_last_error(w.data));
+    rc = waltz_cpu_decompress(&cc, archive.data, written, cpu_decoded.data, bytes);
+    if (rc) std::fprintf(stderr, "CPU decode GPU stream: %s\n", waltz_cpu_last_error());
     check(rc == 0, "CPU decode GPU archive");
     if (!rc) {
         same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(gpu_decoded.data), n, "GPU archive CPU/GPU decode", &archive);
         bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(cpu_decoded.data), n, bound, "GPU archive CPU strict bound");
         if (waltz_cpu_has_avx2()) {
             cc.backend = WALTZ_CPU_AVX2;
-            rc = waltz_cpu_decompress(w.data, &cc, archive.data, written, alternate.data, bytes);
+            rc = waltz_cpu_decompress(&cc, archive.data, written, alternate.data, bytes);
             check(rc == 0, "AVX2 decode GPU archive");
             if (!rc) same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(alternate.data), n,
                                "GPU archive scalar/AVX2 decode");
@@ -319,46 +314,46 @@ void run_case(Workspace& w, uint32_t nx, uint32_t ny, uint32_t nz, unsigned patt
 }
 
 template <typename T>
-void suite_2d(Workspace& w, bool full) {
+void suite_2d(bool full) {
     const unsigned shapes[][2] = {{1,1}, {1,17}, {17,1}, {3,5}, {8,9}, {63,65},
                                   {64,64}, {129,97}, {16,257}, {257,16}};
     for (const auto& shape : shapes)
-        run_case<T>(w, shape[0], shape[1], 1, 2, 0.001, true);
+        run_case<T>(shape[0], shape[1], 1, 2, 0.001, true);
     // The exact unit impulse exceeds this bound but its FP32 residual
     // equals the rounded threshold. Scalar, AVX2 and GPU must repair it.
-    run_case<T>(w, 17, 19, 1, 5, std::nextafter(1.0, 0.0), true);
-    run_case<T>(w, 63, 65, 1, 0, 0.0, true);
-    run_case<T>(w, 17, 19, 1, 1, 0.0, true);
-    run_case<T>(w, 63, 65, 1, 0, 0.001, true);
-    run_case<T>(w, 129, 97, 1, 3, 0.0001, true);
+    run_case<T>(17, 19, 1, 5, std::nextafter(1.0, 0.0), true);
+    run_case<T>(63, 65, 1, 0, 0.0, true);
+    run_case<T>(17, 19, 1, 1, 0.0, true);
+    run_case<T>(63, 65, 1, 0, 0.001, true);
+    run_case<T>(129, 97, 1, 3, 0.0001, true);
     if (full) {
-        run_case<T>(w, 1800, 3600, 1, 2, 0.001, true);
-        run_case<T>(w, 9, 524289, 1, 3, 0.001, true);
+        run_case<T>(1800, 3600, 1, 2, 0.001, true);
+        run_case<T>(9, 524289, 1, 3, 0.001, true);
     }
 }
 
 template <typename T>
-void suite(Workspace& w, bool full) {
-    run_case<T>(w, 2, 3, 5, 2, 0.001);
-    run_case<T>(w, 16, 16, 16, 2, 0.001);
-    run_case<T>(w, 17, 19, 23, 2, 0.001);
-    run_case<T>(w, 48, 32, 9, 2, 0.001);
-    run_case<T>(w, 9, 11, 65, 3, 0.001);
-    run_case<T>(w, 17, 19, 23, 1, 0.0);
-    run_case<T>(w, 16, 16, 16, 0, 0.001);
-    run_case<T>(w, 17, 19, 23, 1, 0.001);
+void suite(bool full) {
+    run_case<T>(2, 3, 5, 2, 0.001);
+    run_case<T>(16, 16, 16, 2, 0.001);
+    run_case<T>(17, 19, 23, 2, 0.001);
+    run_case<T>(48, 32, 9, 2, 0.001);
+    run_case<T>(9, 11, 65, 3, 0.001);
+    run_case<T>(17, 19, 23, 1, 0.0);
+    run_case<T>(16, 16, 16, 0, 0.001);
+    run_case<T>(17, 19, 23, 1, 0.001);
     if (full) {
-        run_case<T>(w, 1, 1, 1, 2, 0.001);
-        run_case<T>(w, 1, 17, 33, 2, 0.001);
-        run_case<T>(w, 33, 31, 17, 4, 0.001);
-        run_case<T>(w, 64, 64, 64, 2, 0.001);
-        run_case<T>(w, 128, 96, 65, 3, 0.0001);
+        run_case<T>(1, 1, 1, 2, 0.001);
+        run_case<T>(1, 17, 33, 2, 0.001);
+        run_case<T>(33, 31, 17, 4, 0.001);
+        run_case<T>(64, 64, 64, 2, 0.001);
+        run_case<T>(128, 96, 65, 3, 0.0001);
         // Eligible for optional compact fused Z; the default must match CPU.
         if constexpr (std::is_same_v<T,float>)
-            run_case<T>(w, 72, 70, 25, 2, 0.001);
+            run_case<T>(72, 70, 25, 2, 0.001);
         // Exercise nonempty quantization-outlier index/value radix sorting;
         // the ordinary error bounds above usually keep all magnitudes u16.
-        run_case<T>(w, 17, 19, 23, 2, 0.00001);
+        run_case<T>(17, 19, 23, 2, 0.00001);
     }
 }
 } // namespace
@@ -419,13 +414,12 @@ int main(int argc, char** argv) {
 #endif
     if (!gpu_ok(WALTZ_GPU(GetDeviceProperties)(&prop, device), "read GPU properties")) return 2;
     std::printf("DEVICE id=%d name=%s cc=%d.%d\n", device, prop.name, prop.major, prop.minor);
-    Workspace w;
     try {
         if (custom) {
-            if (f64) run_case<double>(w, nx, ny, nz, pattern, bound, plane, field);
-            else run_case<float>(w, nx, ny, nz, pattern, bound, plane, field);
-        } else if (plane) { suite_2d<float>(w, full); suite_2d<double>(w, full); }
-        else { suite<float>(w, full); suite<double>(w, full); }
+            if (f64) run_case<double>(nx, ny, nz, pattern, bound, plane, field);
+            else run_case<float>(nx, ny, nz, pattern, bound, plane, field);
+        } else if (plane) { suite_2d<float>(full); suite_2d<double>(full); }
+        else { suite<float>(full); suite<double>(full); }
     } catch (const std::exception& error) {
         ++failures; std::fprintf(stderr, "GPU codec exception: %s\n", error.what());
     } catch (const char* error) {

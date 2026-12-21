@@ -1,7 +1,7 @@
 # Waltz CPU
 
 The CPU library supports the [shared C++ API](../../README.md#library-api)
-and a [C99 API](#c99-api) with explicit workspace management.
+and a [C99 API](#c99-api).
 CPU builds work independently of the CUDA and HIP toolchains.
 The implementation lives in `src/`, tests in `tests/`, and the CLI uses
 [the shared driver](../../examples/waltz.cpp).
@@ -19,9 +19,8 @@ cmake --install build-cpu --prefix "$PWD/install-cpu"
 Include `<waltz.hpp>` and link `waltz_cpu` (in-tree target `Waltz::cpu`).
 The [host example](../../README.md#host-round-trip-and-quality-analysis)
 uses `WALTZ::cpu::compress` and `WALTZ::cpu::decompress` with host buffers.
-Each calling thread reuses its own workspace. For repeated compression of
-the same field, `WALTZ::cpu::resolve(cfg, input)` converts a REL configuration
-to ABS once. Pass the returned configuration to subsequent calls.
+Pass either ABS or REL directly to `compress`. Use `WALTZ::cpu::value_range`
+if you need the input range separately.
 
 ## C99 API
 
@@ -31,10 +30,13 @@ to `FP32` or `FP64` from the shared [waltz_type](../../include/types.h) enum.
 Set `nz = 1` for a 2D field and supply a resolved `absolute_error` when
 encoding. For REL use `fraction * (maximum - minimum)`. A zero tolerance
 requires a constant field. Allocate the archive with
-`waltz_cpu_max_compressed_bytes(&cfg)`. Create a workspace with
-`waltz_cpu_create()` and release it with `waltz_cpu_destroy()`. Use one
-workspace per concurrent call. On failure the codec returns `-1` and
-`waltz_cpu_last_error()` gives the diagnostic for that workspace.
+`waltz_cpu_max_compressed_bytes(&cfg)`. Pass the configuration directly to
+`waltz_cpu_compress` and `waltz_cpu_decompress`. Both return 0 on success
+and -1 on failure. Read `waltz_cpu_last_error()` on the calling thread
+before its next compression or decompression.
+
+Both APIs reuse temporary memory on the calling thread. The allocation
+grows with the largest field processed and is freed when the thread exits.
 
 ## Command line
 

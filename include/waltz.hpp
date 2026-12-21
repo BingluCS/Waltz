@@ -21,8 +21,6 @@ void validate_archive(const void* data, size_t bytes, uint32_t nx, uint32_t ny, 
 namespace cpu {
 // Maximum minus minimum of n finite samples, computed in double.
 template<class T> double value_range(const T* input, size_t n);
-// Resolve REL once for repeated compression of the same host buffer.
-template<class T> Config resolve(const Config& config, const T* input);
 // Bound the size of an archive before reading it, without an encoder tolerance.
 size_t archive_size_limit(const Config& config);
 size_t compressed_buffer_capacity(const Config& config);
@@ -37,7 +35,6 @@ size_t decompress(const Config& config, const char* archive, size_t bytes, T* ou
 // Device value_range returns the range on the host after synchronizing the stream.
 namespace cuda {
 template<class T> double value_range(const T* input, size_t n, void* stream = nullptr);
-template<class T> Config resolve(const Config&, T* input, void* stream = nullptr);
 size_t archive_size_limit(const Config& config);
 size_t compressed_buffer_capacity(const Config& config);
 template<class T> size_t compress(const Config&, T* input, char* archive, void* stream = nullptr);
@@ -46,7 +43,6 @@ template<class T> size_t decompress(const Config&, char* archive, size_t bytes, 
 
 namespace hip {
 template<class T> double value_range(const T* input, size_t n, void* stream = nullptr);
-template<class T> Config resolve(const Config&, T* input, void* stream = nullptr);
 size_t archive_size_limit(const Config& config);
 size_t compressed_buffer_capacity(const Config& config);
 template<class T> size_t compress(const Config&, T* input, char* archive, void* stream = nullptr);

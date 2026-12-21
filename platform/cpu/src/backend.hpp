@@ -18,14 +18,6 @@ constexpr int omp_get_thread_num() {
 }
 #endif
 
-struct waltz_cpu_workspace {
-    void *memory;
-    size_t capacity;
-    uint16_t rank[8 * 8192];
-    uint32_t nx, ny, nz, bz;
-    char error[256];
-};
-
 namespace waltz_cpu_detail {
 
 enum class Isa { Scalar, Avx2, Avx512 };
@@ -45,6 +37,7 @@ template <class T> struct Buffers {
     uint16_t *mag;
     uint32_t *sign, *qidx, *qval, *pidx;
     uint8_t *seen;
+    const uint16_t *rank;
 };
 inline bool within_bound(double a, double b, double bound) {
     // Compare the exact native difference to the double bound, independently
@@ -80,9 +73,9 @@ bool finite_f64(const double* values, uint32_t n) noexcept;
 
 template <class T> struct Backend {
     using Shape = waltz_cpu::Shape;
-    void (*forward)(waltz_cpu_workspace &, Buffers<T>, Shape, uint32_t, int, int, bool, const T *, T, T,
+    void (*forward)(Buffers<T>, Shape, uint32_t, int, int, bool, const T *, T, T,
                     double, uint32_t &, uint32_t &);
-    void (*restore)(waltz_cpu_workspace &, Buffers<T>, Shape, uint32_t, T);
+    void (*restore)(Buffers<T>, Shape, uint32_t, T);
     void (*inverse)(Buffers<T>, Shape, int, int, bool, T *);
     size_t (*extrema)(const T *, size_t, T &, T &);
 };

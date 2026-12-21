@@ -9,12 +9,9 @@ int main(void) {
     size_t used = 0;
     if (FP32 != sizeof(float) || FP64 != sizeof(double) ||
         waltz_cpu_max_compressed_bytes(&cfg) != sizeof(archive)) return 1;
-    waltz_cpu_workspace* ws = waltz_cpu_create();
-    if (!ws) return 1;
-    int failed = waltz_cpu_compress(ws, &cfg, values, archive, sizeof(archive), &used) ||
+    int failed = waltz_cpu_compress(&cfg, values, archive, sizeof(archive), &used) ||
                  used != sizeof(archive) ||
-                 waltz_cpu_decompress(ws, &cfg, archive, used, decoded, sizeof(decoded)) ||
+                 waltz_cpu_decompress(&cfg, archive, used, decoded, sizeof(decoded)) ||
                  memcmp(values, decoded, sizeof(values));
-    waltz_cpu_destroy(ws);
     return failed;
 }

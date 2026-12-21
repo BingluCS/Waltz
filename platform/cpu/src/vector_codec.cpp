@@ -55,7 +55,7 @@ template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
                         size_t at = plane * (z + z0) + size_t(y + y0) * s.nx + x0;
                         auto r = ranks + (z * dy + y) * dx;
                         int32_t *v = codes + at;
-#if WALTZ_WIDE
+#ifdef __AVX512F__
                         if (dx == 16 && !(y & 1) && y + 1 < dy) {
                             auto a0 = _mm512_loadu_si512(v), a1 = _mm512_loadu_si512(v + s.nx);
                             auto mask =
@@ -91,7 +91,7 @@ template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
 #endif
                         U nz;
                         if (dx == 16) {
-#if WALTZ_WIDE
+#ifdef __AVX512F__
                             nz = _mm512_test_epi32_mask(_mm512_loadu_si512(v), _mm512_loadu_si512(v));
 #else
                             auto z0 = _mm256_setzero_si256();
@@ -200,7 +200,7 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
         live[k] = 1;
         bool done = false;
         {
-#if WALTZ_WIDE
+#ifdef __AVX512F__
             if (nx == 16 && ny % 2 == 0) {
                 __m512i acc = _mm512_setzero_si512();
                 for (uint32_t j = 0; j < nx * ny * nz; j += 32)
@@ -303,19 +303,39 @@ template <class T> void inverse(Buffers<T> b, Shape s, int lx, int lz, bool dyad
     auto *bands = reinterpret_cast<T *>(b.qidx);
     tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, out, bands);
 }
+
+template <class T> bool all_equal(const T *input, size_t n, T value) {
+    using V = typename tile::Vec<T>::V;
+    constexpr size_t lanes = tile::Vec<T>::W;
+    size_t i = 0;
+    for (; i + lanes <= n; i += lanes) {
+        const V x = tile::Vec<T>::load(input + i);
+#ifdef __AVX512F__
+        if constexpr (std::is_same_v<T, float>) {
+            if (_mm512_cmp_ps_mask(x, _mm512_set1_ps(value), _CMP_NEQ_UQ)) return false;
+        } else {
+            if (_mm512_cmp_pd_mask(x, _mm512_set1_pd(value), _CMP_NEQ_UQ)) return false;
+        }
+#else
+        if (_mm256_movemask_epi8(reinterpret_cast<__m256i>(x != value))) return false;
+#endif
+    }
+    for (; i < n; ++i)
+        if (input[i] != value) return false;
+    return true;
+}
+
 // Reduce full vectors. The scalar path handles the remaining samples.
 template <class T> size_t extrema(const T *input, size_t n, T &lo, T &hi) {
-    typedef T V __attribute__((vector_size(WALTZ_WIDE ? 64 : 32)));
-    constexpr size_t lanes = sizeof(V) / sizeof(T);
+    using V = typename tile::Vec<T>::V;
+    constexpr size_t lanes = tile::Vec<T>::W;
     const size_t end = n - n % lanes;
     if (!end) return 0;
-    V low, high;
-    std::memcpy(&low, input, sizeof(V));
-    high = low;
+    V low = tile::Vec<T>::load(input);
+    V high = low;
     auto nan = low != low;
     for (size_t i = lanes; i < end; i += lanes) {
-        V x;
-        std::memcpy(&x, input + i, sizeof(V));
+        const V x = tile::Vec<T>::load(input + i);
         nan |= x != x; // A later minimum or maximum can hide a NaN.
         low = low < x ? low : x;
         high = high > x ? high : x;
@@ -332,11 +352,13 @@ template void forward<float>(Buffers<float>, Shape, U, int, int, bool, const flo
                             float, float, double, U &, U &);
 template void restore<float>(Buffers<float>, Shape, U, float);
 template void inverse<float>(Buffers<float>, Shape, int, int, bool, float *);
+template bool all_equal<float>(const float *, size_t, float);
 template size_t extrema<float>(const float *, size_t, float &, float &);
 
 template void forward<double>(Buffers<double>, Shape, U, int, int, bool, const double *,
                             double, double, double, U &, U &);
 template void restore<double>(Buffers<double>, Shape, U, double);
 template void inverse<double>(Buffers<double>, Shape, int, int, bool, double *);
+template bool all_equal<double>(const double *, size_t, double);
 template size_t extrema<double>(const double *, size_t, double &, double &);
 } // namespace waltz_cpu_detail::simd

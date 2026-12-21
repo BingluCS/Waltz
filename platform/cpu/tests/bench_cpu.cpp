@@ -17,6 +17,13 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+#ifdef __AVX512F__
+constexpr const char* isa = "AVX512";
+#elif defined(__AVX2__)
+constexpr const char* isa = "AVX2";
+#else
+constexpr const char* isa = "SCALAR";
+#endif
 constexpr unsigned repeats = 2;
 constexpr double absolute_error = 0.001;
 
@@ -145,7 +152,7 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
                 "compress_ms=%.3f decompress_ms=%.3f compress_MiB_s=%.3f decompress_MiB_s=%.3f "
                 "strict=PASS archive_memcmp=PASS decode_memcmp=PASS\n",
                 sizeof(T) * 8, nx, ny, nz, dyadic ? "dyadic" : "plane",
-                WALTZ_CPU_ISA_NAME, archive_bytes,
+                isa, archive_bytes,
                 double(bytes) / archive_bytes, result.psnr, result.maximum,
                 compress_seconds * 1000, decompress_seconds * 1000,
                 double(bytes) / (1048576 * compress_seconds), double(bytes) / (1048576 * decompress_seconds));

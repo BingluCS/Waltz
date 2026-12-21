@@ -79,7 +79,7 @@ bool collect_repairs(const T* original, const T* reconstructed, uint32_t n, doub
                      uint32_t* indices, T* errors, uint32_t* count) noexcept;
 template<class T> bool all_finite(const T* values, uint32_t n) noexcept;
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 namespace simd {
 using waltz_cpu::Shape;
 template <class T>
@@ -88,6 +88,7 @@ void forward(Buffers<T>, Shape, uint32_t, int, int, bool, const T *, T, T,
 template <class T> void restore(Buffers<T>, Shape, uint32_t, T);
 template <class T> void inverse(Buffers<T>, Shape, int, int, bool, T *);
 template <class T> size_t extrema(const T *, size_t, T &, T &);
+template <class T> bool all_equal(const T *input, size_t n, T value);
 }
 #endif
 

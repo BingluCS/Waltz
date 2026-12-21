@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 
@@ -174,7 +174,7 @@ void axis_scalar(T* data, T* scratch, Shape full, Shape active, Axis axis, int t
     }
 }
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 template<class T> struct Simd;
 
 template<> struct Simd<float> {
@@ -355,7 +355,7 @@ void axis_simd(T* data, T* scratch, Shape full, Shape active) {
 
 template<class T, bool Inverse, bool Vector>
 void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int tile) {
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     if constexpr(Vector) {
         if(axis==X)axis_simd<T,Inverse,X,56>(data,scratch,full,active);
         else if(axis==Y)axis_simd<T,Inverse,Y,8>(data,scratch,full,active);

@@ -252,11 +252,17 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
                        size_t capacity, Stream stream) try {
     if (!d_ori_data || !d_comp_data) return save_error("Missing GPU compression buffer");
     const size_t limit = archive_capacity(config);
+    if (config.errorBoundMode != WALTZ_ABS && config.errorBoundMode != WALTZ_REL)
+        return save_error("Invalid error bound mode");
+
     double real_error = config.absErrorBound;
     if (config.errorBoundMode == WALTZ_REL) {
         if (!(config.relErrorBound > 0)) return save_error("REL bound must be positive");
-        real_error = absolute_bound(config, value_range(d_ori_data, config.num, stream));
-    } else if (config.errorBoundMode != WALTZ_ABS) return save_error("Invalid error bound mode");
+        const double range = value_range(d_ori_data, config.num, stream);
+        real_error = config.relErrorBound * range;
+        if (!std::isfinite(real_error) || (range != 0 && real_error == 0))
+            return save_error("REL bound is outside the absolute error range");
+    }
     dim3 data_dims(config.dimx, config.dimy, config.dimz);
     const uint32_t datasize = config.num;
     const double quantity = 1.5 * real_error;

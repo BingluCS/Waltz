@@ -62,7 +62,7 @@ struct Options {
 
 // AVX2 and AVX-512 use the same lifting order. Only the vector operations differ.
 template <class T> struct Vec {
-#if WALTZ_WIDE
+#ifdef __AVX512F__
     using V = std::conditional_t<sizeof(T) == 4, __m512, __m512d>;
 #else
     using V = std::conditional_t<sizeof(T) == 4, __m256, __m256d>;
@@ -76,7 +76,7 @@ template <class T> struct Vec {
     static inline void store(T *p, V v) { memcpy(p, &v, sizeof(V)); }
     static constexpr T a = T(-1.586134342059924), b = T(-0.052980118572961), g = T(0.882911075530934),
                        d = T(0.443506852043971), k = T(1.1496043988602418), ik = T(1) / k;
-#if WALTZ_WIDE
+#ifdef __AVX512F__
     static inline V fma(T a, V x, V y) {
         if constexpr (sizeof(T) == 4)
             return _mm512_fmadd_ps(_mm512_set1_ps(a), x, y);
@@ -166,7 +166,7 @@ template <class T> struct Vec {
     }
     // Consecutive X cores can share interior pair calculations since X has
     // no contracted endpoint. Two discarded pairs remain on either side.
-#if WALTZ_WIDE
+#ifdef __AVX512F__
     static inline V back(V a, V b) {
         return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, 16 - sizeof(T) / 4);
     }
@@ -234,7 +234,7 @@ template <class T> struct Vec {
                 fn = fma(-a, dn + gn, bp);
                 if (i) {
                     V a0 = joined(vd, dn), a1 = joined(vf, fn);
-#if WALTZ_WIDE
+#ifdef __AVX512F__
                     store(q + 2 * (i - W), merge<0>(a0, a1));
                     store(q + 2 * (i - W) + W, merge<1>(a0, a1));
 #else
@@ -251,7 +251,7 @@ template <class T> struct Vec {
                 }
             } else {
                 V x = load(p + 2 * i), y = load(p + 2 * i + W);
-#if WALTZ_WIDE
+#ifdef __AVX512F__
                 en = split<0>(x, y);
                 on = split<1>(x, y);
 #else
@@ -303,7 +303,7 @@ struct Activity {
         for (int z = z0 / bz; z <= z1 / bz; z++)
             for (int y = y0 / 16; y <= y1 / 16; y++) {
                 auto p = nz.data() + (size_t(z) * by + y) * bx;
-#if WALTZ_WIDE
+#ifdef __AVX512F__
                 int a = x0 / 16, b = x1 / 16;
                 unsigned n = b - a + 1;
                 if (n <= 64) {
@@ -327,7 +327,7 @@ struct Region {
     int x, y, z, w, h, l;
 };
 template <class T> static inline typename Vec<T>::V gather_edge(const T *p, const int *idx) {
-#if WALTZ_WIDE
+#ifdef __AVX512F__
     if constexpr (sizeof(T) == 4)
         return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, 4);
     else
@@ -982,7 +982,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
     {
         static thread_local std::vector<T> pool;
         size_t cap = size_t(n[1]) * bx;
-#if WALTZ_WIDE
+#ifdef __AVX512F__
         if (pool.size() < cap * 2 + 64 / sizeof(T)) pool.resize(cap * 2 + 64 / sizeof(T));
 #else
         if (pool.size() < cap * 2) pool.resize(cap * 2);
@@ -999,7 +999,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
                 w=min(bx,int(s.nx)-x0);
                 base=size_t(y)*s.nx+x0;
             }
-#if WALTZ_WIDE
+#ifdef __AVX512F__
             T *prior = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63)),
               *next = prior + cap;
 #else

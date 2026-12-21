@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 
@@ -24,7 +24,7 @@ bool scalar(T* data, std::uint32_t begin, std::uint32_t n, T q, T inv,
     return true;
 }
 
-#if WALTZ_WIDE
+#ifdef __AVX512F__
 bool vector_quantize(float *data, std::uint32_t n, float q, float inv, std::int32_t *codes) noexcept {
     uint32_t i = 0;
     const __m512 quantum = _mm512_set1_ps(q), reciprocal = _mm512_set1_ps(inv);
@@ -60,7 +60,7 @@ bool vector_quantize(double *data, std::uint32_t n, double q, double inv, std::i
     return scalar(data, i, n, q, inv, codes);
 }
 
-#elif WALTZ_VECTOR
+#elif defined(__AVX2__)
 bool vector_quantize(float* data, std::uint32_t n, float q, float inv, std::int32_t* codes) noexcept {
     const __m256 reciprocal = _mm256_set1_ps(inv), quantum = _mm256_set1_ps(q);
     const __m256 sign_clear = _mm256_castsi256_ps(_mm256_set1_epi32(INT32_MAX));
@@ -122,7 +122,7 @@ bool quantize(T* data, uint32_t n, T q, T inv, int32_t* codes) noexcept {
     if (!n) return true;
     if (!data || !codes || !(q > 0) || !std::isfinite(q) || inv < 0 || !std::isfinite(inv) || !environment_ok())
         return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     return vector_quantize(data, n, q, inv, codes);
 #else
     return scalar(data, 0, n, q, inv, codes);

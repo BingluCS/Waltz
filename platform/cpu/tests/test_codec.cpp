@@ -337,8 +337,15 @@ void constant_fields() {
     }
     check(!std::memcmp(input, output, sizeof(input)), "failed constant decode preserves output");
     check(!encode(31), "reject short constant buffer");
-    input[n-1] = T(0);
-    check(!encode(32), "zero bound refuses a nonconstant tail");
+    for (unsigned i : {1u, n/2, n-1}) {
+        input[i] = T(0);
+        check(!encode(32), "zero bound refuses a nonconstant field");
+        input[i] = std::numeric_limits<T>::quiet_NaN();
+        check(!encode(32), "zero bound refuses a NaN");
+        input[i] = input[0];
+    }
+    for (unsigned i = 0; i < n; ++i) input[i] = i % 2 ? T(-0.0) : T(0);
+    check(encode(32)==32, "signed zeros compare equal");
     for (auto& v : input) v = std::numeric_limits<T>::infinity();
     check(!encode(32), "reject infinite constant");
 }

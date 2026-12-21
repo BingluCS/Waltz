@@ -160,7 +160,7 @@ double value_range(const T* input, size_t n) {
     if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
         throw std::invalid_argument("Expected a nonempty CPU array");
     T lo = input[0], hi = input[0];
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     size_t i = simd::extrema(input, n, lo, hi);
 #else
     size_t i = 0;
@@ -181,18 +181,32 @@ template <class T>
 size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) try {
     const uint32_t n = uint32_t(c.num);
     if (cap < BlobSize) fail("archive capacity too small");
+    const bool relative = c.errorBoundMode == WALTZ_REL;
+    if (!relative && c.errorBoundMode != WALTZ_ABS) fail("invalid error bound mode");
+
     double bound = c.absErrorBound;
-    if (c.errorBoundMode == WALTZ_REL) {
+    if (relative) {
         if (!(c.relErrorBound > 0)) fail("REL bound must be positive");
-        // The range scan also rejects nonfinite values and detects constants.
-        bound = absolute_bound(c, value_range(input, n));
-    } else if (c.errorBoundMode != WALTZ_ABS) {
-        fail("invalid error bound mode");
-    } else if (bound == 0) {
+        const double range = value_range(input, n);
+        bound = c.relErrorBound * range;
+        if (!std::isfinite(bound) || (range != 0 && bound == 0))
+            fail("REL bound is outside the absolute error range");
+    }
+    if (bound == 0) {
         const T first = input[0];
-        if (!std::isfinite(first) || !std::all_of(input + 1, input + n, [first](T v) { return v == first; }))
-            fail("zero bound requires a finite constant field");
-    } else {
+        if (!relative) {
+#ifdef __AVX2__
+            const bool same = simd::all_equal(input, n, first);
+#else
+            const bool same = std::all_of(input + 1, input + n, [first](T v) { return v == first; });
+#endif
+            if (!std::isfinite(first) || !same) fail("zero bound requires a finite constant field");
+        }
+        static_assert(BlobSize == constant::size);
+        constant::pack(out, first, c.dimx, c.dimy, c.dimz);
+        return BlobSize;
+    }
+    if (!relative) {
         int bad = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(| : bad)
@@ -200,11 +214,6 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
         for (size_t i = 0; i < n; i += 32768)
             bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
         if (bad) fail("nonfinite input is unsupported");
-    }
-    if (bound == 0) {
-        static_assert(BlobSize == constant::size);
-        constant::pack(out, input[0], c.dimx, c.dimy, c.dimz);
-        return BlobSize;
     }
     Shape s{c.dimx, c.dimy, c.dimz};
     const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
@@ -214,7 +223,7 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     simd::forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
 #else
     std::memcpy(b.data, input, size_t(n) * sizeof(T));
@@ -254,7 +263,7 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
                 ++qi;
             }
     }
-#if !WALTZ_VECTOR
+#ifndef __AVX2__
     waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
     const T threshold = T(bound);
     for (uint32_t i = 0; i < n; ++i) {
@@ -365,7 +374,7 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     Shape s{c.dimx, c.dimy, c.dimz};
     Buffers<T> b = buffers<T>(n, s, bz);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign);
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     simd::restore(b, s, bz, q);
 #else
     traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
@@ -391,7 +400,7 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
             if (!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     // Write directly only if the synthesis cannot overflow. Each inverse
     // axis (scaling and four lifting steps) grows the infinity norm by
     // less than 32. Allow 31 bits for signed magnitudes plus headroom
@@ -407,7 +416,7 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
 #endif
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     if (direct) return c.bytes();
 #endif
     if (!all_finite(b.data, n)) fail("nonfinite reconstruction");

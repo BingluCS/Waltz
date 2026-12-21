@@ -7,7 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 
@@ -17,7 +17,7 @@ using H = uint16_t;
 using U = uint32_t;
 using L = uint64_t;
 using B = uint8_t;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 using V = __m256i;
 #endif
 template <class T> inline T rd(const void *p) {
@@ -37,7 +37,7 @@ inline U low(U x) {
 inline U width(U x) {
     return x ? 32 - __builtin_clz(x) : 0;
 }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 inline U nz16(V v) {
     return _pext_u32(~_mm256_movemask_epi8(_mm256_cmpeq_epi16(v, _mm256_setzero_si256())), 0xaaaaaaaa);
 }
@@ -65,7 +65,7 @@ inline U deposit(U v, U m) {
 }
 #endif
 inline U active(const H *x, U *m) {
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     U ac = 0;
     for (int i = 0; i < 32; i++) {
         V v = _mm256_setzero_si256();
@@ -95,7 +95,7 @@ inline U encode_planes(const H *x, U ac, B *dst) {
     U nv = 0;
     for (U g = ac; g; g &= g - 1) {
         const H *a = x + low(g) * 256;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
         V mx = _mm256_setzero_si256();
         for (int j = 0; j < 16; j++) mx = _mm256_or_si256(mx, rd<V>(a + j * 16));
         auto v = _mm_or_si128(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
@@ -114,7 +114,7 @@ inline U encode_planes(const H *x, U ac, B *dst) {
 #endif
         for (U b = 0; b < w; b++, np++) {
             alignas(32) H plane[16];
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             auto shift = _mm_cvtsi32_si128(15 - b);
             for (int j = 0; j < 16; j++) {
                 auto q = _mm256_sll_epi16(rd<V>(a + j * 16), shift);
@@ -129,12 +129,12 @@ inline U encode_planes(const H *x, U ac, B *dst) {
                 full |= U(val == 255) << j;
 #endif
             }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             U m = ~_mm256_movemask_epi8(_mm256_cmpeq_epi8(rd<V>(plane), _mm256_setzero_si256()));
 #endif
             if (!m) continue;
             U n = pc(m), a = m & 65535, bh = m >> 16;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             V v = rd<V>(plane);
             bool maskonly =
                 n >= 5 && n < 28 && U(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(-1)))) == m;
@@ -143,7 +143,7 @@ inline U encode_planes(const H *x, U ac, B *dst) {
 #endif
             U t = n >= 28 ? 1 : (maskonly || !a || !bh || a == bh || n <= 2) ? 2 : 3;
             tags[np / 4] |= t << (2 * (np % 4));
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             if (t == 1) {
                 wr(literal + nv, rd<V>(plane));
                 nv += 32;
@@ -206,13 +206,13 @@ inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
     const B *desc = tags + (np + ns + 3) / 4;
     const B *lit = desc + nd;
     U r = 0, j = 0;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     const V weights =
         _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, -32768);
 #endif
     for (U g = ac; g; g &= g - 1, r++) {
         U tile = low(g), w = 1 + ((widths[r / 2] >> (4 * (r % 2))) & 15);
-#if WALTZ_VECTOR
+#ifdef __AVX2__
         alignas(32) H planes[16][16];
         V nz = _mm256_setzero_si256();
 #else
@@ -222,7 +222,7 @@ inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
         for (U b = 0; b < w; b++, j++) {
             U t = tags[j / 4] >> (2 * (j % 4)) & 3;
             if ((!t && b + 1 == w) || (t == 1 && end - lit < 32)) return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             if (t == 1) {
                 wr(planes[b], rd<V>(lit));
                 lit += 32;
@@ -234,7 +234,7 @@ inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
             }
 #endif
             else {
-#if WALTZ_VECTOR
+#ifdef __AVX2__
                 wr(planes[b], _mm256_setzero_si256());
 #else
                 memset(planes[b], 0, 32);
@@ -250,7 +250,7 @@ inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
                         if (!bits) return false;
                         implicit_ones = true;
                         lit += 4;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
                         for (int k = 0; k < 4; k++) {
                             L block = _pdep_u64(bits >> (8 * k), 0x0101010101010101ULL);
                             wr((B *)planes[b] + k * 8, block * 255);
@@ -274,13 +274,13 @@ inline bool decode_planes(const B *p, U bytes, U count, H *x, U *m) {
                 if (t && !implicit_ones && (!mask || U(end - lit) < pc(mask))) return false;
                 for (; mask; mask &= mask - 1) ((B *)planes[b])[low(mask)] = *lit++;
             }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
             nz = _mm256_or_si256(nz, rd<V>(planes[b]));
 #else
             for (int k = 0; k < 8; k++) nz[k] |= rd<U>((B *)planes[b] + k * 4);
 #endif
         }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
         wr(m + 8 * tile, nz);
         for (int h = 0; h < 16; h++) {
             V a = _mm256_setzero_si256();
@@ -336,7 +336,7 @@ static size_t encode_groups(const H *mag, const U *sg, U n, B *out) {
             for (U s = ac; s; s &= s - 1)
                 for (U i = 8 * low(s); i < 8 * low(s) + 8; i++)
                     if (m[i]) {
-#if WALTZ_VECTOR
+#ifdef __AVX2__
                         word |= L(_pext_u32(sg[off / 32 + i], m[i])) << bit;
                         bit += pc(m[i]);
 #else
@@ -429,7 +429,7 @@ bool decode(const B *in, U n, H *mag, U *sg) {
                             break;
                         }
                     }
-#if WALTZ_VECTOR
+#ifdef __AVX2__
                     sg[b / 32 + i] = _pdep_u32(z, m[i]);
                     z >>= cnt;
                     bits -= cnt;

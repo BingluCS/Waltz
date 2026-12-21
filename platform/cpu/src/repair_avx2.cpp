@@ -5,7 +5,7 @@
 #include <cstring>
 #include <limits>
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 
@@ -56,7 +56,7 @@ bool scalar_finite(const T* values, std::uint32_t begin, std::uint32_t n) noexce
     return true;
 }
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 struct alignas(32) Mask8 {
     std::int32_t lanes[256][8]{};
     std::uint8_t count[256]{};
@@ -232,7 +232,7 @@ bool collect_repairs(const T* original, const T* reconstructed, uint32_t n, doub
     if (!n) return true;
     if (!original || !reconstructed || !indices || !errors || !(bound > 0) ||
         !finite_one(bound) || !environment_ok()) return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     return vector_repairs(original, reconstructed, n, bound, indices, errors, *count);
 #else
     return scalar_repairs(original, reconstructed, 0, n, bound, indices, errors, *count);
@@ -243,7 +243,7 @@ template<class T>
 bool all_finite(const T* values, uint32_t n) noexcept {
     if (!n) return true;
     if (!values) return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     return vector_finite(values, n);
 #else
     return scalar_finite(values, 0, n);

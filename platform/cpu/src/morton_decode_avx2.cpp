@@ -2,7 +2,7 @@
 
 #include <limits>
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 
@@ -35,7 +35,7 @@ void tail(const std::uint16_t* rank, const std::uint16_t* mag,
     }
 }
 
-#if WALTZ_VECTOR
+#ifdef __AVX2__
 void decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
                 const std::uint32_t* sign, std::size_t sign_base,
                 float* output, std::size_t row_stride, std::size_t plane_stride,
@@ -121,7 +121,7 @@ bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
                    std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
     if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 8))
         return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     decode_f32(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
     return true;
 #else
@@ -136,7 +136,7 @@ bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
                    std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
     if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 4))
         return false;
-#if WALTZ_VECTOR
+#ifdef __AVX2__
     decode_f64(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
     return true;
 #else

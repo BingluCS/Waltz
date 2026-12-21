@@ -25,10 +25,4 @@ size_t save_error() noexcept {
     }
 }
 
-double absolute_bound(const WaltzConfig& c, double range) {
-    const double bound = c.relErrorBound * range;
-    if (!std::isfinite(bound) || (range != 0 && bound == 0))
-        throw std::range_error("REL bound is outside the absolute error range");
-    return bound;
-}
 } // namespace

@@ -58,9 +58,10 @@ vector state enabled. There is no runtime fallback. For deployment on multiple
 machines choose a common target or build separate libraries in separate
 build directories. Use a fresh build directory if the build host changes.
 
-Quantization processes eight floats or four doubles per AVX2 vector and
-sixteen floats or eight doubles per AVX-512 vector. Partial vectors use
-the same rounding and saturation as the scalar build.
+The compiler's `__AVX2__` and `__AVX512F__` macros select the SIMD paths.
+Quantization and constant-field comparisons process eight floats or four
+doubles per AVX2 vector and sixteen floats or eight doubles per AVX-512
+vector. The remaining elements use scalar operations.
 
 The optional `-DWALTZ_CPU_OPENMP=ON` enables parallel work on independent
 tiles and groups. Use `OMP_NUM_THREADS` to control the team size.

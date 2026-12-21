@@ -2,8 +2,10 @@
 #include "quantize_avx2.hpp"
 #include "morton_decode_avx2.hpp"
 #include "repair_avx2.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include "blocked_transform.hpp"
 
@@ -383,8 +385,32 @@ template <class T> void inverse(Buffers<T> b, Shape s, int lx, int lz, bool dyad
     auto *bands = reinterpret_cast<T *>(b.qidx);
     tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, out, bands);
 }
+// Reduce full vectors. The scalar path handles the remaining samples.
+template <class T> size_t extrema(const T *input, size_t n, T &lo, T &hi) {
+    typedef T V __attribute__((vector_size(WALTZ_WIDE ? 64 : 32)));
+    constexpr size_t lanes = sizeof(V) / sizeof(T);
+    const size_t end = n - n % lanes;
+    if (!end) return 0;
+    V low, high;
+    std::memcpy(&low, input, sizeof(V));
+    high = low;
+    auto nan = low != low;
+    for (size_t i = lanes; i < end; i += lanes) {
+        V x;
+        std::memcpy(&x, input + i, sizeof(V));
+        nan |= x != x; // A later minimum or maximum can hide a NaN.
+        low = low < x ? low : x;
+        high = high > x ? high : x;
+    }
+    for (size_t i = 0; i < lanes; ++i) {
+        if (nan[i]) throw std::invalid_argument("Non-finite input");
+        lo = std::min(lo, low[i]);
+        hi = std::max(hi, high[i]);
+    }
+    return end;
+}
 template <class T> Backend<T> kernels() {
-    return {forward<T>, restore<T>, inverse<T>};
+    return {forward<T>, restore<T>, inverse<T>, extrema<T>};
 }
 template Backend<float> kernels<float>();
 template Backend<double> kernels<double>();

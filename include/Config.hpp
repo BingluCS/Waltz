@@ -83,26 +83,6 @@ struct Config {
             throw std::invalid_argument("Expected ABS or a finite, positive REL bound");
         }
     }
-
-    Config resolved(double minimum, double maximum) const;
 };
-
-namespace detail {
-// Backends validate the REL configuration before scanning the input.
-inline Config resolve_relative(Config c, double minimum, double maximum) {
-    if (!std::isfinite(minimum) || !std::isfinite(maximum) || maximum < minimum)
-        throw std::invalid_argument("Invalid field extrema");
-    c.errorBoundMode = WALTZ_ABS;
-    c.absErrorBound = c.relErrorBound * (maximum - minimum);
-    if (!std::isfinite(c.absErrorBound) || (minimum != maximum && c.absErrorBound == 0))
-        throw std::range_error("REL bound is outside the absolute error range");
-    return c;
-}
-} // namespace detail
-
-inline Config Config::resolved(double minimum, double maximum) const {
-    validate();
-    return errorBoundMode == WALTZ_ABS ? *this : detail::resolve_relative(*this, minimum, maximum);
-}
 
 } // namespace WALTZ

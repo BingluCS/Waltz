@@ -1,5 +1,6 @@
 #include "waltz.hpp"
 #include "waltz_cpu.h"
+#include "relative_bounds.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -80,6 +81,10 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
 } // namespace
 
 int main() try {
+    check_value_range<float>(cpu::value_range<float>);
+    check_value_range<double>(cpu::value_range<double>);
+    check_relative_bounds<float>(cpu::resolve<float>);
+    check_relative_bounds<double>(cpu::resolve<double>);
     const Config plane(1, 19), volume(1, 19, 1);
     require(plane.ndims == 2 && volume.ndims == 3 && plane.num == 19 && volume.num == 19,
             "declared rank lost on singleton axes");
@@ -96,9 +101,9 @@ int main() try {
     cfg.errorBoundMode = WALTZ_REL;
     cfg.relErrorBound = 0;
     rejects([&] { cfg.validate(); }, "accepted zero REL");
-    rejects([&] { cfg.resolved(0, 1); }, "resolved invalid REL");
+    float samples[15]{};
+    rejects([&] { cpu::resolve(cfg, samples); }, "resolved invalid REL");
     cfg.relErrorBound = 1e-3;
-    rejects([&] { cfg.resolved(1, 0); }, "accepted reversed range");
     rejects([&] { cpu::archive_size_limit(Config(32768, 32768)); }, "accepted oversized CPU volume");
     double x[15]{};
     std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));

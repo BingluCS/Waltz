@@ -51,6 +51,7 @@ void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int R) {
     const uint64_t entry =
         static_cast<uint64_t>(blockDim.x) * static_cast<uint64_t>(R) * blockIdx.x + threadIdx.x;
     T tp_minv = failsafe, tp_maxv = failsafe;
+    bool has_nan = false;
     if (threadIdx.x == 0) {
         shared_minv = failsafe;
         shared_maxv = failsafe;
@@ -60,12 +61,14 @@ void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int R) {
         const uint64_t idx = entry + static_cast<uint64_t>(r) * blockDim.x;
         if (idx < len) {
             const T v = in[idx];
+            has_nan |= isnan(v);
             tp_minv = min(tp_minv, v);
             tp_maxv = max(tp_maxv, v);
         }
     }
     __syncthreads();
-    atomicMinFp<T>(&shared_minv, tp_minv);
+    // Make an unordered sample visible even when min/max ignore it.
+    atomicMinFp<T>(&shared_minv, has_nan ? -std::numeric_limits<T>::infinity() : tp_minv);
     atomicMaxFp<T>(&shared_maxv, tp_maxv);
     __syncthreads();
     if (threadIdx.x == 0) {

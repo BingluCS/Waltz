@@ -3,6 +3,7 @@
 #include "codec.cuh"
 #include "extrema.cuh"
 #include "waltz.hpp"
+#include "Precision.hpp"
 #include <limits>
 #include <memory>
 #include <vector>
@@ -25,13 +26,18 @@ template <typename T> size_t compressed_buffer_capacity(uint64_t num) {
     return static_cast<size_t>(num * sizeof(T) + side_bytes);
 }
 
-// GPU extrema scan used by callers to resolve REL before entering d_compress.
 template <typename T>
-void d_extrema(T* d_data, uint64_t n, double& out_min, double& out_max, void* stream) {
+static void device_extrema(const T* d_data, uint64_t n, double& out_min, double& out_max, void* stream) {
     T ext[2] = {T(0), T(0)};
     waltz::extrema_scan<T>(d_data, n, ext, reinterpret_cast<gpu::Stream>(stream));
     out_min = static_cast<double>(ext[0]);
     out_max = static_cast<double>(ext[1]);
+}
+
+template <typename T>
+void d_extrema(T* d_data, uint64_t n, double& out_min, double& out_max, void* stream) {
+    detail::FPGuard guard;
+    device_extrema(d_data, n, out_min, out_max, stream);
 }
 template void d_extrema<float>(float*, uint64_t, double&, double&, void*);
 template void d_extrema<double>(double*, uint64_t, double&, double&, void*);
@@ -85,6 +91,7 @@ template size_t d_WALTZ_decompress<double, 3>(char*, double*, const Config&, con
 
 template<class T>
 size_t d_compress(const Config& config, T* input, char* archive, const char*, void* stream) {
+    detail::FPGuard guard;
     check_device_shape<T>(config);
     if (!input || !archive) throw std::invalid_argument("Waltz: null encode buffer");
     return compress_impl(input, archive, config, stream);
@@ -92,6 +99,8 @@ size_t d_compress(const Config& config, T* input, char* archive, const char*, vo
 
 template<class T>
 size_t d_decompress(const Config& config, char* archive, T* output, const char* path, void* stream) {
+    // The host converts the stored double quantum to T before launching decode.
+    detail::FPGuard guard;
     check_device_shape<T>(config);
     if (!archive || !output) throw std::invalid_argument("Waltz: null decode buffer");
     return decode_device(config, archive, output, path, stream);
@@ -107,6 +116,7 @@ template size_t d_decompress<double>(const Config&, char*, double*, const char*,
 template<class T>
 size_t d_decompress_checked(const Config& config, char* archive, size_t bytes,
                             T* output, const char* path, void* stream) {
+    detail::FPGuard guard;
     check_device_shape<T>(config);
     if (!archive || !output || bytes < BlobSize || bytes > compressed_buffer_capacity<T>(config.num))
         throw std::runtime_error("Invalid Waltz input buffer");
@@ -136,17 +146,40 @@ static void validate_input(const Config& c) {
 }
 
 template<class T>
-Config resolve(const Config& c, T* input, void* stream) {
+static double range_impl(const T* input, size_t n, void* stream) {
+    double lo, hi;
+    device_extrema(input, n, lo, hi, stream);
+    return detail::checked_range(lo, hi);
+}
+
+template<class T>
+double value_range(const T* input, size_t n, void* stream) {
+    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
+        throw std::invalid_argument("Expected a nonempty device array");
+    detail::FPGuard guard;
+    return range_impl(input, n, stream);
+}
+
+template<class T>
+static Config resolve_input(Config c, T* input, void* stream) {
     c.checkType<T>();
     validate_input(c);
     if (!input) throw std::invalid_argument("Missing device input");
-    if (c.errorBoundMode == WALTZ_ABS) return c;
-    double lo, hi;
-    d_extrema(input, c.num, lo, hi, stream);
-    return WALTZ::detail::resolve_relative(c, lo, hi);
+    if (c.errorBoundMode == WALTZ_REL) {
+        c.absErrorBound = detail::absolute_bound(c.relErrorBound, range_impl(input, c.num, stream));
+        c.errorBoundMode = WALTZ_ABS;
+    }
+    return c;
+}
+
+template<class T>
+Config resolve(const Config& c, T* input, void* stream) {
+    WALTZ::detail::FPGuard guard;
+    return resolve_input(c, input, stream);
 }
 
 size_t compressed_buffer_capacity(const Config& c) {
+    WALTZ::detail::FPGuard guard;
     validate_input(c);
     if (c.errorBoundMode == WALTZ_ABS && c.absErrorBound == 0) return BlobSize;
     return c.type == FP32 ? WALTZ::compressed_buffer_capacity<float>(c.num)
@@ -156,7 +189,8 @@ size_t compressed_buffer_capacity(const Config& c) {
 template<class T>
 size_t compress(const Config& c, T* input, char* archive, void* stream) {
     if (!archive) throw std::invalid_argument("Missing device output");
-    return compress_impl(input, archive, resolve(c, input, stream), stream);
+    WALTZ::detail::FPGuard guard;
+    return compress_impl(input, archive, resolve_input(c, input, stream), stream);
 }
 
 template<class T>
@@ -165,6 +199,8 @@ size_t decompress(const Config& c, char* archive, size_t bytes, T* output, void*
     return d_decompress_checked<T>(c, archive, bytes, output, nullptr, stream);
 }
 
+template double value_range<float>(const float*, size_t, void*);
+template double value_range<double>(const double*, size_t, void*);
 template Config resolve<float>(const Config&, float*, void*);
 template Config resolve<double>(const Config&, double*, void*);
 template size_t compress<float>(const Config&, float*, char*, void*);

@@ -264,10 +264,22 @@ the declared rank in `ndims` and the sample count in `num`. Set `type` to
 to check the configuration. The byte count itself is a multiplication.
 For an absolute tolerance set
 `cfg.errorBoundMode = WALTZ_ABS` and `cfg.absErrorBound = 1e-6`. With
-`WALTZ_REL`, each encoder resolves the bound from the input range. Call
-`cfg.resolved(minimum, maximum)` to obtain an ABS copy if extrema are known.
-Otherwise, `resolve(cfg, input)` in the selected namespace computes the
-range once for repeated encodes. Device versions also accept a stream.
+`WALTZ_REL`, each encoder resolves the bound from the input range. To reuse
+that bound for repeated encodes of the same field, call `resolve(cfg, input)`
+in the selected backend namespace and pass the returned ABS configuration
+to `compress`. Device versions also accept a stream. The CPU, CUDA and HIP
+backends resolve REL on the host in double precision with round-to-nearest
+and gradual underflow. A constant field gives a positive zero bound.
+The same host arithmetic applies when converting the archive's quantization
+step during decoding. The caller's floating-point environment is restored
+on return or exception.
+
+To compute just the range, call `WALTZ::cpu::value_range(input, n)`,
+`WALTZ::cuda::value_range(device_input, n, stream)` or
+`WALTZ::hip::value_range(device_input, n, stream)`. These functions take a
+nonempty array of finite samples and return `max - min` as a host `double`.
+No configuration is required. The CPU selects AVX-512, AVX2 or scalar code
+at runtime. The optional GPU stream is synchronized before return.
 
 [analyze](include/Analysis.hpp) accepts finite host arrays and returns
 extrema, range, maximum absolute error and its first index, range-normalized

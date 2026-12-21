@@ -9,7 +9,6 @@
 #include "constant.cuh"
 
 #include <algorithm>
-#include <cfenv>
 #include <cmath>
 #include <string>
 #include <type_traits>
@@ -106,9 +105,8 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
         return constant::size;
     }
     if (!(real_error>0) || !std::isfinite(quantity) || !(T(quantity)>0) ||
-        !std::isfinite(T(quantity)) || !std::isfinite(T(1.0/quantity)) ||
-        std::fegetround()!=FE_TONEAREST)
-        throw std::invalid_argument("Waltz: invalid bound or rounding mode");
+        !std::isfinite(T(quantity)) || !std::isfinite(T(1.0/quantity)))
+        throw std::invalid_argument("Waltz: invalid or unrepresentable bound");
 
     const gpu::Stream main_stream = reinterpret_cast<gpu::Stream>(stream);
     constexpr unsigned counter_count = WALTZ_HIP ? 4 : 3;

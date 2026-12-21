@@ -33,6 +33,7 @@ template <class T> struct Backend {
                     double, uint32_t &, uint32_t &);
     void (*restore)(waltz_cpu_workspace &, Buffers<T>, Shape, uint32_t, T);
     void (*inverse)(Buffers<T>, Shape, int, int, bool, T *);
+    size_t (*extrema)(const T *, size_t, T &, T &);
 };
 namespace avx2 {
 template <class T> Backend<T> kernels();

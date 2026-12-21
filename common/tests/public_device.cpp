@@ -1,5 +1,6 @@
 #include "waltz.hpp"
 #include "gpu_compat.cuh"
+#include "relative_bounds.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,19 @@ template<class T> auto allocate(size_t n) {
     check(WALTZ_GPU(Malloc)(&p, n * sizeof(T)));
     auto release = [](T* ptr) { (void)WALTZ_GPU(Free)(ptr); };
     return std::unique_ptr<T, decltype(release)>(static_cast<T*>(p), release);
+}
+
+template<class T>
+void check_device_bounds() {
+    auto input = allocate<T>(32769);
+    check_value_range<T>([&](const T* data, size_t n) {
+        check(WALTZ_GPU(Memcpy)(input.get(), data, n * sizeof(T), WALTZ_GPU(MemcpyHostToDevice)));
+        return api::value_range(input.get(), n);
+    });
+    check_relative_bounds<T>([&](const WALTZ::Config& c, const T* data) {
+        check(WALTZ_GPU(Memcpy)(input.get(), data, c.bytes(), WALTZ_GPU(MemcpyHostToDevice)));
+        return api::resolve(c, input.get());
+    });
 }
 
 template<class T>
@@ -74,6 +88,23 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     require(api::decompress(reader, archive.get(), n, output.get()) == c.bytes(), "device decode length");
     check(WALTZ_GPU(Memcpy)(out.data(), output.get(), c.bytes(), WALTZ_GPU(MemcpyDeviceToHost)));
     require(!std::memcmp(old.data(), out.data(), c.bytes()), "device reconstruction mismatch");
+    // Casting the archived double quantum to float must match compression.
+    if (sizeof(T) == 4 && !constant) {
+        std::fenv_t saved;
+        require(std::fegetenv(&saved) == 0, "cannot save FP environment");
+        for (int rounding : {FE_UPWARD, FE_DOWNWARD}) {
+            require(std::fesetround(rounding) == 0, "cannot set rounding mode");
+            require(api::compress(c, input.get(), archive.get()) == n, "archive length depends on rounding");
+            require(std::fegetround() == rounding, "compress changed rounding");
+            check(WALTZ_GPU(Memcpy)(b.data(), archive.get(), n, WALTZ_GPU(MemcpyDeviceToHost)));
+            require(a == b, "archive depends on rounding");
+            api::decompress(reader, archive.get(), n, output.get());
+            require(std::fegetround() == rounding, "decode changed rounding");
+            check(WALTZ_GPU(Memcpy)(out.data(), output.get(), c.bytes(), WALTZ_GPU(MemcpyDeviceToHost)));
+            require(!std::memcmp(old.data(), out.data(), c.bytes()), "reconstruction depends on rounding");
+        }
+        std::fesetenv(&saved);
+    }
     for (size_t i = 0; i < c.num; ++i)
         require(std::fabs(double(out[i]) - double(x[i])) <= legacy.absErrorBound, "bound violation");
     rejects([&] { api::decompress(c, archive.get(), n - 1, output.get()); }, "accepted truncation");
@@ -93,6 +124,8 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
 
 int main() try {
     WALTZ::Waltz_report_enabled = false;
+    check_device_bounds<float>();
+    check_device_bounds<double>();
     rejects([] { api::compressed_buffer_capacity(WALTZ::Config(32768, 32768)); }, "accepted oversized 2D field");
     compare<float>(WALTZ::Config(37, 29), WALTZ_REL);
     compare<double>(WALTZ::Config(17, 15, 11), WALTZ_ABS);

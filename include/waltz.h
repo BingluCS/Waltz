@@ -19,7 +19,8 @@ extern "C" {
  * compress and decompress return bytes written. Size queries and codec calls
  * return 0 on failure. value_range returns max-min or -1 on failure.
  * Read last_error on the calling thread before the next call on that backend.
- * The input and output buffers must be disjoint and match config->type.
+ * Buffers must be disjoint and match config->type. CPU input must be
+ * naturally aligned for float or double.
  * Use round-to-nearest (ties to even) and gradual underflow on the host. */
 size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* config);
 size_t Waltz_cpu_archive_size_limit(const WaltzConfig* config);
@@ -28,7 +29,6 @@ size_t Waltz_cpu_decompress(const WaltzConfig* config, const void* archive, size
                             void* output, size_t output_bytes);
 double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type);
 const char* Waltz_cpu_last_error(void);
-int Waltz_cpu_has_avx2(void);
 
 /* GPU buffers reside on the device. Pass a native stream or NULL for the default stream.
  * Allocate at least compressed_buffer_capacity bytes before GPU compression. */

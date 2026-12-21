@@ -81,18 +81,8 @@ bool oracle(const T* input, const T* reconstructed, uint32_t n, double bound,
     }
     return true;
 }
-template <class T>
-bool invoke(const T* input, const T* reconstructed, uint32_t n, double bound,
-              uint32_t* indices, T* errors, uint32_t* count) {
-    if constexpr (sizeof(T) == 4)
-        return waltz_cpu_detail::repairs_f32(input, reconstructed, n, bound, indices, errors, count);
-    else return waltz_cpu_detail::repairs_f64(input, reconstructed, n, bound, indices, errors, count);
-}
-template <class T>
-bool scan(const T* input, uint32_t n) {
-    if constexpr (sizeof(T) == 4) return waltz_cpu_detail::finite_f32(input, n);
-    else return waltz_cpu_detail::finite_f64(input, n);
-}
+using waltz_cpu_detail::collect_repairs;
+using waltz_cpu_detail::all_finite;
 
 template <class T>
 bool compare(const T* input, const T* reconstructed, uint32_t n, double bound, bool offset) {
@@ -109,7 +99,7 @@ bool compare(const T* input, const T* reconstructed, uint32_t n, double bound, b
     const bool expected = oracle(reinterpret_cast<T*>(source.data), reinterpret_cast<T*>(values.data), n, bound,
                                   reinterpret_cast<uint32_t*>(expected_indices.data),
                                   reinterpret_cast<T*>(expected_errors.data), &expected_count);
-    const bool got = invoke(reinterpret_cast<T*>(source.data), reinterpret_cast<T*>(values.data), n, bound,
+    const bool got = collect_repairs(reinterpret_cast<T*>(source.data), reinterpret_cast<T*>(values.data), n, bound,
                              reinterpret_cast<uint32_t*>(indices.data), reinterpret_cast<T*>(errors.data), &count);
     check(expected == got, "repair status matches native scalar/TwoDiff oracle");
     check(count <= n, "reported repair count within caller capacity");
@@ -131,8 +121,8 @@ bool compare(const T* input, const T* reconstructed, uint32_t n, double bound, b
           expected_indices.guards() && expected_errors.guards(), "all output capacities and native-aligned SIMD tails guarded");
     bool input_finite = true, values_finite = true;
     for (uint32_t i = 0; i < n; ++i) { input_finite &= finite(input[i]); values_finite &= finite(reconstructed[i]); }
-    check(scan(reinterpret_cast<T*>(source.data), n) == input_finite, "input finite scan equals bitwise oracle");
-    check(scan(reinterpret_cast<T*>(values.data), n) == values_finite, "reconstruction finite scan equals bitwise oracle");
+    check(all_finite(reinterpret_cast<T*>(source.data), n) == input_finite, "input finite scan equals bitwise oracle");
+    check(all_finite(reinterpret_cast<T*>(values.data), n) == values_finite, "reconstruction finite scan equals bitwise oracle");
     return got;
 }
 
@@ -210,24 +200,24 @@ void type_suite() {
     uint32_t indices[67], count = 123;
     T errors[67];
     for (unsigned i = 0; i < 67; ++i) source[i] = values[i] = T(1);
-    check(invoke<T>(nullptr, nullptr, 0, -1, nullptr, nullptr, &count) && count == 0, "empty collection resets count and accepts null arrays");
-    check(!invoke(source, values, 1, 1, indices, errors, nullptr), "null count rejects");
-    check(!invoke<T>(nullptr, values, 1, 1, indices, errors, &count) && count == 0, "nonempty null original rejects");
-    check(!invoke<T>(source, nullptr, 1, 1, indices, errors, &count), "nonempty null reconstruction rejects");
-    check(!invoke(source, values, 1, 1, nullptr, errors, &count), "nonempty null indices rejects");
-    check(!invoke<T>(source, values, 1, 1, indices, nullptr, &count), "nonempty null errors rejects");
+    check(collect_repairs<T>(nullptr, nullptr, 0, -1, nullptr, nullptr, &count) && count == 0, "empty collection resets count and accepts null arrays");
+    check(!collect_repairs(source, values, 1, 1, indices, errors, nullptr), "null count rejects");
+    check(!collect_repairs<T>(nullptr, values, 1, 1, indices, errors, &count) && count == 0, "nonempty null original rejects");
+    check(!collect_repairs<T>(source, nullptr, 1, 1, indices, errors, &count), "nonempty null reconstruction rejects");
+    check(!collect_repairs(source, values, 1, 1, nullptr, errors, &count), "nonempty null indices rejects");
+    check(!collect_repairs<T>(source, values, 1, 1, indices, nullptr, &count), "nonempty null errors rejects");
     const double bad_bounds[] = {0, -1, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
-    for (double bad : bad_bounds) check(!invoke(source, values, 1, bad, indices, errors, &count), "invalid bound rejects");
-    check(scan<T>(nullptr, 0) && !scan<T>(nullptr, 1), "finite null/empty input contract");
+    for (double bad : bad_bounds) check(!collect_repairs(source, values, 1, bad, indices, errors, &count), "invalid bound rejects");
+    check(all_finite<T>(nullptr, 0) && !all_finite<T>(nullptr, 1), "finite null/empty input contract");
     std::fesetround(FE_UPWARD);
-    check(!invoke(source, values, 1, 1, indices, errors, &count), "non-nearest collection environment rejects");
-    check(std::fegetround() == FE_UPWARD && scan(source, 67), "finite scan does not require or change rounding mode");
+    check(!collect_repairs(source, values, 1, 1, indices, errors, &count), "non-nearest collection environment rejects");
+    check(std::fegetround() == FE_UPWARD && all_finite(source, 67), "finite scan does not require or change rounding mode");
     std::fesetround(FE_TONEAREST);
 #if defined(__x86_64__) || defined(__i386__)
     const unsigned csr = _mm_getcsr();
     _mm_setcsr(csr | (1U << 15) | (1U << 6));
-    check(!invoke(source, values, 1, 1, indices, errors, &count), "FTZ/DAZ collection environment rejects");
-    check(scan(source, 67) && (_mm_getcsr() & ((1U << 15) | (1U << 6))) == ((1U << 15) | (1U << 6)),
+    check(!collect_repairs(source, values, 1, 1, indices, errors, &count), "FTZ/DAZ collection environment rejects");
+    check(all_finite(source, 67) && (_mm_getcsr() & ((1U << 15) | (1U << 6))) == ((1U << 15) | (1U << 6)),
           "finite classifier leaves FTZ/DAZ environment unchanged");
     _mm_setcsr(csr);
 #endif
@@ -241,7 +231,7 @@ void type_suite() {
             const uint64_t bits = UINT64_C(0x7ff0000000000001); std::memcpy(source + at, &bits, 8);
         }
         std::feclearexcept(FE_ALL_EXCEPT);
-        check(!scan(source, 19), "signaling NaN exponent rejects");
+        check(!all_finite(source, 19), "signaling NaN exponent rejects");
         check(!std::fetestexcept(FE_INVALID), "finite classification does not raise invalid for signaling NaN");
     }
 }

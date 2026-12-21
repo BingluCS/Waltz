@@ -49,11 +49,11 @@ std::uint32_t random_word(std::uint32_t& state) {
 }
 
 std::vector<std::uint8_t> encode(const std::vector<std::uint16_t>& mag,
-                               const std::vector<std::uint32_t>& signs, bool avx2 = true) {
+                               const std::vector<std::uint32_t>& signs) {
     std::vector<std::uint8_t> archive(wzp_max_bytes(static_cast<std::uint32_t>(mag.size())), 0xa5);
     const std::size_t bytes = wzp_encode(mag.data(), signs.data(),
                                        static_cast<std::uint32_t>(mag.size()),
-                                       archive.data(), archive.size(), avx2);
+                                       archive.data(), archive.size());
     archive.resize(bytes);
     return archive;
 }
@@ -61,12 +61,12 @@ std::vector<std::uint8_t> encode(const std::vector<std::uint16_t>& mag,
 
 void check_decode(const std::vector<std::uint8_t>& archive,
                   const std::vector<std::uint16_t>& expected,
-                  const std::vector<std::uint32_t>& input_sign, bool avx2 = true) {
+                  const std::vector<std::uint32_t>& input_sign) {
     const std::uint32_t n = static_cast<std::uint32_t>(expected.size());
     // Guard magnitudes and the exact minimal ceil(n/32) sign allocation.
     std::vector<std::uint16_t> output(expected.size() + 2u, 0xdead);
     std::vector<std::uint32_t> signs(input_sign.size() + 2u, 0xabcdef01);
-    wzp_decode(archive.data(), archive.size(), n, output.data() + 1u, signs.data() + 1u, avx2);
+    wzp_decode(archive.data(), archive.size(), n, output.data() + 1u, signs.data() + 1u);
     require(output.front() == 0xdead && output.back() == 0xdead, "magnitude guard overwritten");
     require(signs.front() == 0xabcdef01 && signs.back() == 0xabcdef01, "sign guard overwritten");
     for (std::uint32_t i = 0; i != n; ++i) {
@@ -82,15 +82,13 @@ void check_decode(const std::vector<std::uint8_t>& archive,
 void malformed(const std::vector<std::uint8_t>& archive, std::uint32_t n) {
     std::vector<std::uint16_t> mag(std::size_t(n) + 2u, 0xbeef);
     std::vector<std::uint32_t> sign((std::size_t(n) + 31u) / 32u + 2u, 0x12345678);
-    for (bool avx2 : {false, true}) {
-        bool threw = false;
-        try {
-            wzp_decode(archive.data(), archive.size(), n, mag.data() + 1u, sign.data() + 1u, avx2);
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        require(threw, "malformed archive was silently accepted");
+    bool threw = false;
+    try {
+        wzp_decode(archive.data(), archive.size(), n, mag.data() + 1u, sign.data() + 1u);
+    } catch (const std::runtime_error&) {
+        threw = true;
     }
+    require(threw, "malformed archive was silently accepted");
     require(mag.front() == 0xbeef && mag.back() == 0xbeef, "malformed magnitude guard overwritten");
     require(sign.front() == 0x12345678 && sign.back() == 0x12345678,
             "malformed sign guard overwritten");
@@ -139,11 +137,9 @@ void round_trips() {
                 }
             }
             const auto archive = encode(mag, signs);
-            require(archive == encode(mag, signs, false), "AVX2/scalar encoded archive bytes differ");
             require(archive == encode(mag, signs), "encode is nondeterministic");
             require(archive.size() <= wzp_max_bytes(n), "maximum size bound is wrong");
             check_decode(archive, mag, signs);
-            check_decode(archive, mag, signs, false);
             if (n > 16u * 8192u)
                 check_decode(reverse_groups(archive, n), mag, signs);
             if (n != 0) {
@@ -155,7 +151,7 @@ void round_trips() {
             ++cases;
         }
     }
-    std::printf("WZP: %u scalar/AVX2 byte-identical pattern/size round trips passed", cases);
+    std::printf("WZP: %u byte-identical pattern/size round trips passed", cases);
     std::printf("\n");
 }
 
@@ -237,8 +233,6 @@ void mutation_tests() {
     const auto original = encode(mag, signs);
     std::vector<std::uint16_t> output(n + 2u, 0xdead);
     std::vector<std::uint32_t> output_sign(signs.size() + 2u, 0xabcdef01);
-    std::vector<std::uint16_t> scalar_output(n + 2u, 0xdead);
-    std::vector<std::uint32_t> scalar_sign(signs.size() + 2u, 0xabcdef01);
     for (unsigned iteration = 0; iteration != 4000; ++iteration) {
         auto archive = original;
         for (unsigned changes = 1u + random_word(state) % 4u; changes != 0; --changes) {
@@ -246,31 +240,20 @@ void mutation_tests() {
             const std::size_t position = random_word(state) % archive.size();
             archive[position] ^= static_cast<std::uint8_t>(1u << (random_word(state) % 8u));
         }
-        bool accepted[2] = {};
-        for (unsigned mode = 0; mode != 2; ++mode) {
-            try {
-                wzp_decode(archive.data(), archive.size(), n,
-                           mode ? output.data() + 1u : scalar_output.data() + 1u,
-                           mode ? output_sign.data() + 1u : scalar_sign.data() + 1u, mode != 0);
-                accepted[mode] = true;
-            } catch (const std::runtime_error&) {
-            }
+        bool accepted = true;
+        try {
+            wzp_decode(archive.data(), archive.size(), n, output.data() + 1u, output_sign.data() + 1u);
+        } catch (const std::runtime_error&) {
+            accepted = false;
         }
-        require(accepted[0] == WALTZ::planes::valid(archive.data(), archive.size(), n),
-                "fused decoder and archive validator disagree");
-        require(accepted[0] == accepted[1], "scalar/AVX2 mutation acceptance differs");
-        if (accepted[0])
-            require(output == scalar_output && output_sign == scalar_sign,
-                    "scalar/AVX2 mutated archive output differs");
+        require(accepted == WALTZ::planes::valid(archive.data(), archive.size(), n),
+                "mutation acceptance differs from format validation");
         // A mutation can be a valid alternative archive: WZP has no checksum.
         // Whether accepted or rejected, it must not escape either output span.
         require(output.front() == 0xdead && output.back() == 0xdead,
                 "mutated archive overwrote magnitude guard");
         require(output_sign.front() == 0xabcdef01 && output_sign.back() == 0xabcdef01,
                 "mutated archive overwrote sign guard");
-        require(scalar_output.front() == 0xdead && scalar_output.back() == 0xdead &&
-                scalar_sign.front() == 0xabcdef01 && scalar_sign.back() == 0xabcdef01,
-                "mutated scalar archive overwrote guard");
     }
     std::printf("WZP: 4000 malformed-stream mutation safety checks passed\n");
 }
@@ -280,7 +263,7 @@ void benchmark() {
     constexpr unsigned repeats = 4;
     std::vector<std::uint16_t> mag(n), output(n);
     std::vector<std::uint32_t> sign(n / 32u), output_sign(n / 32u);
-    std::vector<std::uint8_t> scalar(wzp_max_bytes(n)), simd(scalar.size());
+    std::vector<std::uint8_t> archive(wzp_max_bytes(n));
     const char* names[] = {"zero", "ones", "random16", "low3", "sparse1pct"};
     std::uint32_t state = 0x294ae5fbu;
     std::printf("WZP benchmark: %u magnitudes, raw-byte GB/s, best of 3 x %u calls\n", n, repeats);
@@ -292,31 +275,22 @@ void benchmark() {
             mag[i] = pattern == 0 ? 0 : pattern == 1 ? 1 : pattern == 2 ? std::uint16_t(r) :
                      pattern == 3 ? std::uint16_t(r & 7u) : r % 100u == 0 ? std::uint16_t(r) : 0;
         }
-        const std::size_t scalar_bytes = wzp_encode(mag.data(), sign.data(), n, scalar.data(), scalar.size(), false);
-        const std::size_t simd_bytes = wzp_encode(mag.data(), sign.data(), n, simd.data(), simd.size(), true);
-        require(scalar_bytes == simd_bytes && std::memcmp(scalar.data(), simd.data(), scalar_bytes) == 0,
-                "benchmark scalar/AVX2 archive differs");
-        double best[2][2] = {{1e30, 1e30}, {1e30, 1e30}};
+        const std::size_t bytes = wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size());
+        double best_encode = 1e30, best_decode = 1e30;
         for (unsigned run = 0; run != 3; ++run) {
-            for (unsigned mode = 0; mode != 2; ++mode) {
-                auto& archive = mode ? simd : scalar;
-                const std::size_t bytes = mode ? simd_bytes : scalar_bytes;
-                const auto start = std::chrono::steady_clock::now();
-                for (unsigned repeat = 0; repeat != repeats; ++repeat)
-                    (void)wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size(), mode != 0);
-                const auto encoded = std::chrono::steady_clock::now();
-                for (unsigned repeat = 0; repeat != repeats; ++repeat)
-                    wzp_decode(archive.data(), bytes, n, output.data(), output_sign.data(), mode != 0);
-                const auto decoded = std::chrono::steady_clock::now();
-                best[mode][0] = std::min(best[mode][0], std::chrono::duration<double>(encoded - start).count());
-                best[mode][1] = std::min(best[mode][1], std::chrono::duration<double>(decoded - encoded).count());
-            }
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned repeat = 0; repeat != repeats; ++repeat)
+                (void)wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size());
+            const auto encoded = std::chrono::steady_clock::now();
+            for (unsigned repeat = 0; repeat != repeats; ++repeat)
+                wzp_decode(archive.data(), bytes, n, output.data(), output_sign.data());
+            const auto decoded = std::chrono::steady_clock::now();
+            best_encode = std::min(best_encode, std::chrono::duration<double>(encoded - start).count());
+            best_decode = std::min(best_decode, std::chrono::duration<double>(decoded - encoded).count());
         }
         const double raw_gigabytes = double(n) * 2.0 * repeats / 1e9;
-        std::printf("  %-10s bytes=%zu encode scalar=%.3f AVX2=%.3f (%.2fx) decode scalar=%.3f AVX2=%.3f (%.2fx)\n",
-                    names[pattern], scalar_bytes, raw_gigabytes / best[0][0], raw_gigabytes / best[1][0],
-                    best[0][0] / best[1][0], raw_gigabytes / best[0][1], raw_gigabytes / best[1][1],
-                    best[0][1] / best[1][1]);
+        std::printf("  %-10s bytes=%zu encode=%.3f decode=%.3f\n",
+                    names[pattern], bytes, raw_gigabytes / best_encode, raw_gigabytes / best_decode);
     }
 }
 

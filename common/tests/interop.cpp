@@ -187,7 +187,6 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     WaltzConfig cfg = plane ? WaltzConfig(nx, ny) : WaltzConfig(nx, ny, nz);
     cfg.type = WALTZ::sample_type<T>();
     cfg.absErrorBound = bound;
-    cfg.backend = WALTZ_CPU_SCALAR;
     if (plane) {
         check(cfg.ndims == 2 && cfg.dimx == nx && cfg.dimy == ny && cfg.dimz == 1 && cfg.num == n,
               "2D public configuration preserves both declared axes");
@@ -195,7 +194,7 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     const size_t cpu_capacity = Waltz_cpu_compressed_buffer_capacity(&cfg);
     const size_t gpu_capacity = WALTZ_GPU_API(compressed_buffer_capacity)(&cfg);
     const size_t capacity = cpu_capacity > gpu_capacity ? cpu_capacity : gpu_capacity;
-    Host input(bytes), saved(bytes), cpu_decoded(bytes), gpu_decoded(bytes), alternate(bytes), archive(capacity), cpu_archive(capacity);
+    Host input(bytes), saved(bytes), cpu_decoded(bytes), gpu_decoded(bytes), archive(capacity), cpu_archive(capacity);
     const size_t offset = offset_io ? sizeof(T) : 0;
     Device device_input(bytes, offset), device_output(bytes, offset), device_archive(capacity);
     if (field) {
@@ -241,16 +240,6 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(cpu_decoded.data), n, bound, "CPU archive CPU strict bound");
     bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(gpu_decoded.data), n, bound, "CPU archive GPU strict bound");
 
-    if (Waltz_cpu_has_avx2()) {
-        cfg.backend = WALTZ_CPU_AVX2;
-        const size_t avx_written = Waltz_cpu_compress(&cfg, input.data, archive.data, capacity);
-        check(avx_written != 0, "AVX2 archive encode");
-        check(avx_written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, cpu_written),
-              "scalar/AVX2 complete encoded archive bytes");
-        if (avx_written) dump<T>(archive, avx_written, nx, ny, nz, pattern, bound, "AVX2");
-        cfg.backend = WALTZ_CPU_SCALAR;
-    }
-
     // The ordinary encoder must emit CPU-identical bytes with default settings.
     if (!gpu_ok(WALTZ_GPU(Memcpy)(device_input.data, input.data, bytes, WALTZ_GPU(MemcpyHostToDevice)), "upload original data")) return;
     const auto start = std::chrono::steady_clock::now();
@@ -263,7 +252,7 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     header(archive, written, "GPU");
     dump<T>(archive, written, nx, ny, nz, pattern, bound, "GPU");
     const bool bytes_equal = written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written);
-    check(bytes_equal, "CPU/scalar/AVX2/GPU complete encoded archive bytes");
+    check(bytes_equal, "CPU/GPU complete encoded archive bytes");
     if (!bytes_equal) {
         const size_t common = written < cpu_written ? written : cpu_written;
         size_t first = 0;
@@ -287,13 +276,6 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     if (decoded == bytes) {
         same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(gpu_decoded.data), n, "GPU archive CPU/GPU decode", &archive);
         bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(cpu_decoded.data), n, bound, "GPU archive CPU strict bound");
-        if (Waltz_cpu_has_avx2()) {
-            cfg.backend = WALTZ_CPU_AVX2;
-            decoded = Waltz_cpu_decompress(&cfg, archive.data, written, alternate.data, bytes);
-            check(decoded == bytes, "AVX2 decode GPU archive");
-            if (decoded == bytes) same_bits(reinterpret_cast<T*>(cpu_decoded.data), reinterpret_cast<T*>(alternate.data), n,
-                               "GPU archive scalar/AVX2 decode");
-        }
     }
     bounds(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(gpu_decoded.data), n, bound, "GPU archive GPU strict bound");
     std::printf("RESULT f%zu %ux%ux%u pattern=%u %s\n", 8 * sizeof(T), nx, ny, nz, pattern,
@@ -307,7 +289,7 @@ void suite_2d(bool full) {
     for (const auto& shape : shapes)
         run_case<T>(shape[0], shape[1], 1, 2, 0.001, true);
     // The exact unit impulse exceeds this bound but its FP32 residual
-    // equals the rounded threshold. Scalar, AVX2 and GPU must repair it.
+    // equals the rounded threshold. CPU and GPU must repair it.
     run_case<T>(17, 19, 1, 5, std::nextafter(1.0, 0.0), true);
     run_case<T>(63, 65, 1, 0, 0.0, true);
     run_case<T>(17, 19, 1, 1, 0.0, true);

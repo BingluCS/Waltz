@@ -173,36 +173,36 @@ template<class T> void test_type() {
         const auto original=samples<T>(s);std::vector<T> scratch(original.size());
         for(unsigned levels=0;levels<=5;++levels) {
             auto scalar=original,simd=original;
-            waltz_cpu::transform<T, false>(scalar.data(), scratch.data(), s, levels, levels, true, false);
-            waltz_cpu::transform<T, false>(simd.data(), scratch.data(), s, levels, levels, true, true);
+            waltz_cpu::transform<T, false, false>(scalar.data(), scratch.data(), s, levels, levels, true);
+            waltz_cpu::transform<T, false, true>(simd.data(), scratch.data(), s, levels, levels, true);
             equal(scalar,simd,"scalar/SIMD forward",s,levels,levels);
-            waltz_cpu::transform<T, true>(scalar.data(), scratch.data(), s, levels, levels, true, false);
-            waltz_cpu::transform<T, true>(simd.data(), scratch.data(), s, levels, levels, true, true);
+            waltz_cpu::transform<T, true, false>(scalar.data(), scratch.data(), s, levels, levels, true);
+            waltz_cpu::transform<T, true, true>(simd.data(), scratch.data(), s, levels, levels, true);
             equal(scalar,simd,"scalar/SIMD inverse",s,levels,levels);
             if(levels<=2 && s.nx<=65 && s.ny<=17) {
                 auto reference=original;Shape n=s;
                 for(unsigned l=0;l<levels;++l) { gpu_forward_level(reference,s,n);n={low(n.nx),low(n.ny),low(n.nz)}; }
                 auto actual=original;
-                waltz_cpu::transform<T, false>(actual.data(), scratch.data(), s, levels, levels, true, false);
+                waltz_cpu::transform<T, false, false>(actual.data(), scratch.data(), s, levels, levels, true);
                 equal(actual,reference,"GPU tiled forward",s,levels,levels);
                 Shape sizes[5];n=s;
                 for(unsigned l=0;l<levels;++l) { sizes[l]=n;n={low(n.nx),low(n.ny),low(n.nz)}; }
                 reference=original;
                 for(int l=int(levels)-1;l>=0;--l)gpu_inverse_level(reference,s,sizes[l],sizeof(T)==4?16:8);
                 actual=original;
-                waltz_cpu::transform<T, true>(actual.data(), scratch.data(), s, levels, levels, true, false);
+                waltz_cpu::transform<T, true, false>(actual.data(), scratch.data(), s, levels, levels, true);
                 equal(actual,reference,"GPU tiled inverse",s,levels,levels);
             }
         }
         const unsigned schedules[][2]={{0,0},{0,3},{2,0},{1,2},{3,1},{5,5}};
         for(const auto& schedule:schedules) {
             const unsigned xy=schedule[0],z=schedule[1];auto scalar=original,simd=original;
-            waltz_cpu::transform<T, false>(scalar.data(), scratch.data(), s, xy, z, false, false);
-            waltz_cpu::transform<T, false>(simd.data(), scratch.data(), s, xy, z, false, true);
+            waltz_cpu::transform<T, false, false>(scalar.data(), scratch.data(), s, xy, z, false);
+            waltz_cpu::transform<T, false, true>(simd.data(), scratch.data(), s, xy, z, false);
             equal(scalar,simd,"scalar/SIMD plane forward",s,xy,z);
             scalar=original;simd=original;
-            waltz_cpu::transform<T, true>(scalar.data(), scratch.data(), s, xy, z, false, false);
-            waltz_cpu::transform<T, true>(simd.data(), scratch.data(), s, xy, z, false, true);
+            waltz_cpu::transform<T, true, false>(scalar.data(), scratch.data(), s, xy, z, false);
+            waltz_cpu::transform<T, true, true>(simd.data(), scratch.data(), s, xy, z, false);
             equal(scalar,simd,"scalar/SIMD plane inverse",s,xy,z);
         }
     }
@@ -220,8 +220,8 @@ template<class T> void bench_type(Shape s,unsigned xy,unsigned z) {
         for(unsigned run=0;run<=repeats;++run) {
             std::memcpy(data,original.data(),bytes);
             const auto begin=std::chrono::steady_clock::now();
-            if (inv) waltz_cpu::transform<T, true>(data, scratch, s, xy, z, xy == z, true);
-            else waltz_cpu::transform<T, false>(data, scratch, s, xy, z, xy == z, true);
+            if (inv) waltz_cpu::transform<T, true, true>(data, scratch, s, xy, z, xy == z);
+            else waltz_cpu::transform<T, false, true>(data, scratch, s, xy, z, xy == z);
             const auto end=std::chrono::steady_clock::now();
             if(run)total+=std::chrono::duration<double>(end-begin).count();
         }
@@ -238,7 +238,6 @@ template<class T> void bench_type(Shape s,unsigned xy,unsigned z) {
 int main(int argc,char** argv) {
     try {
         if(argc==2&&!std::strcmp(argv[1],"--bench")) {
-            if(!waltz_cpu::transform_has_avx2())throw std::runtime_error("AVX2/FMA unavailable");
             bench_type<float>({64,64,64},3,3);bench_type<double>({64,64,64},3,3);
             bench_type<float>({128,128,8},4,0);bench_type<double>({128,128,8},4,0);
             bench_type<float>({128,128,128},4,4);bench_type<double>({128,128,128},4,4);
@@ -246,6 +245,6 @@ int main(int argc,char** argv) {
             return 0;
         }
         test_type<float>();test_type<double>();
-        std::printf("transform tests passed (AVX2/FMA available: %s)\n",waltz_cpu::transform_has_avx2()?"yes":"no");
+        std::puts("transform tests passed");
     } catch(const std::exception& e) { std::fprintf(stderr,"%s\n",e.what());return 1; }
 }

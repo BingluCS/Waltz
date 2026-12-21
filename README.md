@@ -111,8 +111,10 @@ ctest --test-dir build-cpu --output-on-failure
 cmake --install build-cpu --prefix "$PWD/install-cpu"
 ```
 
-The [CPU guide](platform/cpu/README.md) covers the standalone build,
-runtime dispatch, optional OpenMP support, and the CPU CLI.
+CMake selects the CPU instruction set at configure time. The default is
+`-DWALTZ_CPU_ISA=NATIVE`. Set `SCALAR`, `AVX2` or `AVX512` explicitly when
+building for another host. See the [CPU guide](platform/cpu/README.md)
+for target requirements, OpenMP support and the standalone CLI.
 
 ## Usage
 

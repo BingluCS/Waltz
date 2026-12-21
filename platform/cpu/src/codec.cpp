@@ -14,7 +14,6 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
-#include <type_traits>
 
 namespace {
 using waltz_cpu::Shape;
@@ -37,37 +36,8 @@ size_t align(size_t a, size_t by = 8) {
 uint32_t rd32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
-uint64_t rd64(const uint8_t *p) {
-    return rd32(p) | (uint64_t(rd32(p + 4)) << 32);
-}
 void wr32(uint8_t *p, uint32_t v) {
     for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
-}
-void wr64(uint8_t *p, uint64_t v) {
-    wr32(p, uint32_t(v));
-    wr32(p + 4, uint32_t(v >> 32));
-}
-template <class T> T read_real(const uint8_t *p) {
-    T v;
-    if constexpr (sizeof(T) == 4) {
-        uint32_t u = rd32(p);
-        std::memcpy(&v, &u, 4);
-    } else {
-        uint64_t u = rd64(p);
-        std::memcpy(&v, &u, 8);
-    }
-    return v;
-}
-template <class T> void write_real(uint8_t *p, T v) {
-    if constexpr (sizeof(T) == 4) {
-        uint32_t u;
-        std::memcpy(&u, &v, 4);
-        wr32(p, u);
-    } else {
-        uint64_t u;
-        std::memcpy(&u, &v, 8);
-        wr64(p, u);
-    }
 }
 size_t archive_capacity(const WaltzConfig& c) {
     if (c.bytes() > UINT32_MAX) fail("volume exceeds section limits");
@@ -190,8 +160,11 @@ double value_range(const T* input, size_t n) {
     if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
         throw std::invalid_argument("Expected a nonempty CPU array");
     T lo = input[0], hi = input[0];
-    const auto extrema = waltz_cpu_detail::select_backend<T>(WALTZ_CPU_AUTO).extrema;
-    size_t i = extrema ? extrema(input, n, lo, hi) : 0;
+#if WALTZ_VECTOR
+    size_t i = simd::extrema(input, n, lo, hi);
+#else
+    size_t i = 0;
+#endif
     for (; i < n; ++i) {
         const T x = input[i];
         if (!std::isfinite(x)) throw std::invalid_argument("Non-finite input");
@@ -206,62 +179,59 @@ double value_range(const T* input, size_t n) {
 
 template <class T>
 size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) try {
-    check_buffers(c, input, out, cap);
-    if (uintptr_t(input) % alignof(T)) fail("unaligned CPU input");
     const uint32_t n = uint32_t(c.num);
-    const Backend<T> backend = select_backend<T>(c.backend);
+    if (cap < BlobSize) fail("archive capacity too small");
     double bound = c.absErrorBound;
     if (c.errorBoundMode == WALTZ_REL) {
         if (!(c.relErrorBound > 0)) fail("REL bound must be positive");
+        // The range scan also rejects nonfinite values and detects constants.
         bound = absolute_bound(c, value_range(input, n));
-    } else if (c.errorBoundMode != WALTZ_ABS) fail("invalid error bound mode");
-    if (bound == 0) {
-        static_assert(BlobSize == constant::size);
-        if (cap < BlobSize) fail("archive capacity too small");
+    } else if (c.errorBoundMode != WALTZ_ABS) {
+        fail("invalid error bound mode");
+    } else if (bound == 0) {
         const T first = input[0];
         if (!std::isfinite(first) || !std::all_of(input + 1, input + n, [first](T v) { return v == first; }))
             fail("zero bound requires a finite constant field");
-        constant::pack(out, first, c.dimx, c.dimy, c.dimz);
+    } else {
+        int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(| : bad)
+#endif
+        for (size_t i = 0; i < n; i += 32768)
+            bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
+        if (bad) fail("nonfinite input is unsupported");
+    }
+    if (bound == 0) {
+        static_assert(BlobSize == constant::size);
+        constant::pack(out, input[0], c.dimx, c.dimy, c.dimz);
         return BlobSize;
     }
     Shape s{c.dimx, c.dimy, c.dimz};
     const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
     Buffers<T> b = buffers<T>(n, s, bz);
-    double quantum = 1.5 * bound;
+    const double quantum = 1.5 * bound;
     T q = T(quantum), inv = T(1.0 / quantum);
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
-    if (backend.forward) {
-        backend.forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
-    } else {
-        for (uint32_t i = 0; i < n; ++i)
-            if (!std::isfinite(input[i])) fail("nonfinite input is unsupported");
-        std::memcpy(b.data, input, size_t(n) * sizeof(T));
-        waltz_cpu::transform<T, false>(b.data, b.scratch, s, lx, lz, dyadic);
-        std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-        traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
-            bool negative;
-            int32_t mag;
-            {
-                T scaled = b.data[at] * inv;
-                if (!std::isfinite(scaled) ||
-                    std::fabs(static_cast<long double>(scaled)) >= 9223372036854775808.0L)
-                    fail("coefficient exceeds portable integer conversion domain");
-                long long v = std::llrint(scaled);
-                negative = v < 0;
-                uint64_t mag64 = uint64_t(negative ? -v : v);
-                mag = int32_t(std::min<uint64_t>(mag64, INT32_MAX));
-                b.data[at] = mag ? T(negative ? -mag : mag) * q : T(0);
-            }
-            b.mag[packed] = uint16_t(std::min(mag, 65535));
-            if (negative && mag) b.sign[packed / 32] |= 1U << (packed % 32);
-            if (mag > 65535) {
-                b.qidx[nq] = uint32_t(at);
-                b.qval[nq++] = uint32_t(mag);
-            }
-        });
-    }
+#if WALTZ_VECTOR
+    simd::forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
+#else
+    std::memcpy(b.data, input, size_t(n) * sizeof(T));
+    waltz_cpu::transform<T, false>(b.data, b.scratch, s, lx, lz, dyadic);
+    std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
+    traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
+        int32_t code;
+        if (!quantize_one(b.data[at], q, inv, code)) fail("coefficient exceeds quantization range");
+        const uint32_t mag = uint32_t(std::abs(code));
+        b.mag[packed] = uint16_t(std::min(mag, 65535u));
+        if (code < 0) b.sign[packed / 32] |= 1U << (packed % 32);
+        if (mag > 65535) {
+            b.qidx[nq] = uint32_t(at);
+            b.qval[nq++] = uint32_t(mag);
+        }
+    });
+#endif
     // Morton traversal is not native index order. Portable side channels are
     // built in row-major order below, with no comparison-sort allocation.
     if (nq <= n / 64) {
@@ -284,25 +254,24 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
                 ++qi;
             }
     }
-    if (!backend.forward) {
-        waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
-        const T threshold = T(bound);
-        for (uint32_t i = 0; i < n; ++i) {
-            const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
-            if (!std::isfinite(error)) fail("nonfinite synthesis/correction unsupported in portable profile");
-            if (magnitude < threshold ||
-                (magnitude == threshold && within_bound(double(value), double(input[i]), bound)))
-                continue;
-            if (!within_bound(double(T(value - error)), double(input[i]), bound))
-                fail("native repair cannot meet strict bound for this input");
-            b.pidx[np] = i;
-            b.errors[np++] = error;
-        }
+#if !WALTZ_VECTOR
+    waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
+    const T threshold = T(bound);
+    for (uint32_t i = 0; i < n; ++i) {
+        const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
+        if (!std::isfinite(error)) fail("nonfinite synthesis/correction unsupported in portable profile");
+        if (magnitude < threshold ||
+            (magnitude == threshold && within_bound(double(value), double(input[i]), bound)))
+            continue;
+        if (!within_bound(double(T(value - error)), double(input[i]), bound))
+            fail("native repair cannot meet strict bound for this input");
+        b.pidx[np] = i;
+        b.errors[np++] = error;
     }
+#endif
     // Match the existing GPU's finite auxiliary-buffer domain explicitly.
-    if (nq > (1U << 20) || np > (1U << 22)) fail("portable GPU side-channel capacity exceeded");
-    if (cap < BlobSize) fail("archive capacity too small");
-    size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize, backend.forward != nullptr);
+    if (nq > max_quant_outliers || np > max_pwe_count) fail("portable GPU side-channel capacity exceeded");
+    const size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
     const double repair_step = bound * 1.875;
     const size_t raw = mul(np, sizeof(T)), native = align(mul(np, 4)) + align(raw);
     const size_t candidate = np > 1 && std::isfinite(repair_step)
@@ -319,8 +288,8 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     out[2] = lz;
     out[3] = uint8_t(bz);
     wr32(out + BlobPweBytes, uint32_t(pb));
-    write_real(out + BlobQuantum, quantum);
-    wr64(out + BlobWzpBytes, wb);
+    pw::put(out + BlobQuantum, pw::raw(quantum), sizeof(quantum));
+    pw::put(out + BlobWzpBytes, wb, sizeof(uint64_t));
     wr32(out + BlobPweCount, np);
     wr32(out + BlobQoutCount, nq);
     std::memset(out + BlobSize + wb, 0, pi - BlobSize - wb);
@@ -330,7 +299,7 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     else
         for (uint32_t i = 0; i < np; ++i) {
             wr32(out + pi + size_t(i) * 4, b.pidx[i]);
-            write_real(out + pe + size_t(i) * sizeof(T), b.errors[i]);
+            pw::put(out + pe + size_t(i) * sizeof(T), pw::raw(b.errors[i]), sizeof(T));
         }
     for (uint32_t i = 0; i < nq; ++i) {
         wr32(out + qo + size_t(i) * 4, b.qidx[i]);
@@ -364,7 +333,6 @@ void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_
 template <class T>
 size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) try {
     check_buffers(c, out, in, size);
-    const Backend<T> backend = select_backend<T>(c.backend);
     const uint32_t n = uint32_t(c.num);
     if (size >= BlobSize && constant::tagged(in[0])) {
         if (size != BlobSize) fail("invalid constant archive length");
@@ -380,11 +348,11 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
     if (lx != in[1] || lz != in[2] || dyadic != bool(in[0] & 1) || bz != in[3])
         fail("archive metadata does not match the shape");
-    double quantum = read_real<double>(in + BlobQuantum);
+    const double quantum = pw::real<double>(pw::get(in + BlobQuantum, sizeof(double)));
     T q = T(quantum);
     if (!(quantum > 0) || !std::isfinite(quantum) || !(q > T(0)) || !std::isfinite(q))
         fail("invalid quantum");
-    uint64_t w64 = rd64(in + BlobWzpBytes);
+    const uint64_t w64 = pw::get(in + BlobWzpBytes, sizeof(uint64_t));
     uint32_t np = rd32(in + BlobPweCount), nq = rd32(in + BlobQoutCount), pb = rd32(in + BlobPweBytes);
     if (w64 > UINT32_MAX || np > n || nq > n) fail("invalid section counts");
     size_t wb = size_t(w64), pi = align(add(BlobSize, wb)), pe = align(add(pi, compact ? 0 : mul(np, 4))),
@@ -396,15 +364,15 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         fail("invalid compact correction section");
     Shape s{c.dimx, c.dimy, c.dimz};
     Buffers<T> b = buffers<T>(n, s, bz);
-    wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, backend.restore != nullptr);
-    if (backend.restore) {
-        backend.restore(b, s, bz, q);
-    } else {
-        traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
-            const T value = T(b.mag[packed]) * q;
-            b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
-        });
-    }
+    wzp_decode(in + BlobSize, wb, n, b.mag, b.sign);
+#if WALTZ_VECTOR
+    simd::restore(b, s, bz, q);
+#else
+    traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
+        const T value = T(b.mag[packed]) * q;
+        b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
+    });
+#endif
     validate_indices(in + qo, nq, n, b.seen);
     for (uint32_t i = 0; i < nq; ++i) {
         uint32_t idx = rd32(in + qo + size_t(i) * 4), v = rd32(in + qv + size_t(i) * 4);
@@ -419,39 +387,30 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         validate_indices(in + pi, np, n, b.seen);
         for (uint32_t i = 0; i < np; ++i) {
             b.pidx[i] = rd32(in + pi + size_t(i) * 4);
-            b.errors[i] = read_real<T>(in + pe + size_t(i) * sizeof(T));
+            b.errors[i] = pw::real<T>(pw::get(in + pe + size_t(i) * sizeof(T), sizeof(T)));
             if (!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
-    bool direct = false;
-    if (backend.inverse) {
-        // Write directly only if the synthesis cannot overflow. Each inverse
-        // axis (scaling and four lifting steps) grows the infinity norm by
-        // less than 32. Allow 31 bits for signed magnitudes plus headroom
-        // for rounding and the final repair. Keep suspect streams in scratch
-        // so the caller's output remains unchanged on failure.
-        const T largest = std::numeric_limits<T>::max();
-        direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
-        for (uint32_t i = 0; direct && i < np; i++) direct = std::fabs(b.errors[i]) <= largest / 2;
-        T *dst = direct ? out : (!dyadic && lz && lx ? b.data : b.scratch);
-        backend.inverse(b, s, lx, lz, dyadic, dst);
-        b.data = dst;
-    } else
-        waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
+#if WALTZ_VECTOR
+    // Write directly only if the synthesis cannot overflow. Each inverse
+    // axis (scaling and four lifting steps) grows the infinity norm by
+    // less than 32. Allow 31 bits for signed magnitudes plus headroom
+    // for rounding and the final repair. Keep suspect streams in scratch
+    // so the caller's output remains unchanged on failure.
+    const T largest = std::numeric_limits<T>::max();
+    bool direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
+    for (uint32_t i = 0; direct && i < np; i++) direct = std::fabs(b.errors[i]) <= largest / 2;
+    T *dst = direct ? out : (!dyadic && lz && lx ? b.data : b.scratch);
+    simd::inverse(b, s, lx, lz, dyadic, dst);
+    b.data = dst;
+#else
+    waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
+#endif
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
-    // The direct path proved bounded synthesis and at most one bounded
-    // correction per output. Only unproven reconstructions need a scan.
+#if WALTZ_VECTOR
     if (direct) return c.bytes();
-    if (backend.inverse) {
-        bool finite;
-        if constexpr (sizeof(T) == 4)
-            finite = finite_f32(b.data, n);
-        else
-            finite = finite_f64(b.data, n);
-        if (!finite) fail("nonfinite reconstruction");
-    } else
-        for (uint32_t i = 0; i < n; ++i)
-            if (!std::isfinite(b.data[i])) fail("nonfinite reconstruction");
+#endif
+    if (!all_finite(b.data, n)) fail("nonfinite reconstruction");
     if (out != b.data) std::memcpy(out, b.data, c.bytes());
     return c.bytes();
 } catch (...) {
@@ -461,11 +420,6 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
 
 const char* Waltz_cpu_last_error(void) {
     return last_error;
-}
-
-int Waltz_cpu_has_avx2(void) {
-    last_error[0] = 0;
-    return best_isa() != Isa::Scalar;
 }
 
 double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type) try {
@@ -500,6 +454,7 @@ size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* c) try {
 size_t Waltz_cpu_compress(const WaltzConfig* c, const void* input, void* archive, size_t capacity) {
     last_error[0] = 0;
     if (!c) return save_error("missing CPU configuration");
+    if (!input || !archive || input == archive || !c->num) return save_error("Invalid CPU buffers");
     uint8_t* out = static_cast<uint8_t*>(archive);
     if (c->type == FP32) return compress(*c, static_cast<const float*>(input), out, capacity);
     if (c->type == FP64) return compress(*c, static_cast<const double*>(input), out, capacity);

@@ -6,80 +6,13 @@
 #include <stdexcept>
 #include "blocked_transform.hpp"
 
-namespace waltz_cpu_detail::WALTZ_BACKEND {
+namespace waltz_cpu_detail::simd {
 using waltz_cpu::Shape;
 [[noreturn]] static void fail(const char *s) {
     throw std::runtime_error(s);
 }
-#if WALTZ_WIDE
-template <class T>
-bool scalar(T *data, std::uint32_t begin, std::uint32_t n, T q, T inv, std::int32_t *codes) noexcept {
-    for (std::uint32_t i = begin; i < n; ++i) {
-        const T scaled = data[i] * inv;
-        // 2^63 is exact in both native types. The strict comparison excludes
-        // LLONG_MIN as well as positive overflow before integer conversion.
-        if (!std::isfinite(scaled) || !(std::fabs(scaled) < T(0x1p63))) return false;
-        const long long rounded = std::llrint(scaled);
-        const bool negative = rounded < 0;
-        const std::uint64_t magnitude = std::uint64_t(negative ? -rounded : rounded);
-        const std::int32_t clipped =
-            magnitude > std::uint64_t(INT32_MAX) ? INT32_MAX : std::int32_t(magnitude);
-        const std::int32_t code = negative ? -clipped : clipped;
-        codes[i] = code;
-        data[i] = code ? T(code) * q : T(0);
-    }
-    return true;
-}
-
-bool quantize_f32(float *data, std::uint32_t n, float q, float inv, std::int32_t *codes) noexcept {
-    uint32_t i = 0;
-    const auto quantum = _mm512_set1_ps(q), reciprocal = _mm512_set1_ps(inv);
-    for (; i < (n & ~15u); i += 16) {
-        __m512 val = _mm512_loadu_ps(data + i);
-        __mmask16 keep = _mm512_cmpgt_epi32_mask(_mm512_castps_si512(_mm512_abs_ps(val)),
-                                                 _mm512_castps_si512(_mm512_set1_ps(q * 0.125f)));
-        __m512 scaled = _mm512_maskz_mul_ps(keep, val, reciprocal);
-        __m512 mag = _mm512_abs_ps(scaled);
-        if (_mm512_cmp_ps_mask(mag, _mm512_set1_ps(0x1p63f), _CMP_LT_OQ) != 65535) return false;
-        auto ok = _mm512_cmp_ps_mask(mag, _mm512_set1_ps(0x1.fffffep30f), _CMP_LE_OQ);
-        auto sat = _mm512_set1_epi32(INT32_MAX);
-        sat = _mm512_mask_mov_epi32(sat, _mm512_movepi32_mask(_mm512_castps_si512(scaled)),
-                                    _mm512_set1_epi32(-INT32_MAX));
-        auto c = _mm512_mask_cvtps_epi32(sat, ok, scaled);
-        _mm512_storeu_si512(codes + i, c);
-        _mm512_storeu_ps(data + i, _mm512_mul_ps(_mm512_cvtepi32_ps(c), quantum));
-    }
-    return scalar(data, i, n, q, inv, codes);
-}
-
-bool quantize_f64(double *data, std::uint32_t n, double q, double inv, std::int32_t *codes) noexcept {
-    uint32_t i = 0;
-    for (; i < (n & ~7u); i += 8) {
-        auto u = _mm512_mul_pd(_mm512_loadu_pd(data + i), _mm512_set1_pd(inv));
-        if (_mm512_cmp_pd_mask(_mm512_abs_pd(u), _mm512_set1_pd(0x1p63), _CMP_LT_OQ) != 255) return false;
-        auto c = _mm512_cvtpd_epi32(_mm512_min_pd(_mm512_max_pd(u, _mm512_set1_pd(-double(INT32_MAX))),
-                                                  _mm512_set1_pd(double(INT32_MAX))));
-        _mm256_storeu_si256((__m256i *)(codes + i), c);
-        _mm512_storeu_pd(data + i, _mm512_mul_pd(_mm512_cvtepi32_pd(c), _mm512_set1_pd(q)));
-    }
-    return scalar(data, i, n, q, inv, codes);
-}
-
-#endif
 using U = uint32_t;
 using H = uint16_t;
-template <class T> void validate_input(const T *x, U n) {
-    int bad = 0;
-#pragma omp parallel for schedule(static) reduction(| : bad)
-    for (size_t i = 0; i < n; i += 32768) {
-        U m = std::min<U>(32768, n - i);
-        if constexpr (sizeof(T) == 4)
-            bad |= !finite_f32(x + i, m);
-        else
-            bad |= !finite_f64(x + i, m);
-    }
-    if (bad) fail("nonfinite values");
-}
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
 template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
@@ -104,10 +37,7 @@ template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
             for (U z = 0; z < dep; z++) {
                 size_t a = plane * (z0 + z) + size_t(s.nx) * y0;
                 U len = s.nx * h;
-                if constexpr (sizeof(T) == 4)
-                    bad |= !quantize_f32(b.data + a, len, q, inv, codes + a);
-                else
-                    bad |= !quantize_f64(b.data + a, len, q, inv, codes + a);
+                bad |= !quantize(b.data + a, len, q, inv, codes + a);
             }
             if (bad) continue; // The quantizer may have stopped before filling codes.
             for (U x0 = 0; x0 < s.nx; x0 += 16) {
@@ -216,12 +146,7 @@ template <class T> struct Repair {
         : in(in), rec(rec), bound(d), b(b), n(n), bx(x), counts((size_t(n) + x - 1) / x) {}
     void collect(U off, U count, U slot) {
         U m = 0;
-        bool ok;
-        if constexpr (sizeof(T) == 4)
-            ok = repairs_f32(in + off, rec + off, count, bound, b.pidx + off, b.errors + off, &m);
-        else
-            ok = repairs_f64(in + off, rec + off, count, bound, b.pidx + off, b.errors + off, &m);
-        if (ok) {
+        if (collect_repairs(in + off, rec + off, count, bound, b.pidx + off, b.errors + off, &m)) {
             for (U i = 0; i < m; i++) b.pidx[off + i] += off;
         } else {
             m = 0;
@@ -338,10 +263,7 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
                 }
 #endif
             }
-            if constexpr (sizeof(T) == 4)
-                done = morton_decode_f32(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
-            else
-                done = morton_decode_f64(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
+            done = morton_decode(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
         }
         if (!done)
             for (uint32_t z = 0; z < nz; ++z)
@@ -359,7 +281,6 @@ template <class T>
 void forward(Buffers<T> b, Shape s, U bz, int lx, int lz, bool dyadic, const T *input,
              T q, T inv, double bound, U &nq, U &np) {
     U n = s.nx * s.ny * s.nz;
-    validate_input(input, n);
     // Repair values are collected only after both transforms finish.
     tile::run<T, false>(input, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
     tile::activity.init(s, bz);
@@ -406,16 +327,16 @@ template <class T> size_t extrema(const T *input, size_t n, T &lo, T &hi) {
     }
     return end;
 }
-template <class T> Backend<T> kernels() {
-    return {forward<T>, restore<T>, inverse<T>, extrema<T>};
-}
-template Backend<float> kernels<float>();
-template Backend<double> kernels<double>();
-}
 
-// Both vector backends share a single AVX2/BMI2 lossless implementation.
-#if !WALTZ_WIDE
-#define WALTZ_VECTOR 1
-#define WALTZ_LL vector_planes
-#include "bitplanes.hpp"
-#endif
+template void forward<float>(Buffers<float>, Shape, U, int, int, bool, const float *,
+                            float, float, double, U &, U &);
+template void restore<float>(Buffers<float>, Shape, U, float);
+template void inverse<float>(Buffers<float>, Shape, int, int, bool, float *);
+template size_t extrema<float>(const float *, size_t, float &, float &);
+
+template void forward<double>(Buffers<double>, Shape, U, int, int, bool, const double *,
+                            double, double, double, U &, U &);
+template void restore<double>(Buffers<double>, Shape, U, double);
+template void inverse<double>(Buffers<double>, Shape, int, int, bool, double *);
+template size_t extrema<double>(const double *, size_t, double &, double &);
+} // namespace waltz_cpu_detail::simd

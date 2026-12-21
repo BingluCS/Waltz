@@ -2,39 +2,26 @@
 
 #include <limits>
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if WALTZ_VECTOR
 #include <immintrin.h>
-#define WALTZ_MORTON_X86 1
-#define WALTZ_MORTON_AVX2 __attribute__((target("avx2")))
-#else
-#define WALTZ_MORTON_X86 0
 #endif
 
 namespace waltz_cpu_detail {
 namespace {
 
-bool available() {
-#if WALTZ_MORTON_X86
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2");
-#else
-    return false;
-#endif
-}
-
 bool valid(const std::uint16_t* rank, const std::uint16_t* mag,
            const std::uint32_t* sign, std::size_t sign_base, const void* output,
            std::size_t row_stride, std::size_t plane_stride,
            std::uint32_t nx, std::uint32_t ny, std::uint32_t nz,
-           std::uint32_t width, bool avx2) {
-    if (!avx2 || rank == nullptr || mag == nullptr || sign == nullptr || output == nullptr ||
+           std::uint32_t width) {
+    if (rank == nullptr || mag == nullptr || sign == nullptr || output == nullptr ||
         nx < width || nx > 16 || ny == 0 || ny > 16 || nz == 0 || nz > 32 || row_stride < nx)
         return false;
     const std::size_t maximum = std::numeric_limits<std::size_t>::max();
     if (row_stride > maximum / ny || plane_stride < row_stride * ny ||
         plane_stride > maximum / nz || sign_base > maximum - std::size_t(nx) * ny * nz)
         return false;
-    return available();
+    return true;
 }
 
 template<class T>
@@ -48,11 +35,11 @@ void tail(const std::uint16_t* rank, const std::uint16_t* mag,
     }
 }
 
-#if WALTZ_MORTON_X86
-WALTZ_MORTON_AVX2 void decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
-                                 const std::uint32_t* sign, std::size_t sign_base,
-                                 float* output, std::size_t row_stride, std::size_t plane_stride,
-                                 std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
+#if WALTZ_VECTOR
+void decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
+                const std::uint32_t* sign, std::size_t sign_base,
+                float* output, std::size_t row_stride, std::size_t plane_stride,
+                std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
     const __m256 scale = _mm256_set1_ps(q);
     const __m256i last = _mm256_set1_epi32(static_cast<int>(nx * ny * nz - 1u));
     const __m256i safe_last = _mm256_sub_epi32(last, _mm256_set1_epi32(1));
@@ -88,10 +75,10 @@ WALTZ_MORTON_AVX2 void decode_f32(const std::uint16_t* rank, const std::uint16_t
     }
 }
 
-WALTZ_MORTON_AVX2 void decode_f64(const std::uint16_t* rank, const std::uint16_t* mag,
-                                 const std::uint32_t* sign, std::size_t sign_base,
-                                 double* output, std::size_t row_stride, std::size_t plane_stride,
-                                 std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
+void decode_f64(const std::uint16_t* rank, const std::uint16_t* mag,
+                const std::uint32_t* sign, std::size_t sign_base,
+                double* output, std::size_t row_stride, std::size_t plane_stride,
+                std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
     const __m256d scale = _mm256_set1_pd(q);
     const __m128i last = _mm_set1_epi32(static_cast<int>(nx * ny * nz - 1u));
     const __m128i safe_last = _mm_sub_epi32(last, _mm_set1_epi32(1));
@@ -128,13 +115,13 @@ WALTZ_MORTON_AVX2 void decode_f64(const std::uint16_t* rank, const std::uint16_t
 
 } // namespace
 
-bool morton_decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
-                       const std::uint32_t* sign, std::size_t sign_base, float* output,
-                       std::size_t row_stride, std::size_t plane_stride,
-                       std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q, bool avx2) {
-    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 8, avx2))
+bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
+                   const std::uint32_t* sign, std::size_t sign_base, float* output,
+                   std::size_t row_stride, std::size_t plane_stride,
+                   std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
+    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 8))
         return false;
-#if WALTZ_MORTON_X86
+#if WALTZ_VECTOR
     decode_f32(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
     return true;
 #else
@@ -143,13 +130,13 @@ bool morton_decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
 #endif
 }
 
-bool morton_decode_f64(const std::uint16_t* rank, const std::uint16_t* mag,
-                       const std::uint32_t* sign, std::size_t sign_base, double* output,
-                       std::size_t row_stride, std::size_t plane_stride,
-                       std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q, bool avx2) {
-    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 4, avx2))
+bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
+                   const std::uint32_t* sign, std::size_t sign_base, double* output,
+                   std::size_t row_stride, std::size_t plane_stride,
+                   std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
+    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 4))
         return false;
-#if WALTZ_MORTON_X86
+#if WALTZ_VECTOR
     decode_f64(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
     return true;
 #else

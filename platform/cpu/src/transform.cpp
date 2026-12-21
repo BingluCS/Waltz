@@ -7,13 +7,8 @@
 #include <stdexcept>
 #include <type_traits>
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if WALTZ_VECTOR
 #include <immintrin.h>
-#define WALTZ_CPU_X86_TARGET 1
-#define WALTZ_CPU_AVX2 __attribute__((target("avx2,fma")))
-#else
-#define WALTZ_CPU_X86_TARGET 0
-#define WALTZ_CPU_AVX2
 #endif
 
 #if defined(__clang__)
@@ -179,33 +174,33 @@ void axis_scalar(T* data, T* scratch, Shape full, Shape active, Axis axis, int t
     }
 }
 
-#if WALTZ_CPU_X86_TARGET
+#if WALTZ_VECTOR
 template<class T> struct Simd;
 
 template<> struct Simd<float> {
     using V = __m256;
     static constexpr unsigned width = 8;
-    WALTZ_CPU_AVX2 static V load(const float* p) { return _mm256_loadu_ps(p); }
-    WALTZ_CPU_AVX2 static void store(float* p, V x) { _mm256_storeu_ps(p, x); }
-    WALTZ_CPU_AVX2 static V set(float x) { return _mm256_set1_ps(x); }
-    WALTZ_CPU_AVX2 static V add(V x, V y) { return _mm256_add_ps(x,y); }
-    WALTZ_CPU_AVX2 static V mul(V x, V y) { return _mm256_mul_ps(x,y); }
-    WALTZ_CPU_AVX2 static V fma(V x, V y, V z) { return _mm256_fmadd_ps(x,y,z); }
+    static V load(const float* p) { return _mm256_loadu_ps(p); }
+    static void store(float* p, V x) { _mm256_storeu_ps(p, x); }
+    static V set(float x) { return _mm256_set1_ps(x); }
+    static V add(V x, V y) { return _mm256_add_ps(x,y); }
+    static V mul(V x, V y) { return _mm256_mul_ps(x,y); }
+    static V fma(V x, V y, V z) { return _mm256_fmadd_ps(x,y,z); }
 };
 
 template<> struct Simd<double> {
     using V = __m256d;
     static constexpr unsigned width = 4;
-    WALTZ_CPU_AVX2 static V load(const double* p) { return _mm256_loadu_pd(p); }
-    WALTZ_CPU_AVX2 static void store(double* p, V x) { _mm256_storeu_pd(p, x); }
-    WALTZ_CPU_AVX2 static V set(double x) { return _mm256_set1_pd(x); }
-    WALTZ_CPU_AVX2 static V add(V x, V y) { return _mm256_add_pd(x,y); }
-    WALTZ_CPU_AVX2 static V mul(V x, V y) { return _mm256_mul_pd(x,y); }
-    WALTZ_CPU_AVX2 static V fma(V x, V y, V z) { return _mm256_fmadd_pd(x,y,z); }
+    static V load(const double* p) { return _mm256_loadu_pd(p); }
+    static void store(double* p, V x) { _mm256_storeu_pd(p, x); }
+    static V set(double x) { return _mm256_set1_pd(x); }
+    static V add(V x, V y) { return _mm256_add_pd(x,y); }
+    static V mul(V x, V y) { return _mm256_mul_pd(x,y); }
+    static V fma(V x, V y, V z) { return _mm256_fmadd_pd(x,y,z); }
 };
 
 // Register-only square transpose: no arithmetic, no rounding changes.
-WALTZ_CPU_AVX2 inline void square_transpose(__m256* v) {
+inline void square_transpose(__m256* v) {
     __m256 t[8],u[8];
     for(unsigned i=0;i<4;++i){t[2*i]=_mm256_unpacklo_ps(v[2*i],v[2*i+1]);t[2*i+1]=_mm256_unpackhi_ps(v[2*i],v[2*i+1]);}
     u[0]=_mm256_shuffle_ps(t[0],t[2],0x44);u[1]=_mm256_shuffle_ps(t[0],t[2],0xee);
@@ -214,14 +209,14 @@ WALTZ_CPU_AVX2 inline void square_transpose(__m256* v) {
     u[6]=_mm256_shuffle_ps(t[5],t[7],0x44);u[7]=_mm256_shuffle_ps(t[5],t[7],0xee);
     for(unsigned i=0;i<4;++i){v[i]=_mm256_permute2f128_ps(u[i],u[i+4],0x20);v[i+4]=_mm256_permute2f128_ps(u[i],u[i+4],0x31);}
 }
-WALTZ_CPU_AVX2 inline void square_transpose(__m256d* v) {
+inline void square_transpose(__m256d* v) {
     const auto a=_mm256_unpacklo_pd(v[0],v[1]),b=_mm256_unpackhi_pd(v[0],v[1]);
     const auto c=_mm256_unpacklo_pd(v[2],v[3]),d=_mm256_unpackhi_pd(v[2],v[3]);
     v[0]=_mm256_permute2f128_pd(a,c,0x20);v[1]=_mm256_permute2f128_pd(b,d,0x20);
     v[2]=_mm256_permute2f128_pd(a,c,0x31);v[3]=_mm256_permute2f128_pd(b,d,0x31);
 }
 template<class T>
-WALTZ_CPU_AVX2 inline void scatter_x(const typename Simd<T>::V* e,const typename Simd<T>::V* o,
+inline void scatter_x(const typename Simd<T>::V* e,const typename Simd<T>::V* o,
                                     bool interleave,unsigned count,T* const* rows,size_t at) {
     using S=Simd<T>;using V=typename S::V;constexpr unsigned W=S::width;
     unsigned j=0;
@@ -233,7 +228,7 @@ WALTZ_CPU_AVX2 inline void scatter_x(const typename Simd<T>::V* e,const typename
 }
 
 template<class T, bool Inverse,Axis axis,int tile>
-WALTZ_CPU_AVX2 void axis_simd(T* data, T* scratch, Shape full, Shape active) {
+void axis_simd(T* data, T* scratch, Shape full, Shape active) {
     using S = Simd<T>;
     using V = typename S::V;
     using C = Constants<T>;
@@ -358,10 +353,10 @@ WALTZ_CPU_AVX2 void axis_simd(T* data, T* scratch, Shape full, Shape active) {
 }
 #endif
 
-template<class T, bool Inverse>
-void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int tile,bool avx2) {
-#if WALTZ_CPU_X86_TARGET
-    if(avx2) {
+template<class T, bool Inverse, bool Vector>
+void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int tile) {
+#if WALTZ_VECTOR
+    if constexpr(Vector) {
         if(axis==X)axis_simd<T,Inverse,X,56>(data,scratch,full,active);
         else if(axis==Y)axis_simd<T,Inverse,Y,8>(data,scratch,full,active);
         else if(tile==16)axis_simd<T,Inverse,Z,16>(data,scratch,full,active);
@@ -369,8 +364,6 @@ void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int til
         else axis_simd<T,Inverse,Z,4>(data,scratch,full,active);
         return;
     }
-#else
-    (void)avx2;
 #endif
     axis_scalar<T,Inverse>(data,scratch,full,active,axis,tile);
 }
@@ -384,10 +377,9 @@ void validate(T* data,T* scratch,Shape shape,unsigned lxy,unsigned lz,bool dyadi
 
 } // namespace
 
-template<class T,bool Inverse>
-void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic,bool avx2) {
+template<class T, bool Inverse, bool Vector>
+void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic) {
     validate(data,scratch,full,lxy,lz,dyadic);
-    avx2=avx2&&transform_has_avx2();
     constexpr int ztile=sizeof(T)==4?16:8;
     if(dyadic) {
         Shape sizes[5],active=full;
@@ -397,14 +389,14 @@ void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadi
             active=sizes[level];
             if constexpr(Inverse) {
                 // Reproduce the native GPU Z tile's endpoint arithmetic.
-                axis_transform<T,true>(data,scratch,full,active,Z,ztile,avx2);
-                axis_transform<T,true>(data,scratch,full,active,X,56,avx2);
-                axis_transform<T,true>(data,scratch,full,active,Y,8,avx2);
+                axis_transform<T,true,Vector>(data,scratch,full,active,Z,ztile);
+                axis_transform<T,true,Vector>(data,scratch,full,active,X,56);
+                axis_transform<T,true,Vector>(data,scratch,full,active,Y,8);
             } else {
-                axis_transform<T,false>(data,scratch,full,active,Y,8,avx2);
-                axis_transform<T,false>(data,scratch,full,active,X,56,avx2);
+                axis_transform<T,false,Vector>(data,scratch,full,active,Y,8);
+                axis_transform<T,false,Vector>(data,scratch,full,active,X,56);
                 constexpr int forward_ztile=sizeof(T)==4?8:4;
-                axis_transform<T,false>(data,scratch,full,active,Z,forward_ztile,avx2);
+                axis_transform<T,false,Vector>(data,scratch,full,active,Z,forward_ztile);
             }
         }
         return;
@@ -415,11 +407,11 @@ void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadi
         for(unsigned step=0;step<lxy;++step) {
             active=sizes[Inverse?lxy-1-step:step];
             if constexpr(Inverse) {
-                axis_transform<T,true>(data,scratch,full,active,X,56,avx2);
-                axis_transform<T,true>(data,scratch,full,active,Y,8,avx2);
+                axis_transform<T,true,Vector>(data,scratch,full,active,X,56);
+                axis_transform<T,true,Vector>(data,scratch,full,active,Y,8);
             } else {
-                axis_transform<T,false>(data,scratch,full,active,Y,8,avx2);
-                axis_transform<T,false>(data,scratch,full,active,X,56,avx2);
+                axis_transform<T,false,Vector>(data,scratch,full,active,Y,8);
+                axis_transform<T,false,Vector>(data,scratch,full,active,X,56);
             }
         }
     };
@@ -431,36 +423,21 @@ void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadi
         Shape sizes[5],active=full;
         for(unsigned l=0;l<lz;++l) { sizes[l]=active;active=shrink(active,false,true); }
         for(unsigned step=0;step<lz;++step)
-            axis_transform<T,Inverse>(data,scratch,full,sizes[Inverse?lz-1-step:step],Z,ztile,avx2);
+            axis_transform<T,Inverse,Vector>(data,scratch,full,sizes[Inverse?lz-1-step:step],Z,ztile);
     };
     if constexpr(Inverse) { xy_levels();z_levels(); }
     else { z_levels();xy_levels(); }
 }
 
-std::size_t workspace_elements(Shape shape) {
-    if(!shape.nx || !shape.ny || !shape.nz)throw std::invalid_argument("Waltz CPU: dimensions must be positive");
-    const std::size_t maximum=std::numeric_limits<std::size_t>::max();
-    if(std::size_t(shape.nx)>maximum/shape.ny || std::size_t(shape.nx)*shape.ny>maximum/shape.nz)
-        throw std::overflow_error("Waltz CPU: transform shape overflow");
-    const size_t volume=std::size_t(shape.nx)*shape.ny*shape.nz;
-    const size_t longest=std::max(shape.nx,std::max(shape.ny,shape.nz));
-    if(longest>maximum/32)throw std::overflow_error("Waltz CPU: line scratch overflow");
-    return std::max(volume,longest*32);
-}
-
-bool transform_has_avx2() noexcept {
-#if WALTZ_CPU_X86_TARGET
-    // GCC/Clang's builtin also checks OS XSAVE support before reporting AVX.
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return false;
+template void transform<float, false, false>(float*, float*, Shape, unsigned, unsigned, bool);
+template void transform<float, true, false>(float*, float*, Shape, unsigned, unsigned, bool);
+template void transform<double, false, false>(double*, double*, Shape, unsigned, unsigned, bool);
+template void transform<double, true, false>(double*, double*, Shape, unsigned, unsigned, bool);
+#if WALTZ_CPU_BUILD_TESTS
+template void transform<float, false, true>(float*, float*, Shape, unsigned, unsigned, bool);
+template void transform<float, true, true>(float*, float*, Shape, unsigned, unsigned, bool);
+template void transform<double, false, true>(double*, double*, Shape, unsigned, unsigned, bool);
+template void transform<double, true, true>(double*, double*, Shape, unsigned, unsigned, bool);
 #endif
-}
-
-template void transform<float, false>(float*, float*, Shape, unsigned, unsigned, bool, bool);
-template void transform<float, true>(float*, float*, Shape, unsigned, unsigned, bool, bool);
-template void transform<double, false>(double*, double*, Shape, unsigned, unsigned, bool, bool);
-template void transform<double, true>(double*, double*, Shape, unsigned, unsigned, bool, bool);
 
 } // namespace waltz_cpu

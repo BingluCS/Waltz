@@ -5,9 +5,6 @@
 
 namespace WALTZ {
 
-inline constexpr uint32_t max_pwe_count = 1u << 22;
-inline constexpr uint32_t max_quant_outliers = 1u << 20;
-
 // Reuse only temporary storage, never coefficients or results. Calls already
 // synchronize before returning; the next call overwrites all required contents.
 class CompressionWorkspace {

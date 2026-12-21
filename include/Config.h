@@ -28,12 +28,10 @@ typedef struct WaltzConfig {
     waltz_type type;
     waltz_error_mode errorBoundMode;
     double absErrorBound, relErrorBound;
-    waltz_cpu_backend backend;  /* CPU only. Zero selects automatic dispatch. */
 
 #ifdef __cplusplus
     WaltzConfig() : dimx(1), dimy(1), dimz(1), ndims(0), num(0), type(FP32),
-                    errorBoundMode(WALTZ_ABS), absErrorBound(0), relErrorBound(0),
-                    backend(WALTZ_CPU_AUTO) {}
+                    errorBoundMode(WALTZ_ABS), absErrorBound(0), relErrorBound(0) {}
 
     WaltzConfig(uint64_t x, uint64_t y) : WaltzConfig(x, y, 1) {
         ndims = 2;

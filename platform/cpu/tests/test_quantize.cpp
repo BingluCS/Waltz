@@ -61,11 +61,7 @@ bool oracle(T* values, uint32_t n, T q, T inv, int32_t* codes) {
     return true;
 }
 
-template <class T>
-bool invoke(T* values, uint32_t n, T q, T inv, int32_t* codes) {
-    if constexpr (sizeof(T) == 4) return waltz_cpu_detail::quantize_f32(values, n, q, inv, codes);
-    else return waltz_cpu_detail::quantize_f64(values, n, q, inv, codes);
-}
+using waltz_cpu_detail::quantize;
 
 template <class T>
 void compare(const T* source, uint32_t n, T q, T inv, bool unaligned) {
@@ -77,7 +73,7 @@ void compare(const T* source, uint32_t n, T q, T inv, bool unaligned) {
         std::memcpy(expected.data, source, actual.size);
     }
     const bool want = oracle(reinterpret_cast<T*>(expected.data), n, q, inv, reinterpret_cast<int32_t*>(expected_codes.data));
-    const bool got = invoke(reinterpret_cast<T*>(actual.data), n, q, inv, reinterpret_cast<int32_t*>(actual_codes.data));
+    const bool got = quantize(reinterpret_cast<T*>(actual.data), n, q, inv, reinterpret_cast<int32_t*>(actual_codes.data));
     check(want == got, "domain status equals scalar llrint oracle");
     if (want && got) {
         const bool integers = !std::memcmp(expected_codes.data, actual_codes.data, actual_codes.size);
@@ -169,22 +165,22 @@ void type_suite() {
     compare(source, 23, T(1), T(2), false); // overflow occurs in native multiplication
 
     int32_t codes[23];
-    check(invoke<T>(nullptr, 0, T(0), T(-1), nullptr), "empty input performs no pointer/parameter access");
-    check(!invoke<T>(nullptr, 1, T(1), T(1), codes), "nonempty null input rejects");
-    check(!invoke<T>(source, 1, T(1), T(1), nullptr), "nonempty null codes rejects");
-    check(!invoke<T>(source, 1, T(0), T(1), codes), "zero quantum rejects");
-    check(!invoke<T>(source, 1, T(-1), T(1), codes), "negative quantum rejects");
-    check(!invoke<T>(source, 1, std::numeric_limits<T>::infinity(), T(1), codes), "nonfinite quantum rejects");
-    check(!invoke<T>(source, 1, T(1), T(-1), codes), "negative reciprocal rejects");
-    check(!invoke<T>(source, 1, T(1), std::numeric_limits<T>::quiet_NaN(), codes), "nonfinite reciprocal rejects");
+    check(quantize<T>(nullptr, 0, T(0), T(-1), nullptr), "empty input performs no pointer/parameter access");
+    check(!quantize<T>(nullptr, 1, T(1), T(1), codes), "nonempty null input rejects");
+    check(!quantize<T>(source, 1, T(1), T(1), nullptr), "nonempty null codes rejects");
+    check(!quantize<T>(source, 1, T(0), T(1), codes), "zero quantum rejects");
+    check(!quantize<T>(source, 1, T(-1), T(1), codes), "negative quantum rejects");
+    check(!quantize<T>(source, 1, std::numeric_limits<T>::infinity(), T(1), codes), "nonfinite quantum rejects");
+    check(!quantize<T>(source, 1, T(1), T(-1), codes), "negative reciprocal rejects");
+    check(!quantize<T>(source, 1, T(1), std::numeric_limits<T>::quiet_NaN(), codes), "nonfinite reciprocal rejects");
     std::fesetround(FE_DOWNWARD);
-    check(!invoke<T>(source, 1, T(1), T(1), codes), "non-nearest floating-point environment rejects");
+    check(!quantize<T>(source, 1, T(1), T(1), codes), "non-nearest floating-point environment rejects");
     check(std::fegetround() == FE_DOWNWARD, "rejected call leaves caller rounding unchanged");
     std::fesetround(FE_TONEAREST);
 #if defined(__x86_64__) || defined(__i386__)
     const unsigned csr = _mm_getcsr();
     _mm_setcsr(csr | (1U << 15) | (1U << 6));
-    check(!invoke<T>(source, 1, T(1), T(1), codes), "FTZ/DAZ environment rejects");
+    check(!quantize<T>(source, 1, T(1), T(1), codes), "FTZ/DAZ environment rejects");
     check((_mm_getcsr() & ((1U << 15) | (1U << 6))) == ((1U << 15) | (1U << 6)),
           "rejected call leaves caller FTZ/DAZ unchanged");
     _mm_setcsr(csr);

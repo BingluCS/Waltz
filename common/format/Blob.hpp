@@ -12,6 +12,10 @@ namespace WALTZ {
 #define WALTZ_BLOB_HD
 #endif
 
+// Keep the CPU encoder within the same side-channel limits as CUDA and HIP.
+inline constexpr uint32_t max_pwe_count = 1u << 22;
+inline constexpr uint32_t max_quant_outliers = 1u << 20;
+
 enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 // Little-endian archive header; 8-byte-aligned sections follow:
 // WZP magnitude/sign stream, PWE indices/errors, quantization outlier indices/values.

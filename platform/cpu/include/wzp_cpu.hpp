@@ -18,20 +18,16 @@ namespace waltz_cpu_detail {
 // decode clears unused bits in the final bitmap word. A full packed sign slot
 // is 1024 bytes and is represented by sign code zero, not by an absent slot.
 // n == 0 has an empty archive and permits null pointers.
-// avx2 requests a runtime-checked AVX2 implementation; false always uses the
-// scalar implementation. Both paths produce identical archives and outputs.
 std::size_t wzp_max_bytes(std::uint32_t n);
 std::size_t wzp_encode(const std::uint16_t* mag,
                        const std::uint32_t* sign,
                        std::uint32_t n,
                        std::uint8_t* out,
-                       std::size_t capacity,
-                       bool avx2 = true);
+                       std::size_t capacity);
 void wzp_decode(const std::uint8_t* in,
                 std::size_t bytes,
                 std::uint32_t n,
                 std::uint16_t* mag,
-                std::uint32_t* sign,
-                bool avx2 = true);
+                std::uint32_t* sign);
 
 } // namespace waltz_cpu_detail

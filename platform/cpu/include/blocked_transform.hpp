@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-namespace waltz_cpu_detail::WALTZ_BACKEND::tile {
+namespace waltz_cpu_detail::simd::tile {
 using std::min;
 using waltz_cpu::Shape;
 inline int half(int n) {

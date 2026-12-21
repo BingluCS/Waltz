@@ -28,7 +28,7 @@ void run(waltz_test::Encoder& encoder, unsigned n, unsigned pattern) {
         signs[i>>5]|=neg<<(i&31);
     }
     std::vector<uint8_t> expected(waltz_cpu_detail::wzp_max_bytes(n));
-    const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size(),false);
+    const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size());
     expected.resize(size);
     Device<uint16_t> in(n);
     Device<uint32_t> bits(signs.size());
@@ -54,7 +54,7 @@ int main() {
             n=size;
             for (pattern=0;pattern<5;++pattern) run(encoder,n,pattern);
         }
-        std::puts("40/40 scalar-wire and device-decode fixtures passed");
+        std::puts("40/40 CPU and GPU WZP interoperability cases passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr,"n=%u pattern=%u: %s\n",n,pattern,e.what());

@@ -2,15 +2,9 @@
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if WALTZ_VECTOR
 #include <immintrin.h>
-#define WALTZ_QUANT_X86 1
-#define WALTZ_QUANT_AVX2 __attribute__((target("avx2,fma")))
-#else
-#define WALTZ_QUANT_X86 0
-#define WALTZ_QUANT_AVX2
 #endif
 
 #if defined(__clang__)
@@ -23,35 +17,51 @@ namespace waltz_cpu_detail {
 namespace {
 
 template <class T>
-bool valid_arguments(T* data, std::uint32_t n, T q, T inv, std::int32_t* codes) noexcept {
-    if (!n) return true;
-    return data && codes && q > T(0) && std::isfinite(q) && inv >= T(0) &&
-           std::isfinite(inv) && environment_ok();
-}
-
-template <class T>
 bool scalar(T* data, std::uint32_t begin, std::uint32_t n, T q, T inv,
               std::int32_t* codes) noexcept {
-    for (std::uint32_t i = begin; i < n; ++i) {
-        const T scaled = data[i] * inv;
-        // 2^63 is exact in both native types. The strict comparison excludes
-        // LLONG_MIN as well as positive overflow before integer conversion.
-        if (!std::isfinite(scaled) || !(std::fabs(scaled) < T(0x1p63))) return false;
-        const long long rounded = std::llrint(scaled);
-        const bool negative = rounded < 0;
-        const std::uint64_t magnitude = std::uint64_t(negative ? -rounded : rounded);
-        const std::int32_t clipped = magnitude > std::uint64_t(INT32_MAX)
-                                   ? INT32_MAX : std::int32_t(magnitude);
-        const std::int32_t code = negative ? -clipped : clipped;
-        codes[i] = code;
-        data[i] = code ? T(code) * q : T(0);
-    }
+    for (uint32_t i = begin; i < n; ++i)
+        if (!quantize_one(data[i], q, inv, codes[i])) return false;
     return true;
 }
 
-#if WALTZ_QUANT_X86
-WALTZ_QUANT_AVX2
-bool vector_f32(float* data, std::uint32_t n, float q, float inv, std::int32_t* codes) noexcept {
+#if WALTZ_WIDE
+bool vector_quantize(float *data, std::uint32_t n, float q, float inv, std::int32_t *codes) noexcept {
+    uint32_t i = 0;
+    const __m512 quantum = _mm512_set1_ps(q), reciprocal = _mm512_set1_ps(inv);
+    for (; i < (n & ~15u); i += 16) {
+        const __m512 val = _mm512_loadu_ps(data + i);
+        // For reciprocal step sizes these tiny inputs always round to zero.
+        const __mmask16 keep = _mm512_cmpgt_epi32_mask(_mm512_castps_si512(_mm512_abs_ps(val)),
+                                                 _mm512_castps_si512(_mm512_set1_ps(q * 0.125f)));
+        const __m512 scaled = _mm512_maskz_mul_ps(keep, val, reciprocal);
+        const __m512 mag = _mm512_abs_ps(scaled);
+        if (_mm512_cmp_ps_mask(mag, _mm512_set1_ps(0x1p63f), _CMP_LT_OQ) != 65535) return false;
+        const __mmask16 ok = _mm512_cmp_ps_mask(mag, _mm512_set1_ps(0x1.fffffep30f), _CMP_LE_OQ);
+        __m512i sat = _mm512_set1_epi32(INT32_MAX);
+        sat = _mm512_mask_mov_epi32(sat, _mm512_movepi32_mask(_mm512_castps_si512(scaled)),
+                                    _mm512_set1_epi32(-INT32_MAX));
+        const __m512i c = _mm512_mask_cvtps_epi32(sat, ok, scaled);
+        _mm512_storeu_si512(codes + i, c);
+        _mm512_storeu_ps(data + i, _mm512_mul_ps(_mm512_cvtepi32_ps(c), quantum));
+    }
+    return scalar(data, i, n, q, inv, codes);
+}
+
+bool vector_quantize(double *data, std::uint32_t n, double q, double inv, std::int32_t *codes) noexcept {
+    uint32_t i = 0;
+    for (; i < (n & ~7u); i += 8) {
+        const __m512d u = _mm512_mul_pd(_mm512_loadu_pd(data + i), _mm512_set1_pd(inv));
+        if (_mm512_cmp_pd_mask(_mm512_abs_pd(u), _mm512_set1_pd(0x1p63), _CMP_LT_OQ) != 255) return false;
+        const __m256i c = _mm512_cvtpd_epi32(_mm512_min_pd(_mm512_max_pd(u, _mm512_set1_pd(-double(INT32_MAX))),
+                                                  _mm512_set1_pd(double(INT32_MAX))));
+        _mm256_storeu_si256((__m256i *)(codes + i), c);
+        _mm512_storeu_pd(data + i, _mm512_mul_pd(_mm512_cvtepi32_pd(c), _mm512_set1_pd(q)));
+    }
+    return scalar(data, i, n, q, inv, codes);
+}
+
+#elif WALTZ_VECTOR
+bool vector_quantize(float* data, std::uint32_t n, float q, float inv, std::int32_t* codes) noexcept {
     const __m256 reciprocal = _mm256_set1_ps(inv), quantum = _mm256_set1_ps(q);
     const __m256 sign_clear = _mm256_castsi256_ps(_mm256_set1_epi32(INT32_MAX));
     const __m256 int64_limit = _mm256_set1_ps(0x1p63f);
@@ -82,8 +92,7 @@ bool vector_f32(float* data, std::uint32_t n, float q, float inv, std::int32_t* 
     return scalar(data, i, n, q, inv, codes);
 }
 
-WALTZ_QUANT_AVX2
-bool vector_f64(double* data, std::uint32_t n, double q, double inv, std::int32_t* codes) noexcept {
+bool vector_quantize(double* data, std::uint32_t n, double q, double inv, std::int32_t* codes) noexcept {
     const __m256d reciprocal = _mm256_set1_pd(inv), quantum = _mm256_set1_pd(q);
     const __m256d sign_clear = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_MAX));
     const __m256d int64_limit = _mm256_set1_pd(0x1p63);
@@ -108,22 +117,19 @@ bool vector_f64(double* data, std::uint32_t n, double q, double inv, std::int32_
 #endif
 } // namespace
 
-bool quantize_f32(float* data, std::uint32_t n, float q, float inv, std::int32_t* codes) noexcept {
-    if (!valid_arguments(data, n, q, inv, codes)) return false;
+template<class T>
+bool quantize(T* data, uint32_t n, T q, T inv, int32_t* codes) noexcept {
     if (!n) return true;
-#if WALTZ_QUANT_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_f32(data, n, q, inv, codes);
-#endif
+    if (!data || !codes || !(q > 0) || !std::isfinite(q) || inv < 0 || !std::isfinite(inv) || !environment_ok())
+        return false;
+#if WALTZ_VECTOR
+    return vector_quantize(data, n, q, inv, codes);
+#else
     return scalar(data, 0, n, q, inv, codes);
+#endif
 }
 
-bool quantize_f64(double* data, std::uint32_t n, double q, double inv, std::int32_t* codes) noexcept {
-    if (!valid_arguments(data, n, q, inv, codes)) return false;
-    if (!n) return true;
-#if WALTZ_QUANT_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_f64(data, n, q, inv, codes);
-#endif
-    return scalar(data, 0, n, q, inv, codes);
-}
+template bool quantize(float*, uint32_t, float, float, int32_t*) noexcept;
+template bool quantize(double*, uint32_t, double, double, int32_t*) noexcept;
 
 } // namespace waltz_cpu_detail

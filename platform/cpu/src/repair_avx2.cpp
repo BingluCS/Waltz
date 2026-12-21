@@ -5,13 +5,8 @@
 #include <cstring>
 #include <limits>
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if WALTZ_VECTOR
 #include <immintrin.h>
-#define WALTZ_REPAIR_X86 1
-#define WALTZ_REPAIR_AVX2 __attribute__((target("avx2,fma")))
-#else
-#define WALTZ_REPAIR_X86 0
-#define WALTZ_REPAIR_AVX2
 #endif
 
 #if defined(__clang__)
@@ -61,7 +56,7 @@ bool scalar_finite(const T* values, std::uint32_t begin, std::uint32_t n) noexce
     return true;
 }
 
-#if WALTZ_REPAIR_X86
+#if WALTZ_VECTOR
 struct alignas(32) Mask8 {
     std::int32_t lanes[256][8]{};
     std::uint8_t count[256]{};
@@ -98,19 +93,18 @@ constexpr Mask4 make_mask4() {
 constexpr Mask8 masks8 = make_mask8();
 constexpr Mask4 masks4 = make_mask4();
 
-WALTZ_REPAIR_AVX2 inline bool finite8(__m256 values) noexcept {
+inline bool finite8(__m256 values) noexcept {
     const __m256i exponent = _mm256_set1_epi32(0x7f800000);
     const __m256i bad = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(values), exponent), exponent);
     return !_mm256_movemask_ps(_mm256_castsi256_ps(bad));
 }
-WALTZ_REPAIR_AVX2 inline bool finite4(__m256d values) noexcept {
+inline bool finite4(__m256d values) noexcept {
     const __m256i exponent = _mm256_set1_epi64x(INT64_C(0x7ff0000000000000));
     const __m256i bad = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_castpd_si256(values), exponent), exponent);
     return !_mm256_movemask_pd(_mm256_castsi256_pd(bad));
 }
 
-WALTZ_REPAIR_AVX2
-bool vector_repairs_f32(const float* original, const float* reconstructed, std::uint32_t n,
+bool vector_repairs(const float* original, const float* reconstructed, std::uint32_t n,
                           double bound, std::uint32_t* indices, float* errors,
                           std::uint32_t& count) noexcept {
     const float native_bound = float(bound);
@@ -167,8 +161,7 @@ bool vector_repairs_f32(const float* original, const float* reconstructed, std::
     return scalar_repairs(original, reconstructed, i, n, bound, indices, errors, count);
 }
 
-WALTZ_REPAIR_AVX2
-bool vector_repairs_f64(const double* original, const double* reconstructed, std::uint32_t n,
+bool vector_repairs(const double* original, const double* reconstructed, std::uint32_t n,
                           double bound, std::uint32_t* indices, double* errors,
                           std::uint32_t& count) noexcept {
     const __m256d patch_bound = _mm256_set1_pd(bound);
@@ -215,15 +208,13 @@ bool vector_repairs_f64(const double* original, const double* reconstructed, std
     return scalar_repairs(original, reconstructed, i, n, bound, indices, errors, count);
 }
 
-WALTZ_REPAIR_AVX2
-bool vector_finite_f32(const float* values, std::uint32_t n) noexcept {
+bool vector_finite(const float* values, std::uint32_t n) noexcept {
     const std::uint32_t end = n & ~std::uint32_t(7);
     std::uint32_t i = 0;
     for (; i < end; i += 8) if (!finite8(_mm256_loadu_ps(values + i))) return false;
     return scalar_finite(values, i, n);
 }
-WALTZ_REPAIR_AVX2
-bool vector_finite_f64(const double* values, std::uint32_t n) noexcept {
+bool vector_finite(const double* values, std::uint32_t n) noexcept {
     const std::uint32_t end = n & ~std::uint32_t(3);
     std::uint32_t i = 0;
     for (; i < end; i += 4) if (!finite4(_mm256_loadu_pd(values + i))) return false;
@@ -231,52 +222,37 @@ bool vector_finite_f64(const double* values, std::uint32_t n) noexcept {
 }
 #endif
 
-template <class T>
-bool valid_arguments(const T* original, const T* reconstructed, std::uint32_t n,
-                       double bound, std::uint32_t* indices, T* errors,
-                       std::uint32_t* count) noexcept {
+} // namespace
+
+template<class T>
+bool collect_repairs(const T* original, const T* reconstructed, uint32_t n, double bound,
+                     uint32_t* indices, T* errors, uint32_t* count) noexcept {
     if (!count) return false;
     *count = 0;
     if (!n) return true;
-    return original && reconstructed && indices && errors && bound > 0 &&
-           finite_one(bound) && environment_ok();
+    if (!original || !reconstructed || !indices || !errors || !(bound > 0) ||
+        !finite_one(bound) || !environment_ok()) return false;
+#if WALTZ_VECTOR
+    return vector_repairs(original, reconstructed, n, bound, indices, errors, *count);
+#else
+    return scalar_repairs(original, reconstructed, 0, n, bound, indices, errors, *count);
+#endif
 }
-} // namespace
 
-bool repairs_f32(const float* original, const float* reconstructed, std::uint32_t n,
-                   double bound, std::uint32_t* indices, float* errors,
-                   std::uint32_t* count) noexcept {
-    if (!valid_arguments(original, reconstructed, n, bound, indices, errors, count)) return false;
-    if (!n) return true;
-#if WALTZ_REPAIR_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_repairs_f32(original, reconstructed, n, bound, indices, errors, *count);
-#endif
-    return scalar_repairs(original, reconstructed, 0, n, bound, indices, errors, *count);
-}
-bool repairs_f64(const double* original, const double* reconstructed, std::uint32_t n,
-                   double bound, std::uint32_t* indices, double* errors,
-                   std::uint32_t* count) noexcept {
-    if (!valid_arguments(original, reconstructed, n, bound, indices, errors, count)) return false;
-    if (!n) return true;
-#if WALTZ_REPAIR_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_repairs_f64(original, reconstructed, n, bound, indices, errors, *count);
-#endif
-    return scalar_repairs(original, reconstructed, 0, n, bound, indices, errors, *count);
-}
-bool finite_f32(const float* values, std::uint32_t n) noexcept {
+template<class T>
+bool all_finite(const T* values, uint32_t n) noexcept {
     if (!n) return true;
     if (!values) return false;
-#if WALTZ_REPAIR_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_finite_f32(values, n);
-#endif
+#if WALTZ_VECTOR
+    return vector_finite(values, n);
+#else
     return scalar_finite(values, 0, n);
-}
-bool finite_f64(const double* values, std::uint32_t n) noexcept {
-    if (!n) return true;
-    if (!values) return false;
-#if WALTZ_REPAIR_X86
-    if (waltz_cpu::transform_has_avx2()) return vector_finite_f64(values, n);
 #endif
-    return scalar_finite(values, 0, n);
 }
+
+template bool collect_repairs(const float*, const float*, uint32_t, double, uint32_t*, float*, uint32_t*) noexcept;
+template bool collect_repairs(const double*, const double*, uint32_t, double, uint32_t*, double*, uint32_t*) noexcept;
+template bool all_finite(const float*, uint32_t) noexcept;
+template bool all_finite(const double*, uint32_t) noexcept;
+
 } // namespace waltz_cpu_detail

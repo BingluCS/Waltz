@@ -96,73 +96,67 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
     WaltzConfig config(nx, ny, nz);
     config.type = WALTZ::sample_type<T>();
     config.absErrorBound = absolute_error;
-    config.backend = WALTZ_CPU_SCALAR;
     const std::size_t count = std::size_t(nx) * ny * nz, bytes = count * sizeof(T);
     const std::size_t capacity = Waltz_cpu_compressed_buffer_capacity(&config);
     require(capacity >= 40, "invalid maximum archive capacity");
-    Buffer input(bytes), saved_input(bytes), output(bytes), scalar_output(bytes);
-    Buffer archive(capacity), scalar_archive(capacity);
+    Buffer input(bytes), saved_input(bytes), output(bytes), reference_output(bytes);
+    Buffer archive(capacity), reference_archive(capacity);
     fill(reinterpret_cast<T*>(input.data), config);
     std::memcpy(saved_input.data, input.data, bytes);
-    std::size_t scalar_bytes = 0;
-    const waltz_cpu_backend backends[] = {WALTZ_CPU_SCALAR, WALTZ_CPU_AVX2};
-    for (waltz_cpu_backend backend : backends) {
-        if (backend == WALTZ_CPU_AVX2 && !Waltz_cpu_has_avx2()) continue;
-        config.backend = backend;
-        double compress_seconds = 0, decompress_seconds = 0;
-        std::size_t archive_bytes = 0;
-        Quality result{};
-        for (unsigned run = 0; run <= repeats; ++run) {
-            const auto begin_compress = Clock::now();
-            archive_bytes = Waltz_cpu_compress(&config, input.data, archive.data, capacity);
-            const auto end_compress = Clock::now();
-            api_result(archive_bytes, "compress");
-            require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
-            WALTZ::WaltzBlobHeader header{};
-            std::memcpy(&header, archive.data, sizeof(header));
-            require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
-                    "unexpected transform schedule");
-            const auto begin_decompress = Clock::now();
-            const size_t decompressed = Waltz_cpu_decompress(&config, archive.data,
-                                                          archive_bytes, output.data, bytes);
-            const auto end_decompress = Clock::now();
-            api_result(decompressed, "decompress");
-            if (run) {
-                compress_seconds += std::chrono::duration<double>(end_compress - begin_compress).count();
-                decompress_seconds += std::chrono::duration<double>(end_decompress - begin_decompress).count();
-            }
-            result = quality(reinterpret_cast<const T*>(input.data), reinterpret_cast<const T*>(output.data), count);
-            require(std::memcmp(input.data, saved_input.data, bytes) == 0, "caller input modified");
-            require(input.guards() && saved_input.guards() && output.guards() && archive.guards(), "caller buffer guard corrupted");
-            if (backend == WALTZ_CPU_SCALAR && !run) {
-                scalar_bytes = archive_bytes;
-                std::memcpy(scalar_archive.data, archive.data, archive_bytes);
-                std::memcpy(scalar_output.data, output.data, bytes);
-            } else {
-                require(archive_bytes == scalar_bytes && !std::memcmp(archive.data, scalar_archive.data, scalar_bytes),
-                        "scalar/AVX2 or repeated archive bytes differ");
-                require(!std::memcmp(output.data, scalar_output.data, bytes), "scalar/AVX2 or repeated decode bits differ");
-            }
+    std::size_t reference_bytes = 0;
+    double compress_seconds = 0, decompress_seconds = 0;
+    std::size_t archive_bytes = 0;
+    Quality result{};
+    for (unsigned run = 0; run <= repeats; ++run) {
+        const auto begin_compress = Clock::now();
+        archive_bytes = Waltz_cpu_compress(&config, input.data, archive.data, capacity);
+        const auto end_compress = Clock::now();
+        api_result(archive_bytes, "compress");
+        require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
+        WALTZ::WaltzBlobHeader header{};
+        std::memcpy(&header, archive.data, sizeof(header));
+        require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
+                "unexpected transform schedule");
+        const auto begin_decompress = Clock::now();
+        const size_t decompressed = Waltz_cpu_decompress(&config, archive.data,
+                                                      archive_bytes, output.data, bytes);
+        const auto end_decompress = Clock::now();
+        api_result(decompressed, "decompress");
+        if (run) {
+            compress_seconds += std::chrono::duration<double>(end_compress - begin_compress).count();
+            decompress_seconds += std::chrono::duration<double>(end_decompress - begin_decompress).count();
         }
-        compress_seconds /= repeats;
-        decompress_seconds /= repeats;
-        std::printf("f%zu %ux%ux%u %-6s %-6s bytes=%zu CR=%.3f PSNR_dB=%.3f max_abs=%.9g "
-                    "compress_ms=%.3f decompress_ms=%.3f compress_MiB_s=%.3f decompress_MiB_s=%.3f "
-                    "strict=PASS archive_memcmp=PASS decode_memcmp=PASS\n",
-                    sizeof(T) * 8, nx, ny, nz, dyadic ? "dyadic" : "plane",
-                    backend == WALTZ_CPU_SCALAR ? "scalar" : "avx2", archive_bytes,
-                    double(bytes) / archive_bytes, result.psnr, result.maximum,
-                    compress_seconds * 1000, decompress_seconds * 1000,
-                    double(bytes) / (1048576 * compress_seconds), double(bytes) / (1048576 * decompress_seconds));
+        result = quality(reinterpret_cast<const T*>(input.data), reinterpret_cast<const T*>(output.data), count);
+        require(std::memcmp(input.data, saved_input.data, bytes) == 0, "caller input modified");
+        require(input.guards() && saved_input.guards() && output.guards() && archive.guards(), "caller buffer guard corrupted");
+        if (!run) {
+            reference_bytes = archive_bytes;
+            std::memcpy(reference_archive.data, archive.data, archive_bytes);
+            std::memcpy(reference_output.data, output.data, bytes);
+        } else {
+            require(archive_bytes == reference_bytes && !std::memcmp(archive.data, reference_archive.data, reference_bytes),
+                    "repeated archive bytes differ");
+            require(!std::memcmp(output.data, reference_output.data, bytes), "repeated decode bits differ");
+        }
     }
+    compress_seconds /= repeats;
+    decompress_seconds /= repeats;
+    std::printf("f%zu %ux%ux%u %-6s %-6s bytes=%zu CR=%.3f PSNR_dB=%.3f max_abs=%.9g "
+                "compress_ms=%.3f decompress_ms=%.3f compress_MiB_s=%.3f decompress_MiB_s=%.3f "
+                "strict=PASS archive_memcmp=PASS decode_memcmp=PASS\n",
+                sizeof(T) * 8, nx, ny, nz, dyadic ? "dyadic" : "plane",
+                WALTZ_CPU_ISA_NAME, archive_bytes,
+                double(bytes) / archive_bytes, result.psnr, result.maximum,
+                compress_seconds * 1000, decompress_seconds * 1000,
+                double(bytes) / (1048576 * compress_seconds), double(bytes) / (1048576 * decompress_seconds));
 }
 
 } // namespace
 
 int main(int argc,char** argv) {
     try {
-        std::printf("Waltz CPU full C API synthetic benchmark: absolute_error=%.3g, warmup=1, repeats=%u, AVX2/FMA=%s\n",
-                    absolute_error, repeats, Waltz_cpu_has_avx2() ? "yes" : "no (AVX2 skipped)");
+        std::printf("Waltz CPU full C API synthetic benchmark: absolute_error=%.3g, warmup=1, repeats=%u\n",
+                    absolute_error, repeats);
         if(argc==2&&!std::strcmp(argv[1],"--large")) {
             benchmark<float>(128,128,128,true);
             benchmark<double>(128,128,128,true);

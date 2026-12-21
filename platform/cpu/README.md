@@ -24,15 +24,14 @@ Include [waltz.h](../../include/waltz.h) and link `waltz_cpu` (CMake target
 Use ABS or REL directly. Both calls return bytes written or zero on error.
 Read `Waltz_cpu_last_error()` before the next operation on the calling thread.
 
-The default `backend` value, `WALTZ_CPU_AUTO`, selects AVX-512, AVX2 or scalar
-code at runtime. Use `WALTZ_CPU_SCALAR` or `WALTZ_CPU_AVX2` to force a backend.
-The latter requires AVX2, FMA and BMI2. Temporary memory grows to fit the
-largest field on each calling thread and is freed when the thread exits.
+CPU input must be naturally aligned for its sample type. Use separate input
+and output buffers. Temporary memory grows to fit the largest field on each
+calling thread and is freed when the thread exits.
 
 ## Command line
 
 `waltz_cpu` uses the [same flags](../../README.md#usage) as CUDA and HIP.
-It selects the ISA automatically and overwrites existing output files.
+It overwrites existing output files.
 Use `WALTZ_WARMUP=1` for one warm-up call and `WALTZ_REPORT_CE2E=1`
 for API wall time. Stage timings are GPU-only.
 
@@ -42,23 +41,27 @@ build-cpu/waltz_cpu -f -z plane.waltz -o restored.f32 -2 3600 1800
 build-cpu/waltz_cpu -d -i input.f64 -z field.waltz -3 72 70 25 -M ABS 0.001
 ```
 
-## Runtime dispatch
+## CPU instruction set
 
-On x86-64, CMake builds the vector kernels in separate objects when the
-compiler supports their flags. Keep global compiler flags at the baseline
-ISA for the target machine. The `auto` entry point checks CPUID, OSXSAVE
-and XCR0 before entering vector code.
+CMake selects one implementation for both the library and the CLI. Set
+`-DWALTZ_CPU_ISA=AVX2`, for example, when building for an AVX2 server.
 
-- The AVX2 path uses FMA, BMI/BMI2, LZCNT and POPCNT.
-- The wide path additionally requires AVX-512F, BW, DQ and VL and OS support
-  for saving mask and ZMM registers. It uses paired Morton writes for
-  complete rows. Both vector paths use cache-blocked lifting and the same
-  AVX2/BMI2 lossless encoder and decoder.
-- Other CPUs, including Apple silicon, use scalar code. To build only
-  the scalar codec, pass `-DWALTZ_CPU_SIMD=OFF`.
+| WALTZ_CPU_ISA | Target |
+| --- | --- |
+| `NATIVE` (default) | On x86-64 with GCC or Clang, choose AVX-512, AVX2 or scalar at configure time using the compiler's `-march=native` feature macros. Cross builds and other targets default to scalar. |
+| `SCALAR` | Portable codec without explicit x86 SIMD |
+| `AVX2` | x86-64 with AVX2, FMA, BMI, BMI2, LZCNT and POPCNT |
+| `AVX512` | All AVX2 target features plus AVX-512F, BW, DQ and VL |
 
-For comparisons, set `WALTZ_LIMIT_ISA=avx2` or `WALTZ_LIMIT_ISA=scalar`
-before starting the process. This can only disable faster paths.
+Explicit vector builds require GCC or Clang and an OS with the corresponding
+vector state enabled. There is no runtime fallback. For deployment on multiple
+machines choose a common target or build separate libraries in separate
+build directories. Use a fresh build directory if the build host changes.
+
+Quantization processes eight floats or four doubles per AVX2 vector and
+sixteen floats or eight doubles per AVX-512 vector. Partial vectors use
+the same rounding and saturation as the scalar build.
+
 The optional `-DWALTZ_CPU_OPENMP=ON` enables parallel work on independent
 tiles and groups. Use `OMP_NUM_THREADS` to control the team size.
 Transform order, numerical boundaries and archive order are independent

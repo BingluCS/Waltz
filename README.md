@@ -206,7 +206,8 @@ CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
   -3 512 512 512 -M REL 1e-3
 ```
 
-- `WALTZ_WARMUP=1` runs each requested operation once before the measured call.
+- `WALTZ_WARMUP=N` runs each requested operation N times before the measured call.
+  The default is zero. For example, `WALTZ_WARMUP=10` runs ten warm-ups and one measured call.
 - `WALTZ_REPORT_CE2E=1` prints API wall time for each requested operation.
   Unset this variable to disable reporting.
 - The timers exclude REL range calculation, file I/O, caller buffer

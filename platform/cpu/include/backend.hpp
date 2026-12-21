@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <stdexcept>
 #include <cfenv>
 #if defined(__SSE__)
 #include <xmmintrin.h>
@@ -86,15 +87,17 @@ namespace avx512 {
 template <class T> Backend<T> kernels();
 }
 template <class T> static Backend<T> select_backend(waltz_cpu_backend request) {
+    if (request == WALTZ_CPU_SCALAR) return {};
+    if (request != WALTZ_CPU_AUTO && request != WALTZ_CPU_AVX2)
+        throw std::invalid_argument("Invalid CPU backend");
 #if WALTZ_X86
-    if (request != WALTZ_CPU_SCALAR) {
-        const Isa isa = best_isa();
+    const Isa isa = best_isa();
 #if WALTZ_HAS_WIDE
-        if (request == WALTZ_CPU_AUTO && isa == Isa::Avx512) return avx512::kernels<T>();
+    if (request == WALTZ_CPU_AUTO && isa == Isa::Avx512) return avx512::kernels<T>();
 #endif
-        if (isa != Isa::Scalar) return avx2::kernels<T>();
-    }
+    if (isa != Isa::Scalar) return avx2::kernels<T>();
 #endif
+    if (request == WALTZ_CPU_AVX2) throw std::runtime_error("AVX2/FMA and BMI2 unavailable");
     return {};
 }
 }

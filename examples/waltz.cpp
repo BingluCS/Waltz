@@ -238,12 +238,14 @@ void decompress(const WaltzConfig& cfg, const char* archive, const char* output,
     check(WALTZ_GPU(MemcpyAsync)(d_comp_data, comp_data, size, WALTZ_GPU(MemcpyHostToDevice), stream));
     WALTZ::Waltz_report_enabled = false;
     for (int i = 0; i < warmups; ++i)
-        WALTZ::gpu::decompress(cfg, comp_data, d_comp_data, d_decomp_data, stream);
+        if (!WALTZ::gpu::decompress(cfg, d_comp_data, size, d_decomp_data, stream, comp_data))
+            throw std::runtime_error(WALTZ_API(last_error)());
     WALTZ::Waltz_report_enabled = true;
 
     std::optional<WALTZ::gpu::Timer> timer;
     if (report_time) timer.emplace().start(stream);
-    const size_t bytes = WALTZ::gpu::decompress(cfg, comp_data, d_comp_data, d_decomp_data, stream);
+    const size_t bytes = WALTZ::gpu::decompress(cfg, d_comp_data, size, d_decomp_data, stream, comp_data);
+    if (!bytes) throw std::runtime_error(WALTZ_API(last_error)());
     if (timer) {
         timer->record_stop(stream);
         check(WALTZ_GPU(EventSynchronize)(timer->end));

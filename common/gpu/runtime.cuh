@@ -20,10 +20,10 @@ using Stream = WALTZ_GPU(Stream_t);
 using Event = WALTZ_GPU(Event_t);
 using Error = WALTZ_GPU(Error_t);
 
-// The CLI and the device API both have a validated host copy at this point.
+// The CLI can reuse the host archive it validated before upload.
 template<class T>
-size_t decompress(const WaltzConfig& config, const void* host_archive,
-                  const char* d_comp_data, T* d_decomp_data, Stream stream);
+size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
+                  T* d_decomp_data, Stream stream, const void* host_archive = nullptr);
 
 inline void check(Error status) {
     if (status != WALTZ_GPU(Success))

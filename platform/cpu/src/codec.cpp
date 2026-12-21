@@ -69,21 +69,20 @@ template <class T> void write_real(uint8_t *p, T v) {
         wr64(p, u);
     }
 }
-void check_cpu_config(const WaltzConfig* c) {
-    if (!c) fail("missing CPU configuration");
-    if (c->bytes() > UINT32_MAX) fail("volume exceeds section limits");
-    if (c->backend < WALTZ_CPU_AUTO || c->backend > WALTZ_CPU_AVX2) fail("invalid backend");
-    if (c->backend == WALTZ_CPU_AVX2 && best_isa() == Isa::Scalar)
-        fail("AVX2/FMA and BMI2 backend unavailable");
-}
-
-size_t archive_capacity(uint32_t n, waltz_type type) {
+size_t archive_capacity(const WaltzConfig& c) {
+    if (c.bytes() > UINT32_MAX) fail("volume exceeds section limits");
+    const uint32_t n = uint32_t(c.num);
     size_t z = add(BlobSize, align(wzp_max_bytes(n)));
-    z = add(z, align(mul(n, unsigned(type))));
+    z = add(z, align(c.bytes()));
     for (int i = 0; i < 3; ++i) z = add(z, align(mul(n, 4)));
     return z;
 }
-void disjoint(const void *a, size_t as, const void *b, size_t bs) {
+void check_buffers(const WaltzConfig& c, const void *a, const void *b, size_t bs) {
+    if (!a || !b) fail("missing field or archive buffer");
+    if (!c.num || c.num > UINT32_MAX / unsigned(c.type)) fail("invalid field size");
+    const uint64_t plane = uint64_t(c.dimx) * c.dimy;
+    if (plane > c.num || plane * c.dimz != c.num) fail("field size disagrees with dimensions");
+    const size_t as = c.bytes();
     uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
     if (as > UINTPTR_MAX - x || bs > UINTPTR_MAX - y) fail("pointer range overflow");
     if (x < y + bs && y < x + as) fail("input and output must not overlap");
@@ -206,11 +205,16 @@ double value_range(const T* input, size_t n) {
 }
 
 template <class T>
-size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) {
+size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) try {
+    check_buffers(c, input, out, cap);
+    if (uintptr_t(input) % alignof(T)) fail("unaligned CPU input");
     const uint32_t n = uint32_t(c.num);
-    disjoint(input, size_t(n) * sizeof(T), out, cap);
-    const double bound = c.errorBoundMode == WALTZ_REL
-        ? absolute_bound(c, value_range(input, n)) : c.absErrorBound;
+    const Backend<T> backend = select_backend<T>(c.backend);
+    double bound = c.absErrorBound;
+    if (c.errorBoundMode == WALTZ_REL) {
+        if (!(c.relErrorBound > 0)) fail("REL bound must be positive");
+        bound = absolute_bound(c, value_range(input, n));
+    } else if (c.errorBoundMode != WALTZ_ABS) fail("invalid error bound mode");
     if (bound == 0) {
         static_assert(BlobSize == constant::size);
         if (cap < BlobSize) fail("archive capacity too small");
@@ -228,7 +232,6 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
-    const auto backend = select_backend<T>(c.backend);
     if (backend.forward) {
         backend.forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
     } else {
@@ -334,7 +337,10 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
         wr32(out + qv + size_t(i) * 4, b.qval[i]);
     }
     return end;
+} catch (...) {
+    return save_error();
 }
+
 void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_t *seen) {
     // Canonical archives are strictly increasing. Validate this common case
     // without clearing/touching a volume-sized duplicate-detection bitmap.
@@ -356,16 +362,17 @@ void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_
     }
 }
 template <class T>
-void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
+size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) try {
+    check_buffers(c, out, in, size);
+    const Backend<T> backend = select_backend<T>(c.backend);
     const uint32_t n = uint32_t(c.num);
-    disjoint(in, size, out, size_t(n) * sizeof(T));
     if (size >= BlobSize && constant::tagged(in[0])) {
         if (size != BlobSize) fail("invalid constant archive length");
         const T value = constant::unpack<T>(in, c.dimx, c.dimy, c.dimz);
         // The API permits unaligned byte buffers for decoded output.
         auto *dst = reinterpret_cast<unsigned char *>(out);
         for (uint32_t i = 0; i < n; ++i) std::memcpy(dst + size_t(i) * sizeof(T), &value, sizeof(T));
-        return;
+        return c.bytes();
     }
     if (size < BlobSize || !WaltzBlobHeader::valid_flags(in[0]) || WaltzBlobHeader::width(in[0]) != sizeof(T))
         fail("invalid Waltz archive header");
@@ -389,7 +396,6 @@ void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
         fail("invalid compact correction section");
     Shape s{c.dimx, c.dimy, c.dimz};
     Buffers<T> b = buffers<T>(n, s, bz);
-    const auto backend = select_backend<T>(c.backend);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign, backend.restore != nullptr);
     if (backend.restore) {
         backend.restore(b, s, bz, q);
@@ -435,7 +441,7 @@ void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
     // The direct path proved bounded synthesis and at most one bounded
     // correction per output. Only unproven reconstructions need a scan.
-    if (direct) return;
+    if (direct) return c.bytes();
     if (backend.inverse) {
         bool finite;
         if constexpr (sizeof(T) == 4)
@@ -446,7 +452,10 @@ void decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
     } else
         for (uint32_t i = 0; i < n; ++i)
             if (!std::isfinite(b.data[i])) fail("nonfinite reconstruction");
-    if (out != b.data) std::memcpy(out, b.data, size_t(n) * sizeof(T));
+    if (out != b.data) std::memcpy(out, b.data, c.bytes());
+    return c.bytes();
+} catch (...) {
+    return save_error();
 }
 } // namespace
 
@@ -471,51 +480,39 @@ double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type) try {
 
 size_t Waltz_cpu_archive_size_limit(const WaltzConfig* c) try {
     last_error[0] = 0;
-    check_cpu_config(c);
+    if (!c) fail("missing CPU configuration");
     c->validateShape();
-    return archive_capacity(c->num, c->type);
+    return archive_capacity(*c);
 } catch (...) {
-    save_error();
-    return 0;
+    return save_error();
 }
 
 size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* c) try {
     last_error[0] = 0;
-    check_cpu_config(c);
+    if (!c) fail("missing CPU configuration");
     c->validate();
-    if (c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0) return BlobSize;
-    return archive_capacity(c->num, c->type);
+    const size_t limit = archive_capacity(*c);
+    return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? BlobSize : limit;
 } catch (...) {
-    save_error();
-    return 0;
+    return save_error();
 }
 
-size_t Waltz_cpu_compress(const WaltzConfig* c, const void* input, void* archive, size_t capacity) try {
+size_t Waltz_cpu_compress(const WaltzConfig* c, const void* input, void* archive, size_t capacity) {
     last_error[0] = 0;
-    check_cpu_config(c);
-    c->validate();
-    if (!input || !archive || uintptr_t(input) % unsigned(c->type))
-        fail("expected aligned CPU input and an archive buffer");
+    if (!c) return save_error("missing CPU configuration");
     uint8_t* out = static_cast<uint8_t*>(archive);
     if (c->type == FP32) return compress(*c, static_cast<const float*>(input), out, capacity);
-    return compress(*c, static_cast<const double*>(input), out, capacity);
-} catch (...) {
-    save_error();
-    return 0;
+    if (c->type == FP64) return compress(*c, static_cast<const double*>(input), out, capacity);
+    return save_error("invalid sample type");
 }
 
 size_t Waltz_cpu_decompress(const WaltzConfig* c, const void* archive, size_t bytes,
-                            void* output, size_t output_bytes) try {
+                            void* output, size_t output_bytes) {
     last_error[0] = 0;
-    check_cpu_config(c);
-    c->validateShape();
-    if (!archive || !output) fail("missing CPU decode buffer");
-    if (output_bytes < c->bytes()) fail("output capacity too small");
+    if (!c) return save_error("missing CPU configuration");
+    if (output_bytes < c->bytes()) return save_error("output capacity too small");
     const uint8_t* in = static_cast<const uint8_t*>(archive);
-    if (c->type == FP32) decompress(*c, in, bytes, static_cast<float*>(output));
-    else decompress(*c, in, bytes, static_cast<double*>(output));
-    return c->bytes();
-} catch (...) {
-    save_error();
-    return 0;
+    if (c->type == FP32) return decompress(*c, in, bytes, static_cast<float*>(output));
+    if (c->type == FP64) return decompress(*c, in, bytes, static_cast<double*>(output));
+    return save_error("invalid sample type");
 }

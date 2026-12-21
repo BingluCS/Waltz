@@ -9,14 +9,19 @@
 namespace {
 thread_local char last_error[256];
 
-// Called only from a catch block at the C ABI boundary.
-void save_error() noexcept {
+size_t save_error(const char* message) noexcept {
+    std::snprintf(last_error, sizeof(last_error), "%s", message);
+    return 0;
+}
+
+// Translate the current exception for C callers.
+size_t save_error() noexcept {
     try {
         throw;
     } catch (const std::exception& e) {
-        std::snprintf(last_error, sizeof(last_error), "%s", e.what());
+        return save_error(e.what());
     } catch (...) {
-        std::snprintf(last_error, sizeof(last_error), "Unknown Waltz error");
+        return save_error("Unknown Waltz error");
     }
 }
 

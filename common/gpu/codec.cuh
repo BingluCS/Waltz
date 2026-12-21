@@ -80,6 +80,11 @@ template<class T> struct EncodeJob {
 static size_t archive_capacity(const WaltzConfig& config) {
     const uint64_t num = config.num;
     const uint64_t width = unsigned(config.type);
+    const uint64_t plane = uint64_t(config.dimx) * config.dimy;
+    if (!num || num > UINT32_MAX / 2u || plane > num || plane * config.dimz != num)
+        throw std::invalid_argument("Invalid GPU field size");
+    if (config.ndims == 2 && num * width > UINT32_MAX)
+        throw std::invalid_argument("Waltz 2D field exceeds section capacity");
     constexpr uint64_t safety_bytes = uint64_t{1} << 20U;
     const uint64_t pwe_count = num < max_pwe_count ? num : max_pwe_count;
     const uint64_t qout_count = num < max_quant_outliers ? num : max_quant_outliers;
@@ -108,10 +113,20 @@ static double value_range(const T* input, size_t n, Stream stream) {
 }
 
 template<class T>
-size_t decompress(const WaltzConfig& config, const void* host_archive,
-                  const char* d_comp_data, T* d_decomp_data, Stream stream) {
+size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
+                  T* d_decomp_data, Stream stream, const void* host_archive) try {
     WaltzBlobHeader hdr;
-    std::memcpy(&hdr, host_archive, sizeof(hdr));
+    if (host_archive) {
+        std::memcpy(&hdr, host_archive, sizeof(hdr));
+    } else {
+        if (!d_comp_data || !d_decomp_data || bytes < BlobSize || bytes > archive_capacity(config))
+            return save_error("Invalid GPU decompression buffer");
+        std::vector<unsigned char> host(bytes);
+        check(WALTZ_GPU(MemcpyAsync)(host.data(), d_comp_data, bytes, WALTZ_GPU(MemcpyDeviceToHost), stream));
+        check(WALTZ_GPU(StreamSynchronize)(stream));
+        validate_archive<T>(host.data(), bytes, config.dimx, config.dimy, config.dimz);
+        std::memcpy(&hdr, host.data(), sizeof(hdr));
+    }
     const uint32_t N = config.num;
     dim3 dims(config.dimx, config.dimy, config.dimz);
     if (constant::tagged(hdr.flags)) {
@@ -225,16 +240,23 @@ size_t decompress(const WaltzConfig& config, const void* host_archive,
              idwt_timer.elapsed_ready(), pwe_timer.elapsed_ready()});
     }
     return orig;
+} catch (...) {
+    return save_error();
 }
 
-template size_t decompress<float>(const WaltzConfig&, const void*, const char*, float*, Stream);
-template size_t decompress<double>(const WaltzConfig&, const void*, const char*, double*, Stream);
+template size_t decompress<float>(const WaltzConfig&, const char*, size_t, float*, Stream, const void*);
+template size_t decompress<double>(const WaltzConfig&, const char*, size_t, double*, Stream, const void*);
 
 template<class T>
 static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_comp_data,
-                       size_t capacity, Stream stream) {
-    const double real_error = config.errorBoundMode == WALTZ_REL
-        ? absolute_bound(config, value_range(d_ori_data, config.num, stream)) : config.absErrorBound;
+                       size_t capacity, Stream stream) try {
+    if (!d_ori_data || !d_comp_data) return save_error("Missing GPU compression buffer");
+    const size_t limit = archive_capacity(config);
+    double real_error = config.absErrorBound;
+    if (config.errorBoundMode == WALTZ_REL) {
+        if (!(config.relErrorBound > 0)) return save_error("REL bound must be positive");
+        real_error = absolute_bound(config, value_range(d_ori_data, config.num, stream));
+    } else if (config.errorBoundMode != WALTZ_ABS) return save_error("Invalid error bound mode");
     dim3 data_dims(config.dimx, config.dimy, config.dimz);
     const uint32_t datasize = config.num;
     const double quantity = 1.5 * real_error;
@@ -242,7 +264,7 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     const uintptr_t dst_address=reinterpret_cast<uintptr_t>(d_comp_data);
     if (real_error != 0 && (dst_address & 7U))
         throw std::invalid_argument("Waltz: archive must be 8-byte aligned");
-    const size_t dst_capacity = real_error == 0 ? constant::size : archive_capacity(config);
+    const size_t dst_capacity = real_error == 0 ? constant::size : limit;
     if (capacity < dst_capacity) throw std::invalid_argument("GPU archive capacity too small");
     if (src_address<=dst_address ? dst_address-src_address<config.num*sizeof(T)
                                  : src_address-dst_address<dst_capacity)
@@ -383,12 +405,8 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
          dwt_ms, 0.0, t_mag, t_idwt, double(pack_ms)},
         magc, pwe_count, qout_count, blob_bytes);
     return blob_bytes;
-}
-
-static void check_section_capacity(const WaltzConfig* c) {
-    if (!c) throw std::invalid_argument("Missing GPU configuration");
-    if (c->ndims == 2 && c->bytes() > UINT32_MAX)
-        throw std::invalid_argument("Waltz 2D field exceeds section capacity");
+} catch (...) {
+    return save_error();
 }
 } // namespace gpu
 } // namespace WALTZ
@@ -410,61 +428,42 @@ double WALTZ_GPU_API(value_range)(const void* input, size_t n, waltz_type type, 
 
 size_t WALTZ_GPU_API(archive_size_limit)(const WaltzConfig* c) try {
     last_error[0] = 0;
-    WALTZ::gpu::check_section_capacity(c);
+    if (!c) return save_error("Missing GPU configuration");
     c->validateShape();
     return WALTZ::archive_capacity(*c);
 } catch (...) {
-    save_error();
-    return 0;
+    return save_error();
 }
 
 size_t WALTZ_GPU_API(compressed_buffer_capacity)(const WaltzConfig* c) try {
     last_error[0] = 0;
-    WALTZ::gpu::check_section_capacity(c);
+    if (!c) return save_error("Missing GPU configuration");
     c->validate();
-    if (c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0) return WALTZ::BlobSize;
-    return WALTZ::archive_capacity(*c);
+    const size_t limit = WALTZ::archive_capacity(*c);
+    return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? WALTZ::BlobSize : limit;
 } catch (...) {
-    save_error();
-    return 0;
+    return save_error();
 }
 
 size_t WALTZ_GPU_API(compress)(const WaltzConfig* c, const void* input, void* archive,
-                               size_t capacity, void* stream) try {
+                               size_t capacity, void* stream) {
     last_error[0] = 0;
-    WALTZ::gpu::check_section_capacity(c);
-    c->validate();
-    if (!input || !archive) throw std::invalid_argument("Missing GPU compression buffer");
+    if (!c) return save_error("Missing GPU configuration");
     const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
     char* out = static_cast<char*>(archive);
-    if (c->type == FP32)
-        return WALTZ::gpu::compress(*c, static_cast<const float*>(input), out, capacity, queue);
-    return WALTZ::gpu::compress(*c, static_cast<const double*>(input), out, capacity, queue);
-} catch (...) {
-    save_error();
-    return 0;
+    if (c->type == FP32) return WALTZ::gpu::compress(*c, static_cast<const float*>(input), out, capacity, queue);
+    if (c->type == FP64) return WALTZ::gpu::compress(*c, static_cast<const double*>(input), out, capacity, queue);
+    return save_error("Invalid sample type");
 }
 
 size_t WALTZ_GPU_API(decompress)(const WaltzConfig* c, const void* archive, size_t bytes,
-                                 void* output, size_t output_bytes, void* stream) try {
+                                 void* output, size_t output_bytes, void* stream) {
     last_error[0] = 0;
-    WALTZ::gpu::check_section_capacity(c);
-    c->validateShape();
-    const size_t limit = WALTZ::archive_capacity(*c);
-    if (!archive || !output || bytes < WALTZ::BlobSize || bytes > limit || output_bytes < c->bytes())
-        throw std::invalid_argument("Invalid GPU decompression buffer");
+    if (!c) return save_error("Missing GPU configuration");
+    if (output_bytes < c->bytes()) return save_error("Output capacity too small");
     const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-    std::vector<unsigned char> host(bytes);
-    WALTZ::gpu::check(WALTZ_GPU(MemcpyAsync)(host.data(), archive, bytes, WALTZ_GPU(MemcpyDeviceToHost), queue));
-    WALTZ::gpu::check(WALTZ_GPU(StreamSynchronize)(queue));
     const char* in = static_cast<const char*>(archive);
-    if (c->type == FP32) {
-        WALTZ::validate_archive<float>(host.data(), bytes, c->dimx, c->dimy, c->dimz);
-        return WALTZ::gpu::decompress(*c, host.data(), in, static_cast<float*>(output), queue);
-    }
-    WALTZ::validate_archive<double>(host.data(), bytes, c->dimx, c->dimy, c->dimz);
-    return WALTZ::gpu::decompress(*c, host.data(), in, static_cast<double*>(output), queue);
-} catch (...) {
-    save_error();
-    return 0;
+    if (c->type == FP32) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<float*>(output), queue);
+    if (c->type == FP64) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<double*>(output), queue);
+    return save_error("Invalid sample type");
 }

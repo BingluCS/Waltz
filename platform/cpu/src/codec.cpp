@@ -16,7 +16,6 @@
 #include <stdexcept>
 
 namespace {
-using waltz_cpu::Shape;
 using namespace waltz_cpu_detail;
 using namespace WALTZ;
 [[noreturn]] void fail(const char *message) {
@@ -58,9 +57,9 @@ void check_buffers(const WaltzConfig& c, const void *a, const void *b, size_t bs
     if (x < y + bs && y < x + as) fail("input and output must not overlap");
 }
 // Only the caller prepares the table. OpenMP workers read the same pointer.
-void ranks(uint16_t *rank, Shape d, uint32_t bz) {
+void ranks(uint16_t *rank, const WaltzConfig& c, uint32_t bz) {
     for (unsigned s = 0; s < 8; ++s) {
-        uint32_t nx = s & 1 ? d.nx % 16 : 16, ny = s & 2 ? d.ny % 16 : 16, nz = s & 4 ? d.nz % bz : bz;
+        uint32_t nx = s & 1 ? c.dimx % 16 : 16, ny = s & 2 ? c.dimy % 16 : 16, nz = s & 4 ? c.dimz % bz : bz;
         for (uint32_t z = 0; z < nz; ++z)
             for (uint32_t y = 0; y < ny; ++y)
                 for (uint32_t x = 0; x < nx; ++x)
@@ -68,19 +67,19 @@ void ranks(uint16_t *rank, Shape d, uint32_t bz) {
     }
 }
 
-template <class F> void traverse(const uint16_t *rank, Shape d, uint32_t bz, F fn) {
-    size_t base = 0, plane = size_t(d.nx) * d.ny;
-    for (uint32_t z0 = 0; z0 < d.nz; z0 += bz)
-        for (uint32_t y0 = 0; y0 < d.ny; y0 += 16)
-            for (uint32_t x0 = 0; x0 < d.nx; x0 += 16) {
-                uint32_t nx = std::min(16U, d.nx - x0), ny = std::min(16U, d.ny - y0),
-                         nz = std::min(bz, d.nz - z0);
+template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uint32_t bz, F fn) {
+    size_t base = 0, plane = size_t(c.dimx) * c.dimy;
+    for (uint32_t z0 = 0; z0 < c.dimz; z0 += bz)
+        for (uint32_t y0 = 0; y0 < c.dimy; y0 += 16)
+            for (uint32_t x0 = 0; x0 < c.dimx; x0 += 16) {
+                uint32_t nx = std::min(16U, c.dimx - x0), ny = std::min(16U, c.dimy - y0),
+                         nz = std::min(bz, c.dimz - z0);
                 unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
                 const uint16_t *r = rank + s * 8192;
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
                         for (uint32_t x = 0; x < nx; ++x)
-                            fn((z0 + z) * plane + size_t(y0 + y) * d.nx + x0 + x,
+                            fn((z0 + z) * plane + size_t(y0 + y) * c.dimx + x0 + x,
                                base + r[(z * ny + y) * nx + x]);
                 base += size_t(nx) * ny * nz;
             }
@@ -91,15 +90,15 @@ template <class F> void traverse(const uint16_t *rank, Shape d, uint32_t bz, F f
 struct AlignedBuffer {
     void *data = nullptr;
     size_t capacity = 0;
-    Shape shape{};
-    uint32_t bz = 0;
+    uint32_t dimx = 0, dimy = 0, dimz = 0, bz = 0;
     ~AlignedBuffer() { std::free(data); }
 };
 thread_local AlignedBuffer storage;
 
-template <class T> Buffers<T> buffers(uint32_t n, Shape d, uint32_t bz) {
+template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
+    const uint32_t n = uint32_t(c.num);
     size_t sizes[] = {mul(n, sizeof(T)),
-                      mul(waltz_cpu::workspace_elements(d), sizeof(T)),
+                      mul(waltz_cpu::workspace_elements(c), sizeof(T)),
                       mul(n, sizeof(T)),
                       mul(n, 2),
                       mul((size_t(n) + 31) / 32, 4),
@@ -119,10 +118,11 @@ template <class T> Buffers<T> buffers(uint32_t n, Shape d, uint32_t bz) {
         storage.bz = 0;
     }
     uint16_t *rank = static_cast<uint16_t *>(storage.data);
-    const Shape prev = storage.shape;
-    if (storage.bz != bz || prev.nx != d.nx || prev.ny != d.ny || prev.nz != d.nz) {
-        ranks(rank, d, bz);
-        storage.shape = d;
+    if (storage.bz != bz || storage.dimx != c.dimx || storage.dimy != c.dimy || storage.dimz != c.dimz) {
+        ranks(rank, c, bz);
+        storage.dimx = c.dimx;
+        storage.dimy = c.dimy;
+        storage.dimz = c.dimz;
         storage.bz = bz;
     }
     uint8_t *p = static_cast<uint8_t *>(storage.data) + rank_bytes;
@@ -215,21 +215,23 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
             bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
         if (bad) fail("nonfinite input is unsupported");
     }
-    Shape s{c.dimx, c.dimy, c.dimz};
-    const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
-    Buffers<T> b = buffers<T>(n, s, bz);
+    const uint8_t lx = wavelet_levels(std::min(c.dimx, c.dimy));
+    const uint8_t lz = wavelet_levels(c.dimz);
+    const bool dyadic = lx == lz;
+    const uint32_t bz = morton_depth(c, dyadic, lz);
+    Buffers<T> b = buffers<T>(c, bz);
     const double quantum = 1.5 * bound;
     T q = T(quantum), inv = T(1.0 / quantum);
     if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
         fail("quantum not representable in native type");
     uint32_t nq = 0, np = 0;
 #ifdef __AVX2__
-    simd::forward(b, s, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
+    simd::forward(b, c, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
 #else
     std::memcpy(b.data, input, size_t(n) * sizeof(T));
-    waltz_cpu::transform<T, false>(b.data, b.scratch, s, lx, lz, dyadic);
+    waltz_cpu::transform<T, false>(b.data, b.scratch, c, lx, lz, dyadic);
     std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-    traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
+    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
         int32_t code;
         if (!quantize_one(b.data[at], q, inv, code)) fail("coefficient exceeds quantization range");
         const uint32_t mag = uint32_t(std::abs(code));
@@ -264,7 +266,7 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
             }
     }
 #ifndef __AVX2__
-    waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
+    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
     const T threshold = T(bound);
     for (uint32_t i = 0; i < n; ++i) {
         const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
@@ -354,7 +356,10 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     if (size < BlobSize || !WaltzBlobHeader::valid_flags(in[0]) || WaltzBlobHeader::width(in[0]) != sizeof(T))
         fail("invalid Waltz archive header");
     const bool compact = WaltzBlobHeader::repair_of(in[0]) == PweEncoding::Packed;
-    const auto [lx, lz, dyadic, bz] = transform_layout(c.dimx, c.dimy, c.dimz);
+    const uint8_t lx = wavelet_levels(std::min(c.dimx, c.dimy));
+    const uint8_t lz = wavelet_levels(c.dimz);
+    const bool dyadic = lx == lz;
+    const uint32_t bz = morton_depth(c, dyadic, lz);
     if (lx != in[1] || lz != in[2] || dyadic != bool(in[0] & 1) || bz != in[3])
         fail("archive metadata does not match the shape");
     const double quantum = pw::real<double>(pw::get(in + BlobQuantum, sizeof(double)));
@@ -371,13 +376,12 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     if (compact && (!np || pb < 8 + size_t(pw::groups(np)) * 4 ||
                     align(pb) >= align(mul(np, 4)) + align(mul(np, sizeof(T)))))
         fail("invalid compact correction section");
-    Shape s{c.dimx, c.dimy, c.dimz};
-    Buffers<T> b = buffers<T>(n, s, bz);
+    Buffers<T> b = buffers<T>(c, bz);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign);
 #ifdef __AVX2__
-    simd::restore(b, s, bz, q);
+    simd::restore(b, c, bz, q);
 #else
-    traverse(b.rank, s, bz, [&](size_t at, size_t packed) {
+    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
         const T value = T(b.mag[packed]) * q;
         b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
     });
@@ -410,10 +414,10 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     bool direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
     for (uint32_t i = 0; direct && i < np; i++) direct = std::fabs(b.errors[i]) <= largest / 2;
     T *dst = direct ? out : (!dyadic && lz && lx ? b.data : b.scratch);
-    simd::inverse(b, s, lx, lz, dyadic, dst);
+    simd::inverse(b, c, lx, lz, dyadic, dst);
     b.data = dst;
 #else
-    waltz_cpu::transform<T, true>(b.data, b.scratch, s, lx, lz, dyadic);
+    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
 #endif
     for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
 #ifdef __AVX2__

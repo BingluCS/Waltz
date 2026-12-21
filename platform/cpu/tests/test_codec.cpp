@@ -353,12 +353,11 @@ void constant_fields() {
 template <typename T>
 void type_suite() {
     constant_fields<T>();
-    struct Shape { uint32_t x, y, z; };
-    const Shape shapes[] = {{1, 1, 1}, {2, 3, 5}, {8, 8, 8}, {16, 16, 16}, {17, 19, 23},
+    const uint32_t dims[][3] = {{1, 1, 1}, {2, 3, 5}, {8, 8, 8}, {16, 16, 16}, {17, 19, 23},
                             {48, 32, 9}, {9, 11, 65}, {1, 17, 33}, {33, 31, 17}, {64, 64, 64}};
-    for (const auto& s : shapes)
+    for (const auto& [nx, ny, nz] : dims)
         for (unsigned pattern = 0; pattern < 5; ++pattern)
-            roundtrip<T>(s.x, s.y, s.z, pattern, 0.001);
+            roundtrip<T>(nx, ny, nz, pattern, 0.001);
     roundtrip<T>(3, 5, 1, 0, 0.001);
     roundtrip<T>(63, 65, 1, 2, 0.001);
     roundtrip<T>(129, 97, 1, 3, 0.001);

@@ -7,7 +7,6 @@
 #include "blocked_transform.hpp"
 
 namespace waltz_cpu_detail::simd {
-using waltz_cpu::Shape;
 [[noreturn]] static void fail(const char *s) {
     throw std::runtime_error(s);
 }
@@ -15,10 +14,10 @@ using U = uint32_t;
 using H = uint16_t;
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
-template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
-
-    size_t plane = size_t(s.nx) * s.ny;
-    U bx = (s.nx + 15) / 16, by = (s.ny + 15) / 16, bricks = bx * by * ((s.nz + bz - 1) / bz);
+template <class T> U pack_q(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T inv) {
+    const U n = U(cfg.num);
+    size_t plane = size_t(cfg.dimx) * cfg.dimy;
+    U bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
     auto live = tile::activity.nz.data();
 
     int bad = 0;
@@ -33,16 +32,16 @@ template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
 #pragma omp for schedule(static)
         for (U row = 0; row < bricks / bx; row++) {
             U y0 = row % by * 16, z0 = row / by * bz;
-            U h = std::min(16U, s.ny - y0), dep = std::min(bz, s.nz - z0);
+            U h = std::min(16U, cfg.dimy - y0), dep = std::min(bz, cfg.dimz - z0);
             for (U z = 0; z < dep; z++) {
-                size_t a = plane * (z0 + z) + size_t(s.nx) * y0;
-                U len = s.nx * h;
+                size_t a = plane * (z0 + z) + size_t(cfg.dimx) * y0;
+                U len = cfg.dimx * h;
                 bad |= !quantize(b.data + a, len, q, inv, codes + a);
             }
             if (bad) continue; // The quantizer may have stopped before filling codes.
-            for (U x0 = 0; x0 < s.nx; x0 += 16) {
-                U dx = std::min(16U, s.nx - x0), dy = std::min(16U, s.ny - y0), dz = std::min(bz, s.nz - z0);
-                size_t base = plane * z0 + size_t(y0) * s.nx * dz + size_t(x0) * dy * dz;
+            for (U x0 = 0; x0 < cfg.dimx; x0 += 16) {
+                U dx = std::min(16U, cfg.dimx - x0), dy = std::min(16U, cfg.dimy - y0), dz = std::min(bz, cfg.dimz - z0);
+                size_t base = plane * z0 + size_t(y0) * cfg.dimx * dz + size_t(x0) * dy * dz;
                 U slot = (dx != 16) + 2 * (dy != 16) + 4 * (dz != bz), len = dx * dy * dz, shift = base & 31;
                 const H *ranks = b.rank + 8192 * slot;
                 H *dst = b.mag + base;
@@ -52,12 +51,12 @@ template <class T> U pack_q(Buffers<T> b, U n, Shape s, U bz, T q, T inv) {
                 memset(sign, 0, 4 * ((len + shift + 31) / 32));
                 for (U z = 0; z < dz; z++)
                     for (U y = 0; y < dy; y++) {
-                        size_t at = plane * (z + z0) + size_t(y + y0) * s.nx + x0;
+                        size_t at = plane * (z + z0) + size_t(y + y0) * cfg.dimx + x0;
                         auto r = ranks + (z * dy + y) * dx;
                         int32_t *v = codes + at;
 #ifdef __AVX512F__
                         if (dx == 16 && !(y & 1) && y + 1 < dy) {
-                            auto a0 = _mm512_loadu_si512(v), a1 = _mm512_loadu_si512(v + s.nx);
+                            auto a0 = _mm512_loadu_si512(v), a1 = _mm512_loadu_si512(v + cfg.dimx);
                             auto mask =
                                 _mm512_test_epi32_mask(_mm512_or_si512(a0, a1), _mm512_or_si512(a0, a1));
                             if (!mask) {
@@ -182,21 +181,21 @@ template <class T> struct Repair {
     }
 };
 template <class T>
-void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
+void inverse_reorder(const uint16_t *ranks, const WaltzConfig& cfg, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
                      T *output, T q) {
-    size_t plane = size_t(d.nx) * d.ny;
-    uint32_t bx = (d.nx + 15) / 16, by = (d.ny + 15) / 16, bricks = bx * by * ((d.nz + bz - 1) / bz);
+    size_t plane = size_t(cfg.dimx) * cfg.dimy;
+    uint32_t bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
     auto live = tile::activity.nz.data();
 #pragma omp parallel for schedule(static)
     for (uint32_t k = 0; k < bricks; k++) {
         uint32_t x0 = k % bx * 16, y0 = k / bx % by * 16, z0 = k / (bx * by) * bz;
-        uint32_t dy = std::min(16U, d.ny - y0), dz = std::min(bz, d.nz - z0);
-        size_t base = plane * z0 + size_t(y0) * d.nx * dz + size_t(x0) * dy * dz;
-        const uint32_t nx = std::min(16U, d.nx - x0), ny = std::min(16U, d.ny - y0),
-                       nz = std::min(bz, d.nz - z0);
+        uint32_t dy = std::min(16U, cfg.dimy - y0), dz = std::min(bz, cfg.dimz - z0);
+        size_t base = plane * z0 + size_t(y0) * cfg.dimx * dz + size_t(x0) * dy * dz;
+        const uint32_t nx = std::min(16U, cfg.dimx - x0), ny = std::min(16U, cfg.dimy - y0),
+                       nz = std::min(bz, cfg.dimz - z0);
         const unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
         const uint16_t *r = ranks + s * 8192;
-        T *tile = output + size_t(z0) * plane + size_t(y0) * d.nx + x0;
+        T *tile = output + size_t(z0) * plane + size_t(y0) * cfg.dimx + x0;
         live[k] = 1;
         bool done = false;
         {
@@ -209,7 +208,7 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
                     live[k] = 0;
                     for (uint32_t z = 0; z < nz; z++)
                         for (uint32_t y = 0; y < ny; y++)
-                            memset(tile + plane * z + d.nx * y, 0, 16 * sizeof(T));
+                            memset(tile + plane * z + cfg.dimx * y, 0, 16 * sizeof(T));
                     continue;
                 }
                 // For a power-of-two X extent inside a brick, every even/odd
@@ -232,7 +231,7 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
                                 auto u = _mm512_cvtepu16_epi32(h ? _mm512_extracti64x4_epi64(val, 1)
                                                                  : _mm512_castsi512_si256(val));
                                 auto c = _mm512_mask_sub_epi32(u, neg >> (16 * h), _mm512_setzero_si512(), u);
-                                T *p = tile + plane * z + d.nx * (y + h);
+                                T *p = tile + plane * z + cfg.dimx * (y + h);
                                 if constexpr (sizeof(T) == 4)
                                     _mm512_storeu_ps(p,
                                                      _mm512_mul_ps(_mm512_cvtepi32_ps(c), _mm512_set1_ps(q)));
@@ -258,12 +257,12 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
                     live[k] = 0;
                     for (uint32_t z = 0; z < nz; z++)
                         for (uint32_t y = 0; y < ny; y++)
-                            memset(tile + plane * z + d.nx * y, 0, 16 * sizeof(T));
+                            memset(tile + plane * z + cfg.dimx * y, 0, 16 * sizeof(T));
                     continue;
                 }
 #endif
             }
-            done = morton_decode(r, mag + base, sign, base, tile, d.nx, plane, nx, ny, nz, q);
+            done = morton_decode(r, mag + base, sign, base, tile, cfg.dimx, plane, nx, ny, nz, q);
         }
         if (!done)
             for (uint32_t z = 0; z < nz; ++z)
@@ -271,37 +270,37 @@ void inverse_reorder(const uint16_t *ranks, Shape d, uint32_t bz, const uint16_t
                     for (uint32_t x = 0; x < nx; ++x) {
                         const size_t packed = base + r[(z * ny + y) * nx + x];
                         T v = T(mag[packed]) * q;
-                        tile[size_t(z) * plane + size_t(y) * d.nx + x] =
+                        tile[size_t(z) * plane + size_t(y) * cfg.dimx + x] =
                             (sign[packed / 32] >> (packed % 32) & 1U) ? -v : v;
                     }
     }
 }
 
 template <class T>
-void forward(Buffers<T> b, Shape s, U bz, int lx, int lz, bool dyadic, const T *input,
+void forward(Buffers<T> b, const WaltzConfig& cfg, U bz, int lx, int lz, bool dyadic, const T *input,
              T q, T inv, double bound, U &nq, U &np) {
-    U n = s.nx * s.ny * s.nz;
+    const U n = U(cfg.num);
     // Repair values are collected only after both transforms finish.
-    tile::run<T, false>(input, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
-    tile::activity.init(s, bz);
-    nq = pack_q(b, n, s, bz, q, inv);
+    tile::run<T, false>(input, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
+    tile::activity.init(cfg, bz);
+    nq = pack_q(b, cfg, bz, q, inv);
     T *target = (!dyadic && lz && lx) ? b.data : b.scratch;
-    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, target, b.errors);
+    tile::run<T, true>(b.data, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, target, b.errors);
     constexpr U chunk = 65536;
     Repair<T> r(input, target, bound, b, n, chunk);
 #pragma omp parallel for schedule(static)
     for (size_t j = 0; j < r.counts.size(); j++) r.collect(j * chunk, std::min<U>(chunk, n - j * chunk), j);
     np = r.merge(chunk);
 }
-template <class T> void restore(Buffers<T> b, Shape s, U bz, T q) {
-    tile::activity.init(s, bz);
-    inverse_reorder(b.rank, s, bz, b.mag, b.sign, b.data, q);
+template <class T> void restore(Buffers<T> b, const WaltzConfig& cfg, U bz, T q) {
+    tile::activity.init(cfg, bz);
+    inverse_reorder(b.rank, cfg, bz, b.mag, b.sign, b.data, q);
 }
-template <class T> void inverse(Buffers<T> b, Shape s, int lx, int lz, bool dyadic, T *out) {
+template <class T> void inverse(Buffers<T> b, const WaltzConfig& cfg, int lx, int lz, bool dyadic, T *out) {
     // During decompression the two consecutive n * sizeof(uint32_t)
     // outlier slots in the aligned slab are unused, even for FP64.
     auto *bands = reinterpret_cast<T *>(b.qidx);
-    tile::run<T, true>(b.data, b.data, b.scratch, s, lx, lz, dyadic, tile::NoHook{}, out, bands);
+    tile::run<T, true>(b.data, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, out, bands);
 }
 
 template <class T> bool all_equal(const T *input, size_t n, T value) {
@@ -348,17 +347,17 @@ template <class T> size_t extrema(const T *input, size_t n, T &lo, T &hi) {
     return end;
 }
 
-template void forward<float>(Buffers<float>, Shape, U, int, int, bool, const float *,
+template void forward<float>(Buffers<float>, const WaltzConfig&, U, int, int, bool, const float *,
                             float, float, double, U &, U &);
-template void restore<float>(Buffers<float>, Shape, U, float);
-template void inverse<float>(Buffers<float>, Shape, int, int, bool, float *);
+template void restore<float>(Buffers<float>, const WaltzConfig&, U, float);
+template void inverse<float>(Buffers<float>, const WaltzConfig&, int, int, bool, float *);
 template bool all_equal<float>(const float *, size_t, float);
 template size_t extrema<float>(const float *, size_t, float &, float &);
 
-template void forward<double>(Buffers<double>, Shape, U, int, int, bool, const double *,
+template void forward<double>(Buffers<double>, const WaltzConfig&, U, int, int, bool, const double *,
                             double, double, double, U &, U &);
-template void restore<double>(Buffers<double>, Shape, U, double);
-template void inverse<double>(Buffers<double>, Shape, int, int, bool, double *);
+template void restore<double>(Buffers<double>, const WaltzConfig&, U, double);
+template void inverse<double>(Buffers<double>, const WaltzConfig&, int, int, bool, double *);
 template bool all_equal<double>(const double *, size_t, double);
 template size_t extrema<double>(const double *, size_t, double &, double &);
 } // namespace waltz_cpu_detail::simd

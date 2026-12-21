@@ -47,12 +47,6 @@ enum Axis { X, Y, Z };
 
 std::uint32_t half(std::uint32_t n) { return n / 2 + n % 2; }
 
-Shape shrink(Shape n, bool xy, bool z) {
-    if (xy) { n.nx = half(n.nx); n.ny = half(n.ny); }
-    if (z) n.nz = half(n.nz);
-    return n;
-}
-
 std::uint32_t reflect(std::int64_t p, std::uint32_t n) {
     if (n <= 1) return 0;
     const std::int64_t period = 2 * std::int64_t(n) - 2;
@@ -81,26 +75,15 @@ std::uint32_t simd_address(std::int64_t p,std::uint32_t n) {
     else return r;
 }
 
-std::uint32_t length(Shape n, Axis axis) {
-    return axis == X ? n.nx : axis == Y ? n.ny : n.nz;
+std::size_t line_stride(const WaltzConfig& full, Axis axis) {
+    return axis == X ? 1 : axis == Y ? full.dimx : std::size_t(full.dimx) * full.dimy;
 }
 
-std::size_t line_count(Shape n, Axis axis) {
-    return axis == X ? std::size_t(n.ny) * n.nz
-         : axis == Y ? std::size_t(n.nx) * n.nz
-                     : std::size_t(n.nx) * n.ny;
-}
-
-std::size_t line_stride(Shape full, Axis axis) {
-    return axis == X ? 1 : axis == Y ? full.nx : std::size_t(full.nx) * full.ny;
-}
-
-std::size_t line_offset(Shape full, Shape active, Axis axis, std::size_t line) {
-    if (axis == X)
-        return (line / active.ny * full.ny + line % active.ny) * full.nx;
-    if (axis == Y)
-        return line / active.nx * std::size_t(full.nx) * full.ny + line % active.nx;
-    return line / active.nx * full.nx + line % active.nx;
+std::size_t line_offset(const WaltzConfig& full, unsigned row, Axis axis, std::size_t line) {
+    const std::size_t outer = line / row, inner = line % row;
+    if (axis == X) return (outer * full.dimy + inner) * full.dimx;
+    if (axis == Y) return outer * full.dimx * full.dimy + inner;
+    return outer * full.dimx + inner;
 }
 
 // These restricted loop bounds intentionally match the *local halo* lifting
@@ -143,12 +126,12 @@ void halo(T* e, T* o, int pairs, bool folded_endpoints) {
 }
 
 template<class T, bool Inverse>
-void axis_scalar(T* data, T* scratch, Shape full, Shape active, Axis axis, int tile) {
-    const std::uint32_t n = length(active, axis);
-    const std::size_t count = line_count(active, axis), stride = line_stride(full, axis);
+void axis_scalar(T* data, T* scratch, const WaltzConfig& full, unsigned n, unsigned row,
+                 std::size_t count, Axis axis, int tile) {
+    const std::size_t stride = line_stride(full, axis);
     const int pairs = tile / 2 + 4;
     for (std::size_t line = 0; line < count; ++line) {
-        T* const destination = data + line_offset(full, active, axis, line);
+        T* const destination = data + line_offset(full, row, axis, line);
         for (std::uint32_t p = 0; p < n; ++p) scratch[p] = destination[std::size_t(p) * stride];
         for (std::uint64_t start = 0; start < n; start += unsigned(tile)) {
             T e[32], o[32];
@@ -228,13 +211,12 @@ inline void scatter_x(const typename Simd<T>::V* e,const typename Simd<T>::V* o,
 }
 
 template<class T, bool Inverse,Axis axis,int tile>
-void axis_simd(T* data, T* scratch, Shape full, Shape active) {
+void axis_simd(T* data, T* scratch, const WaltzConfig& full, unsigned n, unsigned row, std::size_t count) {
     using S = Simd<T>;
     using V = typename S::V;
     using C = Constants<T>;
     constexpr unsigned width = S::width;
-    const std::uint32_t n = length(active, axis);
-    const std::size_t count = line_count(active, axis), stride = line_stride(full, axis);
+    const std::size_t stride = line_stride(full, axis);
     constexpr int pairs = tile / 2 + 4;
     const V a = S::set(Inverse ? -C::a : C::a), b = S::set(Inverse ? -C::b : C::b);
     const V g = S::set(Inverse ? -C::g : C::g), d = S::set(Inverse ? -C::d : C::d);
@@ -243,8 +225,8 @@ void axis_simd(T* data, T* scratch, Shape full, Shape active) {
     for (; count-line >= width; line += width) {
         T* destination[width];
         for (unsigned lane = 0; lane < width; ++lane)
-            destination[lane] = data + line_offset(full, active, axis, line+lane);
-        const bool contiguous=axis!=X && line%active.nx+width<=active.nx;
+            destination[lane] = data + line_offset(full, row, axis, line+lane);
+        const bool contiguous = axis != X && line % row + width <= row;
         // Staging a complete group makes all halo reads immutable and all SIMD
         // loads contiguous. At most width*n <= full volume elements are used.
         if(contiguous) {
@@ -333,7 +315,7 @@ void axis_simd(T* data, T* scratch, Shape full, Shape active) {
     }
     // The last incomplete group uses exactly the same scalar arithmetic.
     for (;line<count;++line) {
-        T* const destination=data+line_offset(full,active,axis,line);
+        T* const destination=data+line_offset(full, row, axis, line);
         for (std::uint32_t p=0;p<n;++p) scratch[p]=destination[std::size_t(p)*stride];
         for (std::uint64_t start=0;start<n;start+=unsigned(tile)) {
             T e[32],o[32];
@@ -354,90 +336,73 @@ void axis_simd(T* data, T* scratch, Shape full, Shape active) {
 #endif
 
 template<class T, bool Inverse, bool Vector>
-void axis_transform(T* data,T* scratch,Shape full,Shape active,Axis axis,int tile) {
+void axis_transform(T* data, T* scratch, const WaltzConfig& full, unsigned xy_level,
+                    unsigned z_level, Axis axis, int tile) {
+    const unsigned nx = level_size(full.dimx, xy_level);
+    const unsigned ny = level_size(full.dimy, xy_level);
+    const unsigned nz = level_size(full.dimz, z_level);
+    const unsigned n = axis == X ? nx : axis == Y ? ny : nz;
+    // Enumerate lines over the two axes perpendicular to the transform.
+    const unsigned row = axis == X ? ny : nx;
+    const std::size_t count = std::size_t(row) * (axis == Z ? ny : nz);
 #ifdef __AVX2__
-    if constexpr(Vector) {
-        if(axis==X)axis_simd<T,Inverse,X,56>(data,scratch,full,active);
-        else if(axis==Y)axis_simd<T,Inverse,Y,8>(data,scratch,full,active);
-        else if(tile==16)axis_simd<T,Inverse,Z,16>(data,scratch,full,active);
-        else if(tile==8)axis_simd<T,Inverse,Z,8>(data,scratch,full,active);
-        else axis_simd<T,Inverse,Z,4>(data,scratch,full,active);
+    if constexpr (Vector) {
+        if (axis == X) axis_simd<T,Inverse,X,56>(data, scratch, full, n, row, count);
+        else if (axis == Y) axis_simd<T,Inverse,Y,8>(data, scratch, full, n, row, count);
+        else if (tile == 16) axis_simd<T,Inverse,Z,16>(data, scratch, full, n, row, count);
+        else if (tile == 8) axis_simd<T,Inverse,Z,8>(data, scratch, full, n, row, count);
+        else axis_simd<T,Inverse,Z,4>(data, scratch, full, n, row, count);
         return;
     }
 #endif
-    axis_scalar<T,Inverse>(data,scratch,full,active,axis,tile);
-}
-
-template<class T>
-void validate(T* data,T* scratch,Shape shape,unsigned lxy,unsigned lz,bool dyadic) {
-    (void)workspace_elements(shape);
-    if(!data || !scratch || data==scratch)throw std::invalid_argument("Waltz CPU: nonoverlapping data and scratch are required");
-    if(lxy>5 || lz>5 || (dyadic && lxy!=lz))throw std::invalid_argument("Waltz CPU: invalid transform levels");
+    axis_scalar<T,Inverse>(data, scratch, full, n, row, count, axis, tile);
 }
 
 } // namespace
 
 template<class T, bool Inverse, bool Vector>
-void transform(T* data,T* scratch,Shape full,unsigned lxy,unsigned lz,bool dyadic) {
-    validate(data,scratch,full,lxy,lz,dyadic);
-    constexpr int ztile=sizeof(T)==4?16:8;
-    if(dyadic) {
-        Shape sizes[5],active=full;
-        for(unsigned l=0;l<lxy;++l) { sizes[l]=active;active=shrink(active,true,true); }
-        for(unsigned step=0;step<lxy;++step) {
-            const unsigned level=Inverse?lxy-1-step:step;
-            active=sizes[level];
-            if constexpr(Inverse) {
-                // Reproduce the native GPU Z tile's endpoint arithmetic.
-                axis_transform<T,true,Vector>(data,scratch,full,active,Z,ztile);
-                axis_transform<T,true,Vector>(data,scratch,full,active,X,56);
-                axis_transform<T,true,Vector>(data,scratch,full,active,Y,8);
-            } else {
-                axis_transform<T,false,Vector>(data,scratch,full,active,Y,8);
-                axis_transform<T,false,Vector>(data,scratch,full,active,X,56);
-                constexpr int forward_ztile=sizeof(T)==4?8:4;
-                axis_transform<T,false,Vector>(data,scratch,full,active,Z,forward_ztile);
-            }
-        }
-        return;
-    }
-    const auto xy_levels=[&]() {
-        Shape sizes[5],active=full;
-        for(unsigned l=0;l<lxy;++l) { sizes[l]=active;active=shrink(active,true,false); }
-        for(unsigned step=0;step<lxy;++step) {
-            active=sizes[Inverse?lxy-1-step:step];
-            if constexpr(Inverse) {
-                axis_transform<T,true,Vector>(data,scratch,full,active,X,56);
-                axis_transform<T,true,Vector>(data,scratch,full,active,Y,8);
-            } else {
-                axis_transform<T,false,Vector>(data,scratch,full,active,Y,8);
-                axis_transform<T,false,Vector>(data,scratch,full,active,X,56);
-            }
+void transform(T* data, T* scratch, const WaltzConfig& full, unsigned lxy, unsigned lz, bool dyadic) {
+    (void)workspace_elements(full);
+    if (!data || !scratch || data == scratch)
+        throw std::invalid_argument("Waltz CPU: nonoverlapping data and scratch are required");
+    if (lxy > 5 || lz > 5 || (dyadic && lxy != lz))
+        throw std::invalid_argument("Waltz CPU: invalid transform levels");
+
+    constexpr int ztile = sizeof(T) == 4 ? 16 : 8;
+    const auto plane_z = [&]() {
+        if (dyadic || full.dimz == 1) return;
+        for (unsigned step = 0; step < lz; ++step) {
+            const unsigned level = Inverse ? lz - 1 - step : step;
+            axis_transform<T,Inverse,Vector>(data, scratch, full, 0, level, Z, ztile);
         }
     };
-    if (full.nz == 1) {
-        xy_levels();
-        return;
+
+    if constexpr (!Inverse) plane_z();
+    for (unsigned step = 0; step < lxy; ++step) {
+        const unsigned xy = Inverse ? lxy - 1 - step : step;
+        const unsigned z = dyadic ? xy : 0;
+        if constexpr (Inverse) {
+            if (dyadic) axis_transform<T,true,Vector>(data, scratch, full, xy, z, Z, ztile);
+            axis_transform<T,true,Vector>(data, scratch, full, xy, z, X, 56);
+            axis_transform<T,true,Vector>(data, scratch, full, xy, z, Y, 8);
+        } else {
+            axis_transform<T,false,Vector>(data, scratch, full, xy, z, Y, 8);
+            axis_transform<T,false,Vector>(data, scratch, full, xy, z, X, 56);
+            if (dyadic) axis_transform<T,false,Vector>(data, scratch, full, xy, z, Z, ztile / 2);
+        }
     }
-    const auto z_levels=[&]() {
-        Shape sizes[5],active=full;
-        for(unsigned l=0;l<lz;++l) { sizes[l]=active;active=shrink(active,false,true); }
-        for(unsigned step=0;step<lz;++step)
-            axis_transform<T,Inverse,Vector>(data,scratch,full,sizes[Inverse?lz-1-step:step],Z,ztile);
-    };
-    if constexpr(Inverse) { xy_levels();z_levels(); }
-    else { z_levels();xy_levels(); }
+    if constexpr (Inverse) plane_z();
 }
 
-template void transform<float, false, false>(float*, float*, Shape, unsigned, unsigned, bool);
-template void transform<float, true, false>(float*, float*, Shape, unsigned, unsigned, bool);
-template void transform<double, false, false>(double*, double*, Shape, unsigned, unsigned, bool);
-template void transform<double, true, false>(double*, double*, Shape, unsigned, unsigned, bool);
+template void transform<float, false, false>(float*, float*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<float, true, false>(float*, float*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<double, false, false>(double*, double*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<double, true, false>(double*, double*, const WaltzConfig&, unsigned, unsigned, bool);
 #if WALTZ_CPU_BUILD_TESTS
-template void transform<float, false, true>(float*, float*, Shape, unsigned, unsigned, bool);
-template void transform<float, true, true>(float*, float*, Shape, unsigned, unsigned, bool);
-template void transform<double, false, true>(double*, double*, Shape, unsigned, unsigned, bool);
-template void transform<double, true, true>(double*, double*, Shape, unsigned, unsigned, bool);
+template void transform<float, false, true>(float*, float*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<float, true, true>(float*, float*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<double, false, true>(double*, double*, const WaltzConfig&, unsigned, unsigned, bool);
+template void transform<double, true, true>(double*, double*, const WaltzConfig&, unsigned, unsigned, bool);
 #endif
 
 } // namespace waltz_cpu

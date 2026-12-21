@@ -10,8 +10,6 @@
 #include <type_traits>
 #include <vector>
 
-using waltz_cpu::Shape;
-
 namespace {
 template<class T> struct C {
     static constexpr T A=T(-1.586134342059924),B=T(-0.052980118572961);
@@ -22,7 +20,7 @@ template<class T> struct C {
 unsigned low(unsigned n) { return (n+1)/2; }
 int mirror(int p,int n) { if(n<=1)return 0;int r=p%(2*n-2);if(r<0)r+=2*n-2;return r<n?r:2*n-2-r; }
 int coeff(int p,int n) { int r=mirror(p,n);return r/2+(r%2?int(low(n)):0); }
-std::size_t at(Shape s,unsigned x,unsigned y,unsigned z) { return (std::size_t(z)*s.ny+y)*s.nx+x; }
+std::size_t at(const WaltzConfig& s,unsigned x,unsigned y,unsigned z) { return (std::size_t(z)*s.dimy+y)*s.dimx+x; }
 
 template<class T> void ay(T* e,T* o,int p) {
     for(int j=0;j<p-1;++j)o[j]=std::fma(C<T>::A,e[j]+e[j+1],o[j]);
@@ -67,18 +65,18 @@ template<class T> void sx(T* e,T* o) {
 // coefficient gathers, 32-lane X shuffles, shared-memory layout, and actual
 // GPU tile sizes. This is deliberately independent of the line decomposition
 // in transform.cpp, and catches reflect-before-synthesis mistakes.
-template<class T> void gpu_forward_level(std::vector<T>& data,Shape full,Shape n) {
+template<class T> void gpu_forward_level(std::vector<T>& data,const WaltzConfig& full, const WaltzConfig& n) {
     const int Z=sizeof(T)==4?8:4,P=Z/2+4;
     const std::vector<T> src=data;
     std::vector<T> shared(std::size_t(Z+8)*448);
-    for(unsigned bz=0;bz<n.nz;bz+=Z)for(unsigned by=0;by<n.ny;by+=8)for(unsigned bx=0;bx<n.nx;bx+=56) {
+    for(unsigned bz=0;bz<n.dimz;bz+=Z)for(unsigned by=0;by<n.dimy;by+=8)for(unsigned bx=0;bx<n.dimx;bx+=56) {
         for(int k=0;k<Z+8;++k) {
             T ye[8][32],yo[8][32],ye1[8][32],yo1[8][32];
             for(int lane=0;lane<32;++lane) {
-                const int x0=mirror(int(bx)+2*lane-4,n.nx),x1=mirror(int(bx)+2*lane-3,n.nx),z=mirror(int(bz)+k-4,n.nz);
+                const int x0=mirror(int(bx)+2*lane-4,n.dimx),x1=mirror(int(bx)+2*lane-3,n.dimx),z=mirror(int(bz)+k-4,n.dimz);
                 T e0[8],o0[8],e1[8],o1[8];
                 for(int j=0;j<8;++j) {
-                    const int y0=mirror(int(by)+2*j-4,n.ny),y1=mirror(int(by)+2*j-3,n.ny);
+                    const int y0=mirror(int(by)+2*j-4,n.dimy),y1=mirror(int(by)+2*j-3,n.dimy);
                     e0[j]=src[at(full,x0,y0,z)];o0[j]=src[at(full,x0,y1,z)];
                     e1[j]=src[at(full,x1,y0,z)];o1[j]=src[at(full,x1,y1,z)];
                 }
@@ -99,36 +97,36 @@ template<class T> void gpu_forward_level(std::vector<T>& data,Shape full,Shape n
         }
         for(int c=0;c<448;++c) {
             const int ry=c/56,rx=c%56,px=bx+2*(rx%28)+rx/28,py=by+2*(ry%4)+ry/4;
-            if(px>=int(n.nx)||py>=int(n.ny))continue;
-            const int x=px/2+(px%2?low(n.nx):0),y=py/2+(py%2?low(n.ny):0);
+            if(px>=int(n.dimx)||py>=int(n.dimy))continue;
+            const int x=px/2+(px%2?low(n.dimx):0),y=py/2+(py%2?low(n.dimy):0);
             T e[12],o[12];
             for(int j=0;j<P;++j) { e[j]=shared[2*j*448+c];o[j]=shared[(2*j+1)*448+c]; }
             az(e,o,P);
             for(int j=2;j<P-2;++j) {
                 const int z=bz+2*j-4;
-                if(z<int(n.nz))data[at(full,x,y,z/2)]=e[j];
-                if(z+1<int(n.nz))data[at(full,x,y,low(n.nz)+z/2)]=o[j];
+                if(z<int(n.dimz))data[at(full,x,y,z/2)]=e[j];
+                if(z+1<int(n.dimz))data[at(full,x,y,low(n.dimz)+z/2)]=o[j];
             }
         }
     }
 }
 
-template<class T> void gpu_inverse_level(std::vector<T>& data,Shape full,Shape n,int Z) {
+template<class T> void gpu_inverse_level(std::vector<T>& data,const WaltzConfig& full, const WaltzConfig& n,int Z) {
     const int P=Z/2+4;
     const std::vector<T> src=data;
     std::vector<T> shared(std::size_t(Z)*1024);
-    for(unsigned bz=0;bz<n.nz;bz+=Z)for(unsigned by=0;by<n.ny;by+=8)for(unsigned bx=0;bx<n.nx;bx+=56) {
+    for(unsigned bz=0;bz<n.dimz;bz+=Z)for(unsigned by=0;by<n.dimy;by+=8)for(unsigned bx=0;bx<n.dimx;bx+=56) {
         for(int c=0;c<1024;++c) {
-            const int x=coeff(int(bx)+c%64-4,n.nx),y=coeff(int(by)+c/64-4,n.ny);
+            const int x=coeff(int(bx)+c%64-4,n.dimx),y=coeff(int(by)+c/64-4,n.dimy);
             T e[12],o[12];
             for(int j=0;j<P;++j) {
-                e[j]=src[at(full,x,y,coeff(int(bz)+2*j-4,n.nz))];
-                o[j]=src[at(full,x,y,coeff(int(bz)+2*j-3,n.nz))];
+                e[j]=src[at(full,x,y,coeff(int(bz)+2*j-4,n.dimz))];
+                o[j]=src[at(full,x,y,coeff(int(bz)+2*j-3,n.dimz))];
             }
             sz(e,o,P);
             for(int j=2;j<P-2;++j) { shared[(2*j-4)*1024+c]=e[j];shared[(2*j-3)*1024+c]=o[j]; }
         }
-        for(int k=0;k<Z&&bz+k<n.nz;++k) {
+        for(int k=0;k<Z&&bz+k<n.dimz;++k) {
             T xy[16][64];
             for(int row=0;row<16;++row) {
                 T e[32],o[32];
@@ -136,29 +134,29 @@ template<class T> void gpu_inverse_level(std::vector<T>& data,Shape full,Shape n
                 sx(e,o);
                 for(int lane=0;lane<32;++lane) { xy[row][2*lane]=e[lane];xy[row][2*lane+1]=o[lane]; }
             }
-            for(int col=4;col<60&&int(bx)+col-4<int(n.nx);++col) {
+            for(int col=4;col<60&&int(bx)+col-4<int(n.dimx);++col) {
                 T e[8],o[8];
                 for(int j=0;j<8;++j) { e[j]=xy[2*j][col];o[j]=xy[2*j+1][col]; }
                 sz(e,o,8);
                 for(int j=2;j<6;++j) {
                     const unsigned y=by+2*j-4,x=bx+col-4;
-                    if(y<n.ny)data[at(full,x,y,bz+k)]=e[j];
-                    if(y+1<n.ny)data[at(full,x,y+1,bz+k)]=o[j];
+                    if(y<n.dimy)data[at(full,x,y,bz+k)]=e[j];
+                    if(y+1<n.dimy)data[at(full,x,y+1,bz+k)]=o[j];
                 }
             }
         }
     }
 }
 
-template<class T> void equal(const std::vector<T>& a,const std::vector<T>& b,const char* label,Shape s,unsigned xy,unsigned z) {
+template<class T> void equal(const std::vector<T>& a,const std::vector<T>& b,const char* label,const WaltzConfig& s,unsigned xy,unsigned z) {
     if(!std::memcmp(a.data(),b.data(),a.size()*sizeof(T)))return;
     for(std::size_t i=0;i<a.size();++i)if(std::memcmp(&a[i],&b[i],sizeof(T))) {
-        std::fprintf(stderr,"%s f%u %ux%ux%u xy%u z%u mismatch[%zu]: %a != %a\n",label,unsigned(sizeof(T)*8),s.nx,s.ny,s.nz,xy,z,i,double(a[i]),double(b[i]));
+        std::fprintf(stderr,"%s f%u %ux%ux%u xy%u z%u mismatch[%zu]: %a != %a\n",label,unsigned(sizeof(T)*8),s.dimx,s.dimy,s.dimz,xy,z,i,double(a[i]),double(b[i]));
         throw std::runtime_error("transform bitwise comparison failed");
     }
 }
 
-template<class T> std::vector<T> samples(Shape s) {
+template<class T> std::vector<T> samples(const WaltzConfig& s) {
     std::vector<T> result(waltz_cpu::workspace_elements(s));std::uint32_t rng=727;
     for(auto& v:result) { rng=rng*1664525U+1013904223U;v=T(std::int32_t(rng))/T(1048576); }
     if(result.size()>7) { result[0]=T(0);result[1]=-T(0);result[2]=T(1);result[3]=T(-1); }
@@ -166,10 +164,10 @@ template<class T> std::vector<T> samples(Shape s) {
 }
 
 template<class T> void test_type() {
-    const Shape shapes[]={{1,1,1},{2,2,2},{2,3,4},{3,2,1},{7,9,5},
+    const WaltzConfig shapes[]={{1,1,1},{2,2,2},{2,3,4},{3,2,1},{7,9,5},
         {9,11,13},{15,17,19},{16,8,8},{8,16,9},
         {17,5,33},{57,9,17},{65,17,19},{11,13,257},{64,64,64},{65,67,69}};
-    for(Shape s:shapes) {
+    for(const WaltzConfig& s:shapes) {
         const auto original=samples<T>(s);std::vector<T> scratch(original.size());
         for(unsigned levels=0;levels<=5;++levels) {
             auto scalar=original,simd=original;
@@ -179,14 +177,14 @@ template<class T> void test_type() {
             waltz_cpu::transform<T, true, false>(scalar.data(), scratch.data(), s, levels, levels, true);
             waltz_cpu::transform<T, true, true>(simd.data(), scratch.data(), s, levels, levels, true);
             equal(scalar,simd,"scalar/SIMD inverse",s,levels,levels);
-            if(levels<=2 && s.nx<=65 && s.ny<=17) {
-                auto reference=original;Shape n=s;
-                for(unsigned l=0;l<levels;++l) { gpu_forward_level(reference,s,n);n={low(n.nx),low(n.ny),low(n.nz)}; }
+            if(levels<=2 && s.dimx<=65 && s.dimy<=17) {
+                auto reference=original;WaltzConfig n=s;
+                for(unsigned l=0;l<levels;++l) { gpu_forward_level(reference,s,n);n={low(n.dimx),low(n.dimy),low(n.dimz)}; }
                 auto actual=original;
                 waltz_cpu::transform<T, false, false>(actual.data(), scratch.data(), s, levels, levels, true);
                 equal(actual,reference,"GPU tiled forward",s,levels,levels);
-                Shape sizes[5];n=s;
-                for(unsigned l=0;l<levels;++l) { sizes[l]=n;n={low(n.nx),low(n.ny),low(n.nz)}; }
+                WaltzConfig sizes[5];n=s;
+                for(unsigned l=0;l<levels;++l) { sizes[l]=n;n={low(n.dimx),low(n.dimy),low(n.dimz)}; }
                 reference=original;
                 for(int l=int(levels)-1;l>=0;--l)gpu_inverse_level(reference,s,sizes[l],sizeof(T)==4?16:8);
                 actual=original;
@@ -208,7 +206,7 @@ template<class T> void test_type() {
     }
 }
 
-template<class T> void bench_type(Shape s,unsigned xy,unsigned z) {
+template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
     const std::size_t n=waltz_cpu::workspace_elements(s),bytes=n*sizeof(T);
     auto* data=static_cast<T*>(std::aligned_alloc(64,(bytes+63)&~std::size_t(63)));
     auto* scratch=static_cast<T*>(std::aligned_alloc(64,(bytes+63)&~std::size_t(63)));
@@ -228,7 +226,7 @@ template<class T> void bench_type(Shape s,unsigned xy,unsigned z) {
         const auto* p=reinterpret_cast<const unsigned char*>(data);
         for(std::size_t i=0;i<bytes;++i) { hash^=p[i];hash*=1099511628211ULL; }
         std::printf("RAW_BENCH f%zu %ux%ux%u %s ms=%.6f MiB_s=%.3f hash=%016llx\n",
-                    sizeof(T)*8,s.nx,s.ny,s.nz,inv?"inverse":"forward",total*1000/repeats,
+                    sizeof(T)*8,s.dimx,s.dimy,s.dimz,inv?"inverse":"forward",total*1000/repeats,
                     double(bytes)*repeats/(1048576*total),static_cast<unsigned long long>(hash));
     }
     std::free(data);std::free(scratch);

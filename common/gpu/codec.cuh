@@ -60,13 +60,13 @@ template<class T> struct EncodeJob {
     size_t capacity;
     T *coefficients, *scratch, *temporary;
     dim3 dims;
-    TransformLayout layout;
+    uint8_t levels_xy, levels_z;
     native_repairs::Emit<T> repairs;
 
     void verify(gpu::Stream stream) const {
         allhalo::inverse_layout<allhalo::CoefficientLayout::Compression>(
-            coefficients, scratch, temporary, dims, layout.levels_xy, layout.levels_z,
-            layout.dyadic, repairs, stream);
+            coefficients, scratch, temporary, dims, levels_xy, levels_z,
+            levels_xy == levels_z, repairs, stream);
         gpu::check(WALTZ_GPU(GetLastError)());
     }
 
@@ -142,11 +142,12 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (hdr.pwe_encoding() == PweEncoding::Packed &&
         blob_align(hdr.pwe_bytes) >= blob_align(size_t(hdr.n_pwe) * 4) + blob_align(size_t(hdr.n_pwe) * sizeof(T)))
         throw std::runtime_error("Invalid compact PWE size");
-    const bool dec_use_dyadic = hdr.use_dyadic();
-    const auto layout = transform_layout(dims.x, dims.y, dims.z);
-    const uint32_t dec_quant_bz = hdr.reorder_bz;
-    if (hdr.levels_xy != layout.levels_xy || hdr.levels_z != layout.levels_z ||
-        dec_use_dyadic != layout.dyadic || dec_quant_bz != layout.block_z)
+    const uint8_t levels_xy = wavelet_levels(std::min(config.dimx, config.dimy));
+    const uint8_t levels_z = wavelet_levels(config.dimz);
+    const bool dec_use_dyadic = levels_xy == levels_z;
+    const uint32_t dec_quant_bz = morton_depth(config, dec_use_dyadic, levels_z);
+    if (hdr.levels_xy != levels_xy || hdr.levels_z != levels_z ||
+        hdr.use_dyadic() != dec_use_dyadic || hdr.reorder_bz != dec_quant_bz)
         throw std::runtime_error("Waltz: archive metadata does not match the shape");
     const BlobView sections = Waltz_scatter(d_comp_data, hdr);
 
@@ -298,8 +299,10 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     if (!g_host_outlier_counts)
         g_host_outlier_counts = allocate_pinned<unsigned>(counter_count);
 
-    const auto layout = transform_layout(data_dims.x, data_dims.y, data_dims.z);
-    const auto& [levels_xy, levels_z, use_dyadic, reorder_bz] = layout;
+    const uint8_t levels_xy = wavelet_levels(std::min(config.dimx, config.dimy));
+    const uint8_t levels_z = wavelet_levels(config.dimz);
+    const bool use_dyadic = levels_xy == levels_z;
+    const uint32_t reorder_bz = morton_depth(config, use_dyadic, levels_z);
     const uint32_t rank_shapes = (data_dims.x % 16U || data_dims.y % 16U || data_dims.z % reorder_bz) ? 8U : 1U;
     const size_t bytes = static_cast<size_t>(datasize) * sizeof(T);
     const uint32_t qout_cap = std::min(datasize, max_quant_outliers);
@@ -387,7 +390,7 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     compression_overlap.ensure();
     const EncodeJob<T> job{
         d_q_abs, d_q_sign, datasize, reinterpret_cast<unsigned char*>(d_comp_data) + BlobSize,
-        dst_capacity - BlobSize, d_q, d_data, tmp_data, data_dims, layout,
+        dst_capacity - BlobSize, d_q, d_data, tmp_data, data_dims, levels_xy, levels_z,
         {d_ori_data, real_error, T(real_error), d_cnt, d_poi, d_poe, pout_cap, packed_counter}};
     double t_mag = 0, t_idwt = 0;
     const size_t magc = job.run(stream, timers, t_mag, t_idwt);

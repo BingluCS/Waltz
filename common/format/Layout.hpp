@@ -1,37 +1,34 @@
 #pragma once
 
+#include "Config.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 namespace WALTZ {
 
-// The archive stores the transform schedule and Morton brick depth. Both
-// encoders and readers derive the expected values from the same shape.
-struct TransformLayout {
-    uint8_t levels_xy, levels_z;
-    bool dyadic;
-    uint32_t block_z;
-};
-
-inline TransformLayout transform_layout(uint32_t nx, uint32_t ny, uint32_t nz) {
-    const auto levels = [](uint32_t n) {
-        uint8_t count = 0;
-        while (n > 8 && count < 5) {
-            n = n / 2 + n % 2;
-            ++count;
-        }
-        return count;
-    };
-    const auto xy = levels(nx < ny ? nx : ny);
-    const auto z = levels(nz);
-    if (xy == z) {
-        const uint32_t depth = ((nz - 1) >> z) + 1;
-        return {xy, z, true, depth > 16 ? 16u : depth};
+// Each level keeps the low-pass half, rounded up for an odd axis.
+inline uint8_t wavelet_levels(uint32_t length) {
+    uint8_t levels = 0;
+    while (length > 8 && levels < 5) {
+        length = length / 2 + length % 2;
+        ++levels;
     }
-    if (nz < 4) return {xy, z, false, nz};
-    const uint64_t blocks = ((uint64_t(nx) + 15) / 16) * ((uint64_t(ny) + 15) / 16);
-    const uint64_t full = uint64_t(nx / 16) * (ny / 16);
-    return {xy, z, false, (blocks - full) * 32 >= blocks ? 4u : 2u};
+    return levels;
+}
+
+// Depth of a 16 x 16 Morton brick in the coefficient array.
+inline uint32_t morton_depth(const WaltzConfig& c, bool dyadic, uint8_t levels_z) {
+    if (dyadic) {
+        const uint32_t depth = ((c.dimz - 1) >> levels_z) + 1;
+        return std::min(depth, 16u);
+    }
+    if (c.dimz < 4) return c.dimz;
+
+    // Plane uses four slices when at least 1/32 of XY bricks are clipped.
+    const uint64_t blocks = ((uint64_t(c.dimx) + 15) / 16) * ((uint64_t(c.dimy) + 15) / 16);
+    const uint64_t full = uint64_t(c.dimx / 16) * (c.dimy / 16);
+    return (blocks - full) * 32 >= blocks ? 4u : 2u;
 }
 
 // A clipped brick has at most 16 x 16 x 16 entries. Low halves round up.

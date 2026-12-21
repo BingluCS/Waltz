@@ -81,12 +81,11 @@ template<class T> bool all_finite(const T* values, uint32_t n) noexcept;
 
 #ifdef __AVX2__
 namespace simd {
-using waltz_cpu::Shape;
 template <class T>
-void forward(Buffers<T>, Shape, uint32_t, int, int, bool, const T *, T, T,
+void forward(Buffers<T>, const WaltzConfig&, uint32_t, int, int, bool, const T *, T, T,
              double, uint32_t &, uint32_t &);
-template <class T> void restore(Buffers<T>, Shape, uint32_t, T);
-template <class T> void inverse(Buffers<T>, Shape, int, int, bool, T *);
+template <class T> void restore(Buffers<T>, const WaltzConfig&, uint32_t, T);
+template <class T> void inverse(Buffers<T>, const WaltzConfig&, int, int, bool, T *);
 template <class T> size_t extrema(const T *, size_t, T &, T &);
 template <class T> bool all_equal(const T *input, size_t n, T value);
 }

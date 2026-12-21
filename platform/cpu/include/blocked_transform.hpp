@@ -10,7 +10,7 @@
 #include <cstring>
 namespace waltz_cpu_detail::simd::tile {
 using std::min;
-using waltz_cpu::Shape;
+using waltz_cpu::level_size;
 inline int half(int n) {
     return (n + 1) / 2;
 }
@@ -293,11 +293,11 @@ template <class T> struct Vec {
 struct Activity {
     std::vector<unsigned char> nz;
     int bx, by, bz;
-    void init(Shape s, int d) {
-        bx = ceildiv(s.nx, 16);
-        by = ceildiv(s.ny, 16);
+    void init(const WaltzConfig& cfg, int d) {
+        bx = ceildiv(cfg.dimx, 16);
+        by = ceildiv(cfg.dimy, 16);
         bz = d;
-        nz.resize(size_t(bx) * by * ceildiv(s.nz, d));
+        nz.resize(size_t(bx) * by * ceildiv(cfg.dimz, d));
     }
     bool rect(int x0, int x1, int y0, int y1, int z0, int z1) const {
         for (int z = z0 / bz; z <= z1 / bz; z++)
@@ -350,8 +350,8 @@ template <class T> struct Block {
     T *low = nullptr;
     int nx, ny, nz;
     size_t stride, plane;
-    Block(const T *in, T *out, Shape d, Shape ac)
-        : src(in), dst(out), nx(ac.nx), ny(ac.ny), nz(ac.nz), stride(d.nx), plane(size_t(d.nx) * d.ny) {}
+    Block(const T *in, T *out, const WaltzConfig& full, int x, int y, int z)
+        : src(in), dst(out), nx(x), ny(y), nz(z), stride(full.dimx), plane(size_t(full.dimx) * full.dimy) {}
     size_t at(int x, int y, int z) const { return x + stride * y + plane * z; }
     template <bool I, int Z> void zonly(Region r) const {
         for (int u = 0; u < r.l; u += Z) {
@@ -874,7 +874,8 @@ struct NoHook {
     void operator()(Region) const {}
 };
 template <class T, bool I, class Hook = NoHook>
-void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, Hook hook = {}, T *low = nullptr) {
+void apply(const T *src, T *dst, const WaltzConfig& full, int nx, int ny, int nz,
+           Pass mode, Options opt, Hook hook = {}, T *low = nullptr) {
     constexpr int Z = sizeof(T) == 4 ? 16 : 8;
     const int threads = omp_get_max_threads();
     // Use wider X regions for the streaming paths. Keep independent
@@ -891,10 +892,10 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
         bx *= 2;
         if (mode == XYZ) bz = Z / 2;
     }
-    const int sx = ceildiv(ac.nx, bx), sy = ceildiv(ac.ny, by), sz = ceildiv(ac.nz, bz);
+    const int sx = ceildiv(nx, bx), sy = ceildiv(ny, by), sz = ceildiv(nz, bz);
     const int tiles = sx * sy * sz;
     const bool stream = !I && mode == XYZ;
-    Block<T> b(src, dst, full, ac);
+    Block<T> b(src, dst, full, nx, ny, nz);
     b.low = low;
     const int count = stream ? min(threads, tiles) : tiles;
 #pragma omp parallel if (count > 1)
@@ -904,7 +905,7 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
         if constexpr (I) {
             if (mode == XYZ && bz == Z)
                 need = size_t(12 * bx + 18 * Block<T>::W) * Z + 8 * bx;
-            else if (mode == XY && ac.nz == 1)
+            else if (mode == XY && nz == 1)
                 need = size_t(14 * bx + 3 * Block<T>::W);
             else
                 need = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
@@ -929,8 +930,8 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
                         const int col = first / sz;
                         const int stop = min(end, (col + 1) * sz);
                         const int x = (col % sx) * bx, y = (col / sx) * by, z = (first % sz) * bz;
-                        Region r{x, y, z, min(bx, int(ac.nx) - x), min(by, int(ac.ny) - y),
-                                 min((stop - first) * bz, int(ac.nz) - z)};
+                        Region r{x, y, z, min(bx, nx - x), min(by, ny - y),
+                                 min((stop - first) * bz, nz - z)};
                         b.template analysis<true>(r, buf);
                         hook(r);
                         first = stop;
@@ -939,11 +940,11 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
                 }
             }
             int x = (k % sx) * bx, y = (k / sx % sy) * by, z = (k / (sx * sy)) * bz;
-            Region r{x, y, z, min(bx, int(ac.nx) - x), min(by, int(ac.ny) - y), min(bz, int(ac.nz) - z)};
+            Region r{x, y, z, min(bx, nx - x), min(by, ny - y), min(bz, nz - z)};
             if (mode == Zonly)
                 b.template zonly<I, Z>(r);
             else if constexpr (I) {
-                if (ac.nx == full.nx && ac.ny == full.ny && ac.nz == full.nz && bz <= 64 * Z) {
+                if (nx == int(full.dimx) && ny == int(full.dimy) && nz == int(full.dimz) && bz <= 64 * Z) {
                     if (mode == XYZ)
                         b.template synthesis<true, true>(r, buf);
                     else
@@ -962,13 +963,13 @@ void apply(const T *src, T *dst, Shape full, Shape ac, Pass mode, Options opt, H
 // Plane transform. Keep the nested low coefficients for a short run of X
 // in the worker's private cache, stream the detail bands once.
 template <class T, bool I, class Hook>
-void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
+void zstack(const T *src, T *dst, const WaltzConfig& cfg, int levels, int bx, Hook hook) {
     using S = Vec<T>;
     using V = typename S::V;
     constexpr int Z = sizeof(T) == 4 ? 16 : 8, W = S::W;
-    size_t plane = size_t(s.nx) * s.ny;
+    size_t plane = size_t(cfg.dimx) * cfg.dimy;
     constexpr bool linear=std::is_same_v<Hook,NoHook>;
-    int n[6]={int(s.nz)};
+    int n[6]={int(cfg.dimz)};
     if constexpr(linear) {
         // Treat XY as a single vector of independent Z columns. In
         // serial execution pair two X cache strips without changing
@@ -976,7 +977,7 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
         // collapse to a single masked vector for the full XY domain.
         if (omp_get_max_threads() == 1) bx *= 2;
     }
-    const size_t chunks=linear ? (plane+bx-1)/bx : size_t(s.ny)*ceildiv(s.nx,bx);
+    const size_t chunks=linear ? (plane+bx-1)/bx : size_t(cfg.dimy)*ceildiv(cfg.dimx,bx);
     for (int i = 0; i < levels; i++) n[i + 1] = half(n[i]);
 #pragma omp parallel
     {
@@ -994,10 +995,10 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
             if constexpr(linear){
                 base=row*bx;w=int(min(size_t(bx),plane-base));
             } else {
-                int cols=ceildiv(s.nx,bx);
+                int cols=ceildiv(cfg.dimx,bx);
                 y=row/cols;x0=row%cols*bx;
-                w=min(bx,int(s.nx)-x0);
-                base=size_t(y)*s.nx+x0;
+                w=min(bx,int(cfg.dimx)-x0);
+                base=size_t(y)*cfg.dimx+x0;
             }
 #ifdef __AVX512F__
             T *prior = reinterpret_cast<T *>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63)),
@@ -1054,32 +1055,16 @@ void zstack(const T *src, T *dst, Shape s, int levels, int bx, Hook hook) {
                 }
                 std::swap(prior, next);
             }
-            if constexpr (I && !linear) hook({x0, y, 0, w, 1, int(s.nz)});
+            if constexpr (I && !linear) hook({x0, y, 0, w, 1, int(cfg.dimz)});
         }
     }
 }
 template <class T, bool I, class Hook = NoHook>
-void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, Hook hook = {},
+void run(const T *in, T *data, T *tmp, const WaltzConfig& full, int lx, int lz, bool dyadic, Hook hook = {},
          T *final = nullptr, T *bands = nullptr) {
     if (!final) final = tmp;
-    Shape shape = full, sz[10];
-    Pass kind[10];
-    int n = 0;
+    const Pass mode = dyadic ? XYZ : XY;
     Options opt(sizeof(T));
-    auto record = [&](Pass mode) {
-        kind[n] = mode;
-        sz[n++] = shape;
-        if (mode != XY) shape.nz = half(shape.nz);
-        if (mode != Zonly) {
-            shape.nx = half(shape.nx);
-            shape.ny = half(shape.ny);
-        }
-    };
-    if (dyadic)
-        for (int j = 0; j < lx; j++) record(XYZ);
-    else {
-        for (int j = 0; j < lx; j++) record(XY);
-    }
     if (!dyadic && lz) {
         if constexpr (!I) {
             zstack<T, false>(in, lx ? tmp : data, full, lz, opt.bx, NoHook{});
@@ -1090,59 +1075,62 @@ void run(const T *in, T *data, T *tmp, Shape full, int lx, int lz, bool dyadic, 
             return;
         }
     }
-    if (!n) {
-        memcpy(I ? final : data, in, sizeof(T) * full.nx * full.ny * full.nz);
-        hook({0, 0, 0, int(full.nx), int(full.ny), int(full.nz)});
+    if (!lx) {
+        memcpy(I ? final : data, in, sizeof(T) * full.num);
+        hook({0, 0, 0, int(full.dimx), int(full.dimy), int(full.dimz)});
         return;
     }
     // Two disjoint X ranges at the full pitch hold alternating low bands.
     // Each detail is written only at its final location.
     T *prior = nullptr;
     // The aligned inverse X halves let both SIMD paths use disjoint low bands.
-    if (n < 2) bands = nullptr;
-    for (int k = 0; k < n; k++) {
-        int j = I ? n - 1 - k : k;
-        Shape s = sz[j];
+    if (lx < 2) bands = nullptr;
+    for (int k = 0; k < lx; k++) {
+        const int j = I ? lx - 1 - k : k;
+        const int nx = level_size(full.dimx, j);
+        const int ny = level_size(full.dimy, j);
+        const int nz = dyadic ? level_size(full.dimz, j) : full.dimz;
         if constexpr (I) {
             if (j == 0) {
                 if (!dyadic && lz) {
-                    apply<T, true>(data, tmp, full, s, kind[j], opt, NoHook{}, prior);
+                    apply<T, true>(data, tmp, full, nx, ny, nz, mode, opt, NoHook{}, prior);
                     if (final != tmp) {
                         zstack<T, true>(tmp, final, full, lz, opt.bx, hook);
                         break;
                     }
                     zstack<T, true>(tmp, data, full, lz, opt.bx, NoHook{});
 #pragma omp parallel for schedule(static)
-                    for (int y = 0; y < int(full.ny); y++) {
-                        for (unsigned z = 0; z < full.nz; z++) {
-                            size_t a = (size_t(z) * full.ny + y) * full.nx;
-                            memcpy(tmp + a, data + a, full.nx * sizeof(T));
+                    for (int y = 0; y < int(full.dimy); y++) {
+                        for (unsigned z = 0; z < full.dimz; z++) {
+                            size_t a = (size_t(z) * full.dimy + y) * full.dimx;
+                            memcpy(tmp + a, data + a, full.dimx * sizeof(T));
                         }
-                        for (int x = 0; x < int(full.nx); x += opt.bx)
-                            hook({x, y, 0, min(opt.bx, int(full.nx) - x), 1, int(full.nz)});
+                        for (int x = 0; x < int(full.dimx); x += opt.bx)
+                            hook({x, y, 0, min(opt.bx, int(full.dimx) - x), 1, int(full.dimz)});
                     }
                 } else
-                    apply<T, true>(data, final, full, s, kind[j], opt, hook, prior);
+                    apply<T, true>(data, final, full, nx, ny, nz, mode, opt, hook, prior);
                 break;
             }
         }
         if (bands) {
-            T *next = bands + (((I ? j - 1 : j) & 1) ? half(full.nx) : 0);
+            T *next = bands + (((I ? j - 1 : j) & 1) ? half(full.dimx) : 0);
             if constexpr (I)
-                apply<T, true>(data, next, full, s, kind[j], opt, NoHook{}, prior);
+                apply<T, true>(data, next, full, nx, ny, nz, mode, opt, NoHook{}, prior);
             else
-                apply<T, false>(k ? prior : in, data, full, s, kind[j], opt, NoHook{}, k + 1 < n ? next : nullptr);
+                apply<T, false>(k ? prior : in, data, full, nx, ny, nz, mode, opt,
+                                NoHook{}, k + 1 < lx ? next : nullptr);
             prior = next;
             continue;
         }
         bool first = !I && k == 0;
-        apply<T, I>(first ? in : data, first ? data : tmp, full, s, kind[j], opt);
+        apply<T, I>(first ? in : data, first ? data : tmp, full, nx, ny, nz, mode, opt);
         if (!first) {
-            size_t plane = size_t(full.nx) * full.ny;
+            size_t plane = size_t(full.dimx) * full.dimy;
 #pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(s.ny * s.nz); i++) {
-                size_t off = (i / s.ny) * plane + (i % s.ny) * full.nx;
-                memcpy(data + off, tmp + off, s.nx * sizeof(T));
+            for (int i = 0; i < ny * nz; i++) {
+                size_t off = (i / ny) * plane + (i % ny) * full.dimx;
+                memcpy(data + off, tmp + off, nx * sizeof(T));
             }
         }
     }

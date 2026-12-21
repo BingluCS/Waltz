@@ -208,13 +208,14 @@ CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
 
 - `WALTZ_WARMUP=N` runs each requested operation N times before the measured call.
   The default is zero. For example, `WALTZ_WARMUP=10` runs ten warm-ups and one measured call.
-- `WALTZ_REPORT_CE2E=1` prints API wall time for each requested operation.
+- `WALTZ_REPORT_CE2E=1` reports CPU wall time or CUDA/HIP event time for each operation.
   Unset this variable to disable reporting.
 - The timers exclude REL range calculation, file I/O, caller buffer
   allocation, external transfers and reconstruction quality checks.
   GPU decoding validates archives before upload, outside the timer.
-  GPU timing includes final stream synchronization. CPU decoding includes
-  the library's archive checks.
+  GPU events bracket the API call on the caller stream. The interval includes
+  waits for auxiliary streams and can include idle gaps during host work.
+  CPU decoding includes the library's archive checks.
 - The GPU compression stage total uses `max(WZP, IDWT + repair packing)`
   to account for overlap. GPU decode reports `block-offset = 0` for cached
   or unnecessary offset tables and `unquant = 0` when there are no

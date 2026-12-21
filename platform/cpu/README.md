@@ -3,7 +3,9 @@
 The CPU library supports the [shared C++ API](../../README.md#library-api)
 and a [C99 API](#c99-api).
 CPU builds work independently of the CUDA and HIP toolchains.
-The implementation lives in `src/`, tests in `tests/`, and the CLI uses
+[include/](include/) contains private CPU headers, [src/](src/) contains
+the C++ source files, and [tests/](tests/) contains CPU tests. Only the
+[public headers](../../include/) are installed. The CLI uses
 [the shared driver](../../examples/waltz.cpp).
 Run from the repository root.
 

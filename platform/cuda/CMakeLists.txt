@@ -64,7 +64,7 @@ if(WALTZ_BUILD_TESTS)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)
         add_executable(${target} "${source}")
         target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/gpu"
-            "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/src")
+            "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/include")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
         target_link_libraries(${target} PRIVATE Waltz::cuda)

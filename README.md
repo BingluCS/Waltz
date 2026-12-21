@@ -42,7 +42,7 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [docs](docs/) | Bitplane stream specification |
 | [platform/cuda](platform/cuda/) | CUDA scheduling, transforms, lossless kernels, tests and diagnostic tool |
 | [platform/hip](platform/hip/) | HIP scheduling, wave64 transforms and lossless kernels |
-| [platform/cpu](platform/cpu/) | CPU codec, scalar and SIMD backends, and tests |
+| [platform/cpu](platform/cpu/) | Private CPU headers in [include/](platform/cpu/include/), scalar and SIMD sources in [src/](platform/cpu/src/), and tests |
 | [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
 | [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |
 

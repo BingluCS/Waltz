@@ -259,8 +259,10 @@ WALTZ::Analysis round_trip(const float* input, unsigned nx, unsigned ny) {
 
 Use `Config(nx, ny, nz)` for 3D. X varies fastest. The constructor records
 the declared rank in `ndims` and the sample count in `num`. Set `type` to
-`FP32` for `float` or `FP64` for `double`. `cfg.bytes()` gives the
-uncompressed byte count. For an absolute tolerance set
+`FP32` for `float` or `FP64` for `double`. Before allocating from
+`cfg.bytes()`, call `cfg.validateShape()` or use a backend capacity function
+to check the configuration. The byte count itself is a multiplication.
+For an absolute tolerance set
 `cfg.errorBoundMode = WALTZ_ABS` and `cfg.absErrorBound = 1e-6`. With
 `WALTZ_REL`, each encoder resolves the bound from the input range. Call
 `cfg.resolved(minimum, maximum)` to obtain an ABS copy if extrema are known.

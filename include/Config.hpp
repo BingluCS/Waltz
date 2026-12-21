@@ -71,10 +71,8 @@ struct Config {
             throw std::invalid_argument("Buffer type disagrees with Config::type");
     }
 
-    size_t bytes() const {
-        validateShape();
-        return size_t(num) * unsigned(type);
-    }
+    // For a validated shape. validateShape() checks the product fits size_t.
+    size_t bytes() const noexcept { return size_t(num) * unsigned(type); }
 
     void validate() const {
         validateShape();
@@ -86,20 +84,25 @@ struct Config {
         }
     }
 
-    // Platforms supply the extrema from host or device memory. Resolve once
-    // without changing the caller's configuration or scanning again.
-    Config resolved(double minimum, double maximum) const {
-        validate();
-        if (errorBoundMode == WALTZ_ABS) return *this;
-        if (!std::isfinite(minimum) || !std::isfinite(maximum) || maximum < minimum)
-            throw std::invalid_argument("Invalid field extrema");
-        Config result = *this;
-        result.errorBoundMode = WALTZ_ABS;
-        result.absErrorBound = relErrorBound * (maximum - minimum);
-        if (!std::isfinite(result.absErrorBound) || (minimum != maximum && result.absErrorBound == 0))
-            throw std::range_error("REL bound is outside the absolute error range");
-        return result;
-    }
+    Config resolved(double minimum, double maximum) const;
 };
+
+namespace detail {
+// Backends validate the REL configuration before scanning the input.
+inline Config resolve_relative(Config c, double minimum, double maximum) {
+    if (!std::isfinite(minimum) || !std::isfinite(maximum) || maximum < minimum)
+        throw std::invalid_argument("Invalid field extrema");
+    c.errorBoundMode = WALTZ_ABS;
+    c.absErrorBound = c.relErrorBound * (maximum - minimum);
+    if (!std::isfinite(c.absErrorBound) || (minimum != maximum && c.absErrorBound == 0))
+        throw std::range_error("REL bound is outside the absolute error range");
+    return c;
+}
+} // namespace detail
+
+inline Config Config::resolved(double minimum, double maximum) const {
+    validate();
+    return errorBoundMode == WALTZ_ABS ? *this : detail::resolve_relative(*this, minimum, maximum);
+}
 
 } // namespace WALTZ

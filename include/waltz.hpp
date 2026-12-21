@@ -24,9 +24,7 @@ size_t compressed_buffer_capacity(const Config& config);
 template<class T>
 size_t compress(const Config& config, const T* input, char* archive, size_t capacity);
 template<class T>
-size_t compress(const Config& config, const T* input, char* archive) {
-    return compress(config, input, archive, compressed_buffer_capacity(config));
-}
+size_t compress(const Config& config, const T* input, char* archive);
 template<class T>
 size_t decompress(const Config& config, const char* archive, size_t bytes, T* output);
 } // namespace cpu

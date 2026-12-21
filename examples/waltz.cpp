@@ -3,7 +3,6 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -87,10 +86,9 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
             char* end;
             errno = 0;
             const double bound = std::strtod(value, &end);
-            if (*end || errno == ERANGE || !std::isfinite(bound) || bound < 0)
+            if (value == end || *end || errno == ERANGE)
                 throw std::invalid_argument("Invalid error bound");
             if (mode == "REL" || mode == "rel") {
-                if (!bound) throw std::invalid_argument("REL must be positive");
                 cfg.errorBoundMode = WALTZ_REL;
                 cfg.relErrorBound = bound;
             } else if (mode == "ABS" || mode == "abs") {
@@ -104,9 +102,10 @@ WALTZ::Config parse(int argc, char** argv, const char*& input,
             throw std::invalid_argument("Unknown option " + std::string(flag));
         }
     }
-    cfg.validate();
     if (!archive || (input != nullptr) != has_bound || (!input && !output))
         throw std::invalid_argument("Use -i and -M with -z to compress, or -z and -o to decode");
+    if (input) cfg.validate();
+    else cfg.validateShape();
     return cfg;
 }
 

@@ -69,6 +69,13 @@ void compare(Config cfg, waltz_error_mode mode, bool constant = false) {
         require(std::fabs(double(out[i]) - double(x[i])) <= eb, "pointwise error violation");
     rejects([&] { cpu::decompress(cfg, archive.data(), used - 1, out.data()); }, "accepted truncation");
     rejects([&] { cpu::compress(cfg, x.data(), archive.data(), used - 1); }, "ignored capacity");
+    rejects([&] { cpu::compress(cfg, x.data(), nullptr, archive.size()); }, "accepted null archive");
+    rejects([&] { cpu::decompress<T>(reader, archive.data(), used, nullptr); }, "accepted null output");
+    rejects([&] { cpu::compress(cfg, x.data(), reinterpret_cast<char*>(x.data())); }, "accepted alias");
+    rejects([&] { cpu::decompress<T>(reader, archive.data(), used, reinterpret_cast<T*>(archive.data())); },
+            "accepted overlapping decode buffers");
+    ++reader.num;
+    rejects([&] { cpu::decompress(reader, archive.data(), used, out.data()); }, "ignored stale decode count");
 }
 } // namespace
 
@@ -89,12 +96,17 @@ int main() try {
     cfg.errorBoundMode = WALTZ_REL;
     cfg.relErrorBound = 0;
     rejects([&] { cfg.validate(); }, "accepted zero REL");
+    rejects([&] { cfg.resolved(0, 1); }, "resolved invalid REL");
     cfg.relErrorBound = 1e-3;
+    rejects([&] { cfg.resolved(1, 0); }, "accepted reversed range");
+    rejects([&] { cpu::archive_size_limit(Config(32768, 32768)); }, "accepted oversized CPU volume");
     double x[15]{};
     std::vector<char> archive(cpu::compressed_buffer_capacity(cfg));
     rejects([&] { cpu::compress(cfg, x, archive.data()); }, "accepted FP64 input for FP32");
     ++cfg.num;
     rejects([&] { cfg.validate(); }, "accepted stale count");
+    rejects([&] { cpu::archive_size_limit(cfg); }, "ignored stale reader count");
+    rejects([&] { cpu::compressed_buffer_capacity(cfg); }, "ignored stale encoder count");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

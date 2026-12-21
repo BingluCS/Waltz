@@ -2,9 +2,9 @@
 
 #include "codec.cuh"
 #include "extrema.cuh"
-#include <memory>
 #include "waltz.hpp"
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace WALTZ {
@@ -36,25 +36,34 @@ void d_extrema(T* d_data, uint64_t n, double& out_min, double& out_max, void* st
 template void d_extrema<float>(float*, uint64_t, double&, double&, void*);
 template void d_extrema<double>(double*, uint64_t, double&, double&, void*);
 
-template <typename T>
-static void check_plane(const Config& config) {
-    if (config.ndims != 2 || config.dimz != 1 || !config.dimx || !config.dimy ||
-        config.dimx > UINT32_MAX / sizeof(T) / config.dimy ||
-        config.num != config.dimx * config.dimy)
-        throw std::invalid_argument("Waltz: invalid native 2D shape");
+static void check_section_capacity(const Config& c, size_t width) {
+    if (c.ndims == 2 && c.num > UINT32_MAX / width)
+        throw std::invalid_argument("Waltz 2D field exceeds section capacity");
+}
+
+// The low-level API takes its sample width from T, including for FP64.
+template<class T>
+static void check_device_shape(const Config& config) {
+    config.validateShape();
+    check_section_capacity(config, sizeof(T));
 }
 
 template <typename T, int NDIMS>
-size_t d_WALTZ_compress(T* input, char* archive, const Config& config, const char*, void* stream) {
+size_t d_WALTZ_compress(T* input, char* archive, const Config& config, const char* path, void* stream) {
     static_assert(NDIMS == 2 || NDIMS == 3);
-    if constexpr (NDIMS == 2) check_plane<T>(config);
-    return compress_impl(input, archive, config, stream);
+    if (config.ndims != NDIMS) throw std::invalid_argument("Waltz: rank mismatch");
+    return d_compress<T>(config, input, archive, path, stream);
 }
 
 template <typename T, int NDIMS>
 size_t d_WALTZ_decompress(char* archive, T* output, const Config& config, const char* path, void* stream) {
     static_assert(NDIMS == 2 || NDIMS == 3);
-    if constexpr (NDIMS == 2) check_plane<T>(config);
+    if (config.ndims != NDIMS) throw std::invalid_argument("Waltz: rank mismatch");
+    return d_decompress<T>(config, archive, output, path, stream);
+}
+
+template<class T>
+static size_t decode_device(const Config& config, char* archive, T* output, const char* path, void* stream) {
     const size_t bytes = decompress_impl(archive, output, config, stream);
     if (path) { // Optional dump applies to constant and transformed fields alike.
         std::unique_ptr<T[]> host(new T[config.num]);
@@ -75,19 +84,17 @@ template size_t d_WALTZ_decompress<float, 3>(char*, float*, const Config&, const
 template size_t d_WALTZ_decompress<double, 3>(char*, double*, const Config&, const char*, void*);
 
 template<class T>
-size_t d_compress(const Config& config, T* input, char* archive, const char* path, void* stream) {
-    config.validateShape();
-    if (config.ndims == 2)
-        return d_WALTZ_compress<T, 2>(input, archive, config, path, stream);
-    return d_WALTZ_compress<T, 3>(input, archive, config, path, stream);
+size_t d_compress(const Config& config, T* input, char* archive, const char*, void* stream) {
+    check_device_shape<T>(config);
+    if (!input || !archive) throw std::invalid_argument("Waltz: null encode buffer");
+    return compress_impl(input, archive, config, stream);
 }
 
 template<class T>
 size_t d_decompress(const Config& config, char* archive, T* output, const char* path, void* stream) {
-    config.validateShape();
-    if (config.ndims == 2)
-        return d_WALTZ_decompress<T, 2>(archive, output, config, path, stream);
-    return d_WALTZ_decompress<T, 3>(archive, output, config, path, stream);
+    check_device_shape<T>(config);
+    if (!archive || !output) throw std::invalid_argument("Waltz: null decode buffer");
+    return decode_device(config, archive, output, path, stream);
 }
 
 template size_t compressed_buffer_capacity<float>(uint64_t);
@@ -100,7 +107,7 @@ template size_t d_decompress<double>(const Config&, char*, double*, const char*,
 template<class T>
 size_t d_decompress_checked(const Config& config, char* archive, size_t bytes,
                             T* output, const char* path, void* stream) {
-    config.validateShape();
+    check_device_shape<T>(config);
     if (!archive || !output || bytes < BlobSize || bytes > compressed_buffer_capacity<T>(config.num))
         throw std::runtime_error("Invalid Waltz input buffer");
     std::vector<unsigned char> host(bytes);
@@ -109,7 +116,7 @@ size_t d_decompress_checked(const Config& config, char* archive, size_t bytes,
         WALTZ_GPU(StreamSynchronize)(queue) != WALTZ_GPU(Success))
         throw std::runtime_error("Cannot read Waltz input");
     validate_archive<T>(host.data(), bytes, config.dimx, config.dimy, config.dimz);
-    return d_decompress<T>(config, archive, output, path, stream);
+    return decode_device(config, archive, output, path, stream);
 }
 
 template size_t d_decompress_checked<float>(const Config&, char*, size_t, float*, const char*, void*);
@@ -125,8 +132,7 @@ namespace WALTZ::cuda {
 
 static void validate_input(const Config& c) {
     c.validate();
-    if (c.ndims == 2 && c.num > UINT32_MAX / unsigned(c.type))
-        throw std::invalid_argument("Waltz 2D field exceeds section capacity");
+    check_section_capacity(c, unsigned(c.type));
 }
 
 template<class T>
@@ -137,7 +143,7 @@ Config resolve(const Config& c, T* input, void* stream) {
     if (c.errorBoundMode == WALTZ_ABS) return c;
     double lo, hi;
     d_extrema(input, c.num, lo, hi, stream);
-    return c.resolved(lo, hi);
+    return WALTZ::detail::resolve_relative(c, lo, hi);
 }
 
 size_t compressed_buffer_capacity(const Config& c) {
@@ -150,7 +156,7 @@ size_t compressed_buffer_capacity(const Config& c) {
 template<class T>
 size_t compress(const Config& c, T* input, char* archive, void* stream) {
     if (!archive) throw std::invalid_argument("Missing device output");
-    return d_compress<T>(resolve(c, input, stream), input, archive, nullptr, stream);
+    return compress_impl(input, archive, resolve(c, input, stream), stream);
 }
 
 template<class T>

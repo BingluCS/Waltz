@@ -68,12 +68,23 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
     check(WALTZ_GPU(Memcpy)(b.data(), archive.get(), n, WALTZ_GPU(MemcpyDeviceToHost)));
     require(a == b, "device archive mismatch");
     check(WALTZ_GPU(Memset)(output.get(), 0xff, c.bytes()));
-    require(api::decompress(c, archive.get(), n, output.get()) == c.bytes(), "device decode length");
+    auto reader = c;
+    reader.errorBoundMode = WALTZ_REL;
+    reader.relErrorBound = 0;
+    require(api::decompress(reader, archive.get(), n, output.get()) == c.bytes(), "device decode length");
     check(WALTZ_GPU(Memcpy)(out.data(), output.get(), c.bytes(), WALTZ_GPU(MemcpyDeviceToHost)));
     require(!std::memcmp(old.data(), out.data(), c.bytes()), "device reconstruction mismatch");
     for (size_t i = 0; i < c.num; ++i)
         require(std::fabs(double(out[i]) - double(x[i])) <= legacy.absErrorBound, "bound violation");
     rejects([&] { api::decompress(c, archive.get(), n - 1, output.get()); }, "accepted truncation");
+    ++reader.num;
+    rejects([&] { api::decompress(reader, archive.get(), n, output.get()); }, "ignored stale decode count");
+    rejects([&] { WALTZ::d_decompress<T>(reader, archive.get(), output.get(), nullptr, nullptr); },
+            "trusted decoder ignored stale count");
+    ++legacy.num;
+    rejects([&] { api::compress(legacy, input.get(), archive.get()); }, "ignored stale encoder count");
+    rejects([&] { WALTZ::d_compress<T>(legacy, input.get(), archive.get(), nullptr, nullptr); },
+            "template encoder ignored stale count");
     c.type = sizeof(T) == 4 ? FP64 : FP32;
     rejects([&] { api::decompress(c, archive.get(), n, output.get()); }, "ignored output type");
     rejects([&] { api::compress(c, input.get(), archive.get()); }, "ignored input type");
@@ -82,6 +93,7 @@ void compare(WALTZ::Config c, waltz_error_mode mode, bool constant = false) {
 
 int main() try {
     WALTZ::Waltz_report_enabled = false;
+    rejects([] { api::compressed_buffer_capacity(WALTZ::Config(32768, 32768)); }, "accepted oversized 2D field");
     compare<float>(WALTZ::Config(37, 29), WALTZ_REL);
     compare<double>(WALTZ::Config(17, 15, 11), WALTZ_ABS);
     compare<double>(WALTZ::Config(1, 19), WALTZ_REL, true);

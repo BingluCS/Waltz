@@ -81,11 +81,6 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
     const uint32_t datasize = config.num;
     double real_error = config.absErrorBound;
     double quantity = 1.5 * real_error;
-    if (!config.dimx || !config.dimy || !config.dimz || config.dimx>UINT32_MAX/2U ||
-        config.dimy>(UINT32_MAX/2U)/config.dimx ||
-        config.dimz>(UINT32_MAX/2U)/(config.dimx*config.dimy) ||
-        config.num!=config.dimx*config.dimy*config.dimz || !d_oridata || !d_cmpData)
-        throw std::invalid_argument("Waltz: invalid buffers or shape for WZP");
     const uintptr_t src_address=reinterpret_cast<uintptr_t>(d_oridata);
     const uintptr_t dst_address=reinterpret_cast<uintptr_t>(d_cmpData);
     if (real_error != 0 && (dst_address & 7U))
@@ -239,8 +234,6 @@ static size_t compress_impl(T* d_oridata, char* d_cmpData, const WALTZ::Config& 
 template <typename T>
 static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config& config,
                               void* stream) {
-    if (!d_cmpData || !d_decData)
-        throw std::invalid_argument("Waltz: null decode buffer");
     const gpu::Stream main_stream = reinterpret_cast<gpu::Stream>(stream);
     WaltzBlobHeader hdr{};
     if (g_pipeline_host_header == nullptr)
@@ -251,9 +244,6 @@ static size_t decompress_impl(char* d_cmpData, T* d_decData, const WALTZ::Config
     hdr = *g_pipeline_host_header;
     const uint32_t N = config.num;
     dim3 dims(config.dimx, config.dimy, config.dimz);
-    if (!dims.x || !dims.y || !dims.z || dims.x > UINT32_MAX/2U/dims.y/dims.z ||
-        config.num != dims.x*dims.y*dims.z)
-        throw std::invalid_argument("Waltz: invalid output dimensions");
     if (constant::tagged(hdr.flags)) {
         const T value = constant::unpack<T>(reinterpret_cast<const unsigned char*>(&hdr),
                                               dims.x, dims.y, dims.z);

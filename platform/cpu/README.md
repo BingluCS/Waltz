@@ -58,7 +58,16 @@ vector state enabled. There is no runtime fallback. For deployment on multiple
 machines choose a common target or build separate libraries in separate
 build directories. Use a fresh build directory if the build host changes.
 
-The compiler's `__AVX2__` and `__AVX512F__` macros select the SIMD paths.
+[codec.cpp](src/codec.cpp) uses one compression and decompression pipeline for
+all three builds. [backend.cpp](src/backend.cpp) selects the transform and
+Morton implementations at compile time with `__AVX2__` and `__AVX512F__`.
+[repair_avx2.cpp](src/repair_avx2.cpp) handles both scalar and vector PWE collection.
+
+The quantizer produces integer codes and writes back the coefficients for
+the verification IDWT in the same loop. Vector builds pack each row of bricks
+in Morton order before processing the next row. PWE collection starts after
+the IDWT and preserves input order across threads.
+
 Quantization and constant-field comparisons process eight floats or four
 doubles per AVX2 vector and sixteen floats or eight doubles per AVX-512
 vector. The remaining elements use scalar operations.

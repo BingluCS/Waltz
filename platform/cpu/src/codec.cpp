@@ -67,24 +67,6 @@ void ranks(uint16_t *rank, const WaltzConfig& c, uint32_t bz) {
     }
 }
 
-template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uint32_t bz, F fn) {
-    size_t base = 0, plane = size_t(c.dimx) * c.dimy;
-    for (uint32_t z0 = 0; z0 < c.dimz; z0 += bz)
-        for (uint32_t y0 = 0; y0 < c.dimy; y0 += 16)
-            for (uint32_t x0 = 0; x0 < c.dimx; x0 += 16) {
-                uint32_t nx = std::min(16U, c.dimx - x0), ny = std::min(16U, c.dimy - y0),
-                         nz = std::min(bz, c.dimz - z0);
-                unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
-                const uint16_t *r = rank + s * 8192;
-                for (uint32_t z = 0; z < nz; ++z)
-                    for (uint32_t y = 0; y < ny; ++y)
-                        for (uint32_t x = 0; x < nx; ++x)
-                            fn((z0 + z) * plane + size_t(y0 + y) * c.dimx + x0 + x,
-                               base + r[(z * ny + y) * nx + x]);
-                base += size_t(nx) * ny * nz;
-            }
-}
-
 // One aligned allocation per calling thread, shared by FP32 and FP64.
 // Its first 128 KiB hold Morton ranks for regular and clipped bricks.
 struct AlignedBuffer {
@@ -155,26 +137,31 @@ void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
         sift(0, end - 1);
     }
 }
+
 template<class T>
-double value_range(const T* input, size_t n) {
-    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
-        throw std::invalid_argument("Expected a nonempty CPU array");
-    T lo = input[0], hi = input[0];
-#ifdef __AVX2__
-    size_t i = simd::extrema(input, n, lo, hi);
-#else
-    size_t i = 0;
-#endif
-    for (; i < n; ++i) {
-        const T x = input[i];
-        if (!std::isfinite(x)) throw std::invalid_argument("Non-finite input");
-        lo = std::min(lo, x);
-        hi = std::max(hi, x);
+void order_quant_outliers(Buffers<T> b, uint32_t n, uint32_t num_quant_outliers) {
+    // Morton traversal is not native index order. Portable side channels are
+    // built in row-major order below, with no comparison-sort allocation.
+    if (num_quant_outliers <= n / 64) {
+        // Sparse or absent side channels should not require a full-volume scan.
+        sort_pairs(b.qidx, b.qval, num_quant_outliers);
+    } else {
+        std::memset(b.seen, 0, n);
+        for (uint32_t i = 0; i < num_quant_outliers; ++i) {
+            b.seen[b.qidx[i]] = 1;
+        }
+        // Preserve magnitudes by row-major slot in scratch, whose transform use has
+        // ended for now. uint32 accesses use memcpy to avoid strict-aliasing UB.
+        for (uint32_t i = 0; i < num_quant_outliers; ++i)
+            std::memcpy(reinterpret_cast<uint8_t *>(b.scratch) + size_t(b.qidx[i]) * 4, b.qval + i, 4);
+        uint32_t qi = 0;
+        for (uint32_t i = 0; i < n; ++i)
+            if (b.seen[i]) {
+                b.qidx[qi] = i;
+                std::memcpy(b.qval + qi, reinterpret_cast<uint8_t *>(b.scratch) + size_t(i) * 4, 4);
+                ++qi;
+            }
     }
-    if (!std::isfinite(lo) || !std::isfinite(hi)) throw std::invalid_argument("Non-finite input");
-    const double range = double(hi) - double(lo);
-    if (!std::isfinite(range)) throw std::range_error("Field range exceeds double");
-    return range == 0 ? 0.0 : range;
 }
 
 template <class T>
@@ -194,104 +181,56 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     }
     if (bound == 0) {
         const T first = input[0];
-        if (!relative) {
-#ifdef __AVX2__
-            const bool same = simd::all_equal(input, n, first);
-#else
-            const bool same = std::all_of(input + 1, input + n, [first](T v) { return v == first; });
-#endif
-            if (!std::isfinite(first) || !same) fail("zero bound requires a finite constant field");
-        }
+        if (!relative && (!std::isfinite(first) || !all_equal(input, n, first)))
+            fail("zero bound requires a finite constant field");
         static_assert(BlobSize == constant::size);
         constant::pack(out, first, c.dimx, c.dimy, c.dimz);
         return BlobSize;
     }
-    if (!relative) {
-        int bad = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(| : bad)
-#endif
-        for (size_t i = 0; i < n; i += 32768)
-            bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
-        if (bad) fail("nonfinite input is unsupported");
-    }
+    // Temporarily skip the separate input scan for positive ABS bounds.
+    // if (!relative) {
+    //     int bad = 0;
+    // #ifdef _OPENMP
+    // #pragma omp parallel for schedule(static) reduction(| : bad)
+    // #endif
+    //     for (size_t i = 0; i < n; i += 32768)
+    //         bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
+    //     if (bad) fail("nonfinite input is unsupported");
+    // }
     const uint8_t lx = wavelet_levels(std::min(c.dimx, c.dimy));
     const uint8_t lz = wavelet_levels(c.dimz);
     const bool dyadic = lx == lz;
     const uint32_t bz = morton_depth(c, dyadic, lz);
     Buffers<T> b = buffers<T>(c, bz);
     const double quantum = 1.5 * bound;
-    T q = T(quantum), inv = T(1.0 / quantum);
-    if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv))
+    const T q = T(quantum);
+    const T inv_q = T(1.0 / quantum);
+    if (!(q > T(0)) || !std::isfinite(q) || !std::isfinite(inv_q))
         fail("quantum not representable in native type");
-    uint32_t nq = 0, np = 0;
-#ifdef __AVX2__
-    simd::forward(b, c, bz, lx, lz, dyadic, input, q, inv, bound, nq, np);
-#else
-    std::memcpy(b.data, input, size_t(n) * sizeof(T));
-    waltz_cpu::transform<T, false>(b.data, b.scratch, c, lx, lz, dyadic);
-    std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
-        int32_t code;
-        if (!quantize_one(b.data[at], q, inv, code)) fail("coefficient exceeds quantization range");
-        const uint32_t mag = uint32_t(std::abs(code));
-        b.mag[packed] = uint16_t(std::min(mag, 65535u));
-        if (code < 0) b.sign[packed / 32] |= 1U << (packed % 32);
-        if (mag > 65535) {
-            b.qidx[nq] = uint32_t(at);
-            b.qval[nq++] = uint32_t(mag);
-        }
-    });
-#endif
-    // Morton traversal is not native index order. Portable side channels are
-    // built in row-major order below, with no comparison-sort allocation.
-    if (nq <= n / 64) {
-        // Sparse or absent side channels should not require a full-volume scan.
-        sort_pairs(b.qidx, b.qval, nq);
-    } else {
-        std::memset(b.seen, 0, n);
-        for (uint32_t i = 0; i < nq; ++i) {
-            b.seen[b.qidx[i]] = 1;
-        }
-        // Preserve magnitudes by row-major slot in scratch, whose transform use has
-        // ended for now. uint32 accesses use memcpy to avoid strict-aliasing UB.
-        for (uint32_t i = 0; i < nq; ++i)
-            std::memcpy(reinterpret_cast<uint8_t *>(b.scratch) + size_t(b.qidx[i]) * 4, b.qval + i, 4);
-        uint32_t qi = 0;
-        for (uint32_t i = 0; i < n; ++i)
-            if (b.seen[i]) {
-                b.qidx[qi] = i;
-                std::memcpy(b.qval + qi, reinterpret_cast<uint8_t *>(b.scratch) + size_t(i) * 4, 4);
-                ++qi;
-            }
-    }
-#ifndef __AVX2__
-    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
-    const T threshold = T(bound);
-    for (uint32_t i = 0; i < n; ++i) {
-        const T value = b.data[i], error = value - input[i], magnitude = std::fabs(error);
-        if (!std::isfinite(error)) fail("nonfinite synthesis/correction unsupported in portable profile");
-        if (magnitude < threshold ||
-            (magnitude == threshold && within_bound(double(value), double(input[i]), bound)))
-            continue;
-        if (!within_bound(double(T(value - error)), double(input[i]), bound))
-            fail("native repair cannot meet strict bound for this input");
-        b.pidx[np] = i;
-        b.errors[np++] = error;
-    }
-#endif
+
+    // Quantization also reconstructs the coefficients used by the verification IDWT.
+    dwt(input, b, c, lx, lz, dyadic);
+    const uint32_t num_quant_outliers = quantize_morton(b, c, bz, q, inv_q);
+    const T *reconstructed = idwt(b, c, lx, lz, dyadic, b.errors);
+    const uint32_t num_pwe = collect_pwe(input, reconstructed, n, bound, b);
+    order_quant_outliers(b, n, num_quant_outliers);
+
     // Match the existing GPU's finite auxiliary-buffer domain explicitly.
-    if (nq > max_quant_outliers || np > max_pwe_count) fail("portable GPU side-channel capacity exceeded");
+    if (num_quant_outliers > max_quant_outliers || num_pwe > max_pwe_count)
+        fail("portable GPU side-channel capacity exceeded");
     const size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
     const double repair_step = bound * 1.875;
-    const size_t raw = mul(np, sizeof(T)), native = align(mul(np, 4)) + align(raw);
-    const size_t candidate = np > 1 && std::isfinite(repair_step)
-                                 ? pack_repairs(b.pidx, b.errors, np, repair_step, nullptr)
+    const size_t raw = mul(num_pwe, sizeof(T)), native = align(mul(num_pwe, 4)) + align(raw);
+    const size_t candidate = num_pwe > 1 && std::isfinite(repair_step)
+                                 ? pack_repairs(b.pidx, b.errors, num_pwe, repair_step, nullptr)
                                  : native;
     const bool packed = align(candidate) < native;
     const size_t pb = packed ? candidate : raw;
-    size_t pi = align(add(BlobSize, wb)), pe = align(add(pi, packed ? 0 : mul(np, 4))),
-           qo = align(add(pe, pb)), qv = align(add(qo, mul(nq, 4))), end = align(add(qv, mul(nq, 4)));
+    const size_t pi = align(add(BlobSize, wb));
+    const size_t pe = align(add(pi, packed ? 0 : mul(num_pwe, 4)));
+    const size_t qo = align(add(pe, pb));
+    const size_t qv = align(add(qo, mul(num_quant_outliers, 4)));
+    const size_t end = align(add(qv, mul(num_quant_outliers, 4)));
     if (end > cap) fail("archive capacity too small");
     out[0] =
         WaltzBlobHeader::pack_flags(dyadic, sizeof(T), packed ? PweEncoding::Packed : PweEncoding::Native);
@@ -301,18 +240,18 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     wr32(out + BlobPweBytes, uint32_t(pb));
     pw::put(out + BlobQuantum, pw::raw(quantum), sizeof(quantum));
     pw::put(out + BlobWzpBytes, wb, sizeof(uint64_t));
-    wr32(out + BlobPweCount, np);
-    wr32(out + BlobQoutCount, nq);
+    wr32(out + BlobPweCount, num_pwe);
+    wr32(out + BlobQoutCount, num_quant_outliers);
     std::memset(out + BlobSize + wb, 0, pi - BlobSize - wb);
     std::memset(out + pi, 0, end - pi);
     if (packed)
-        pack_repairs(b.pidx, b.errors, np, repair_step, out + pe);
+        pack_repairs(b.pidx, b.errors, num_pwe, repair_step, out + pe);
     else
-        for (uint32_t i = 0; i < np; ++i) {
+        for (uint32_t i = 0; i < num_pwe; ++i) {
             wr32(out + pi + size_t(i) * 4, b.pidx[i]);
             pw::put(out + pe + size_t(i) * sizeof(T), pw::raw(b.errors[i]), sizeof(T));
         }
-    for (uint32_t i = 0; i < nq; ++i) {
+    for (uint32_t i = 0; i < num_quant_outliers; ++i) {
         wr32(out + qo + size_t(i) * 4, b.qidx[i]);
         wr32(out + qv + size_t(i) * 4, b.qval[i]);
     }
@@ -341,6 +280,12 @@ void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_
         }
     }
 }
+
+template<class T>
+void apply_pwe(T *data, const uint32_t *indices, const T *errors, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) data[indices[i]] -= errors[i];
+}
+
 template <class T>
 size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) try {
     check_buffers(c, out, in, size);
@@ -367,27 +312,27 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     if (!(quantum > 0) || !std::isfinite(quantum) || !(q > T(0)) || !std::isfinite(q))
         fail("invalid quantum");
     const uint64_t w64 = pw::get(in + BlobWzpBytes, sizeof(uint64_t));
-    uint32_t np = rd32(in + BlobPweCount), nq = rd32(in + BlobQoutCount), pb = rd32(in + BlobPweBytes);
-    if (w64 > UINT32_MAX || np > n || nq > n) fail("invalid section counts");
-    size_t wb = size_t(w64), pi = align(add(BlobSize, wb)), pe = align(add(pi, compact ? 0 : mul(np, 4))),
-           qo = align(add(pe, pb)), qv = align(add(qo, mul(nq, 4))), end = align(add(qv, mul(nq, 4)));
+    const uint32_t num_pwe = rd32(in + BlobPweCount);
+    const uint32_t num_quant_outliers = rd32(in + BlobQoutCount);
+    const uint32_t pb = rd32(in + BlobPweBytes);
+    if (w64 > UINT32_MAX || num_pwe > n || num_quant_outliers > n) fail("invalid section counts");
+    const size_t wb = size_t(w64);
+    const size_t pi = align(add(BlobSize, wb));
+    const size_t pe = align(add(pi, compact ? 0 : mul(num_pwe, 4)));
+    const size_t qo = align(add(pe, pb));
+    const size_t qv = align(add(qo, mul(num_quant_outliers, 4)));
+    const size_t end = align(add(qv, mul(num_quant_outliers, 4)));
     if (end != size) fail("truncated archive or trailing data");
-    if (!compact && pb != size_t(np) * sizeof(T)) fail("invalid native correction section");
-    if (compact && (!np || pb < 8 + size_t(pw::groups(np)) * 4 ||
-                    align(pb) >= align(mul(np, 4)) + align(mul(np, sizeof(T)))))
+    if (!compact && pb != size_t(num_pwe) * sizeof(T)) fail("invalid native correction section");
+    if (compact && (!num_pwe || pb < 8 + size_t(pw::groups(num_pwe)) * 4 ||
+                    align(pb) >= align(mul(num_pwe, 4)) + align(mul(num_pwe, sizeof(T)))))
         fail("invalid compact correction section");
     Buffers<T> b = buffers<T>(c, bz);
     wzp_decode(in + BlobSize, wb, n, b.mag, b.sign);
-#ifdef __AVX2__
-    simd::restore(b, c, bz, q);
-#else
-    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
-        const T value = T(b.mag[packed]) * q;
-        b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
-    });
-#endif
-    validate_indices(in + qo, nq, n, b.seen);
-    for (uint32_t i = 0; i < nq; ++i) {
+    dequantize_morton(b, c, bz, q);
+
+    validate_indices(in + qo, num_quant_outliers, n, b.seen);
+    for (uint32_t i = 0; i < num_quant_outliers; ++i) {
         uint32_t idx = rd32(in + qo + size_t(i) * 4), v = rd32(in + qv + size_t(i) * 4);
         if (v <= 65535 || v > INT32_MAX) fail("invalid quantization outlier");
         T x = T(v) * q;
@@ -395,36 +340,25 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     }
     // Validate repairs before synthesis or exposing caller output.
     if (compact)
-        unpack_repairs(in + pe, pb, np, n, b.pidx, b.errors);
+        unpack_repairs(in + pe, pb, num_pwe, n, b.pidx, b.errors);
     else {
-        validate_indices(in + pi, np, n, b.seen);
-        for (uint32_t i = 0; i < np; ++i) {
+        validate_indices(in + pi, num_pwe, n, b.seen);
+        for (uint32_t i = 0; i < num_pwe; ++i) {
             b.pidx[i] = rd32(in + pi + size_t(i) * 4);
             b.errors[i] = pw::real<T>(pw::get(in + pe + size_t(i) * sizeof(T), sizeof(T)));
             if (!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
-#ifdef __AVX2__
-    // Write directly only if the synthesis cannot overflow. Each inverse
-    // axis (scaling and four lifting steps) grows the infinity norm by
-    // less than 32. Allow 31 bits for signed magnitudes plus headroom
-    // for rounding and the final repair. Keep suspect streams in scratch
-    // so the caller's output remains unchanged on failure.
-    const T largest = std::numeric_limits<T>::max();
-    bool direct = !(uintptr_t(out) % alignof(T)) && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
-    for (uint32_t i = 0; direct && i < np; i++) direct = std::fabs(b.errors[i]) <= largest / 2;
-    T *dst = direct ? out : (!dyadic && lz && lx ? b.data : b.scratch);
-    simd::inverse(b, c, lx, lz, dyadic, dst);
-    b.data = dst;
-#else
-    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
-#endif
-    for (uint32_t i = 0; i < np; ++i) b.data[b.pidx[i]] = b.data[b.pidx[i]] - b.errors[i];
-#ifdef __AVX2__
-    if (direct) return c.bytes();
-#endif
-    if (!all_finite(b.data, n)) fail("nonfinite reconstruction");
-    if (out != b.data) std::memcpy(out, b.data, c.bytes());
+
+    // The two quantization outlier arrays can now serve as IDWT low-band storage.
+    T *bands = reinterpret_cast<T *>(b.qidx);
+    T *dst = direct_output(out, q, lx, lz, b.errors, num_pwe);
+    T *reconstructed = idwt(b, c, lx, lz, dyadic, bands, dst);
+    apply_pwe(reconstructed, b.pidx, b.errors, num_pwe);
+    if (reconstructed != out) {
+        if (!all_finite(reconstructed, n)) fail("nonfinite reconstruction");
+        std::memcpy(out, reconstructed, c.bytes());
+    }
     return c.bytes();
 } catch (...) {
     return save_error();

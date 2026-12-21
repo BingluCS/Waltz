@@ -11,8 +11,9 @@ namespace WALTZ {
 // A validation-only pass supplies null destinations. No array is allocated
 // based on counts from the file.
 template <class T>
-void unpack_repairs(const uint8_t *src, size_t bytes, unsigned np, unsigned volume, uint32_t *idx, T *val) {
-    const unsigned ng = packed_pwe::groups(np);
+void unpack_repairs(const uint8_t *src, size_t bytes, unsigned num_pwe, unsigned volume,
+                    uint32_t *idx, T *val) {
+    const unsigned ng = packed_pwe::groups(num_pwe);
     size_t offset = 8 + size_t(ng) * 4;
     auto require = [](bool condition) {
         if (!condition) throw std::runtime_error("invalid packed PWE record");
@@ -22,7 +23,7 @@ void unpack_repairs(const uint8_t *src, size_t bytes, unsigned np, unsigned volu
     require(step > 0 && std::isfinite(step));
     uint64_t previous = 0;
     for (unsigned g = 0; g < ng; ++g) {
-        const unsigned n = std::min(128u, np - 128 * g);
+        const unsigned n = std::min(128u, num_pwe - 128 * g);
         require(packed_pwe::get(src + 8 + 4 * g, 4) == offset && bytes - offset >= 8 + sizeof(T));
         const uint8_t *p = src + offset;
         auto d = packed_pwe::descriptor<T>(p);

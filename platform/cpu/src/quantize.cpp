@@ -17,17 +17,17 @@ namespace waltz_cpu_detail {
 namespace {
 
 template <class T>
-bool scalar(T* data, std::uint32_t begin, std::uint32_t n, T q, T inv,
+bool scalar(T* data, std::uint32_t begin, std::uint32_t n, T q, T inv_q,
               std::int32_t* codes) noexcept {
     for (uint32_t i = begin; i < n; ++i)
-        if (!quantize_one(data[i], q, inv, codes[i])) return false;
+        if (!quantize_one(data[i], q, inv_q, codes[i])) return false;
     return true;
 }
 
 #ifdef __AVX512F__
-bool vector_quantize(float *data, std::uint32_t n, float q, float inv, std::int32_t *codes) noexcept {
+bool vector_quantize(float *data, std::uint32_t n, float q, float inv_q, std::int32_t *codes) noexcept {
     uint32_t i = 0;
-    const __m512 quantum = _mm512_set1_ps(q), reciprocal = _mm512_set1_ps(inv);
+    const __m512 quantum = _mm512_set1_ps(q), reciprocal = _mm512_set1_ps(inv_q);
     for (; i < (n & ~15u); i += 16) {
         const __m512 val = _mm512_loadu_ps(data + i);
         // For reciprocal step sizes these tiny inputs always round to zero.
@@ -44,25 +44,25 @@ bool vector_quantize(float *data, std::uint32_t n, float q, float inv, std::int3
         _mm512_storeu_si512(codes + i, c);
         _mm512_storeu_ps(data + i, _mm512_mul_ps(_mm512_cvtepi32_ps(c), quantum));
     }
-    return scalar(data, i, n, q, inv, codes);
+    return scalar(data, i, n, q, inv_q, codes);
 }
 
-bool vector_quantize(double *data, std::uint32_t n, double q, double inv, std::int32_t *codes) noexcept {
+bool vector_quantize(double *data, std::uint32_t n, double q, double inv_q, std::int32_t *codes) noexcept {
     uint32_t i = 0;
     for (; i < (n & ~7u); i += 8) {
-        const __m512d u = _mm512_mul_pd(_mm512_loadu_pd(data + i), _mm512_set1_pd(inv));
+        const __m512d u = _mm512_mul_pd(_mm512_loadu_pd(data + i), _mm512_set1_pd(inv_q));
         if (_mm512_cmp_pd_mask(_mm512_abs_pd(u), _mm512_set1_pd(0x1p63), _CMP_LT_OQ) != 255) return false;
         const __m256i c = _mm512_cvtpd_epi32(_mm512_min_pd(_mm512_max_pd(u, _mm512_set1_pd(-double(INT32_MAX))),
                                                   _mm512_set1_pd(double(INT32_MAX))));
         _mm256_storeu_si256((__m256i *)(codes + i), c);
         _mm512_storeu_pd(data + i, _mm512_mul_pd(_mm512_cvtepi32_pd(c), _mm512_set1_pd(q)));
     }
-    return scalar(data, i, n, q, inv, codes);
+    return scalar(data, i, n, q, inv_q, codes);
 }
 
 #elif defined(__AVX2__)
-bool vector_quantize(float* data, std::uint32_t n, float q, float inv, std::int32_t* codes) noexcept {
-    const __m256 reciprocal = _mm256_set1_ps(inv), quantum = _mm256_set1_ps(q);
+bool vector_quantize(float* data, std::uint32_t n, float q, float inv_q, std::int32_t* codes) noexcept {
+    const __m256 reciprocal = _mm256_set1_ps(inv_q), quantum = _mm256_set1_ps(q);
     const __m256 sign_clear = _mm256_castsi256_ps(_mm256_set1_epi32(INT32_MAX));
     const __m256 int64_limit = _mm256_set1_ps(0x1p63f);
     // INT32_MAX rounds to 2^31 in FP32, which cvtps_epi32 cannot represent.
@@ -89,11 +89,11 @@ bool vector_quantize(float* data, std::uint32_t n, float q, float inv, std::int3
         // from a negative half tie. q is positive, so the multiply retains +0.
         _mm256_storeu_ps(data + i, _mm256_mul_ps(_mm256_cvtepi32_ps(code), quantum));
     }
-    return scalar(data, i, n, q, inv, codes);
+    return scalar(data, i, n, q, inv_q, codes);
 }
 
-bool vector_quantize(double* data, std::uint32_t n, double q, double inv, std::int32_t* codes) noexcept {
-    const __m256d reciprocal = _mm256_set1_pd(inv), quantum = _mm256_set1_pd(q);
+bool vector_quantize(double* data, std::uint32_t n, double q, double inv_q, std::int32_t* codes) noexcept {
+    const __m256d reciprocal = _mm256_set1_pd(inv_q), quantum = _mm256_set1_pd(q);
     const __m256d sign_clear = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_MAX));
     const __m256d int64_limit = _mm256_set1_pd(0x1p63);
     const __m256d low = _mm256_set1_pd(-double(INT32_MAX));
@@ -112,20 +112,21 @@ bool vector_quantize(double* data, std::uint32_t n, double q, double inv, std::i
         _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + i), code);
         _mm256_storeu_pd(data + i, _mm256_mul_pd(_mm256_cvtepi32_pd(code), quantum));
     }
-    return scalar(data, i, n, q, inv, codes);
+    return scalar(data, i, n, q, inv_q, codes);
 }
 #endif
 } // namespace
 
 template<class T>
-bool quantize(T* data, uint32_t n, T q, T inv, int32_t* codes) noexcept {
+bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept {
     if (!n) return true;
-    if (!data || !codes || !(q > 0) || !std::isfinite(q) || inv < 0 || !std::isfinite(inv) || !environment_ok())
+    if (!data || !codes || !(q > 0) || !std::isfinite(q) ||
+        inv_q < 0 || !std::isfinite(inv_q) || !environment_ok())
         return false;
 #ifdef __AVX2__
-    return vector_quantize(data, n, q, inv, codes);
+    return vector_quantize(data, n, q, inv_q, codes);
 #else
-    return scalar(data, 0, n, q, inv, codes);
+    return scalar(data, 0, n, q, inv_q, codes);
 #endif
 }
 

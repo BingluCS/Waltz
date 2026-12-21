@@ -47,9 +47,9 @@ struct Buffer {
 };
 
 template <class T>
-bool oracle(T* values, uint32_t n, T q, T inv, int32_t* codes) {
+bool oracle(T* values, uint32_t n, T q, T inv_q, int32_t* codes) {
     for (uint32_t i = 0; i < n; ++i) {
-        const T scaled = values[i] * inv;
+        const T scaled = values[i] * inv_q;
         if (!std::isfinite(scaled) || std::fabs(scaled) >= T(0x1p63)) return false;
         const long long v = std::llrint(scaled);
         const bool negative = v < 0;
@@ -64,7 +64,7 @@ bool oracle(T* values, uint32_t n, T q, T inv, int32_t* codes) {
 using waltz_cpu_detail::quantize;
 
 template <class T>
-void compare(const T* source, uint32_t n, T q, T inv, bool unaligned) {
+void compare(const T* source, uint32_t n, T q, T inv_q, bool unaligned) {
     ++cases;
     Buffer actual(size_t(n) * sizeof(T), unaligned ? sizeof(T) : 0), expected(actual.size);
     Buffer actual_codes(size_t(n) * sizeof(int32_t), unaligned ? sizeof(int32_t) : 0), expected_codes(actual_codes.size);
@@ -72,8 +72,10 @@ void compare(const T* source, uint32_t n, T q, T inv, bool unaligned) {
         std::memcpy(actual.data, source, actual.size);
         std::memcpy(expected.data, source, actual.size);
     }
-    const bool want = oracle(reinterpret_cast<T*>(expected.data), n, q, inv, reinterpret_cast<int32_t*>(expected_codes.data));
-    const bool got = quantize(reinterpret_cast<T*>(actual.data), n, q, inv, reinterpret_cast<int32_t*>(actual_codes.data));
+    const bool want = oracle(reinterpret_cast<T*>(expected.data), n, q, inv_q,
+                             reinterpret_cast<int32_t*>(expected_codes.data));
+    const bool got = quantize(reinterpret_cast<T*>(actual.data), n, q, inv_q,
+                              reinterpret_cast<int32_t*>(actual_codes.data));
     check(want == got, "domain status equals scalar llrint oracle");
     if (want && got) {
         const bool integers = !std::memcmp(expected_codes.data, actual_codes.data, actual_codes.size);
@@ -85,8 +87,8 @@ void compare(const T* source, uint32_t n, T q, T inv, bool unaligned) {
                 const int32_t a = reinterpret_cast<int32_t*>(actual_codes.data)[i];
                 const int32_t b = reinterpret_cast<int32_t*>(expected_codes.data)[i];
                 if (a != b || std::memcmp(actual.data + size_t(i) * sizeof(T), expected.data + size_t(i) * sizeof(T), sizeof(T))) {
-                    std::fprintf(stderr, "  f%zu n=%u first=%u src=%.17g q=%.17g inv=%.17g got=%d want=%d\n",
-                                 sizeof(T) * 8, n, i, double(source[i]), double(q), double(inv), a, b);
+                    std::fprintf(stderr, "  f%zu n=%u first=%u src=%.17g q=%.17g inv_q=%.17g got=%d want=%d\n",
+                                 sizeof(T) * 8, n, i, double(source[i]), double(q), double(inv_q), a, b);
                     break;
                 }
             }
@@ -130,7 +132,7 @@ void type_suite() {
         for (uint32_t n = 1; n <= 19; ++n) compare(rotated, n, T(0.25), T(1), bool(offset & 1));
     }
     const uint32_t counts[] = {31, 32, 33, 127, 128, 129, 8191, 8192, 8193, 65549};
-    struct Parameters { T q, inv; };
+    struct Parameters { T q, inv_q; };
     const Parameters params[] = {{T(1), T(1)}, {T(0.0015), T(1.0 / 0.0015)},
                                  {T(1e-30), T(1e30)}, {T(1e30), T(1e-30)},
                                  {std::numeric_limits<T>::denorm_min(), T(1)},
@@ -144,10 +146,10 @@ void type_suite() {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
                 double desired = double(int64_t(rng) - INT64_C(2147483648)) / 8;
                 if (i % 17 == 0) desired *= 65536; // safely inside int64, above int32
-                values[i] = p.inv == T(0) ? T(desired) : T(T(desired) / p.inv);
+                values[i] = p.inv_q == T(0) ? T(desired) : T(T(desired) / p.inv_q);
             }
-            compare(values, n, p.q, p.inv, false);
-            compare(values, n, p.q, p.inv, true);
+            compare(values, n, p.q, p.inv_q, false);
+            compare(values, n, p.q, p.inv_q, true);
         }
     }
     const T rejected[] = {wide_limit, -wide_limit, std::nextafter(wide_limit, std::numeric_limits<T>::infinity()),

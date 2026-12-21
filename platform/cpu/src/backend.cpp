@@ -1,20 +1,64 @@
 #include "backend.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
-#include "blocked_transform.hpp"
 
-namespace waltz_cpu_detail::simd {
-[[noreturn]] static void fail(const char *s) {
-    throw std::runtime_error(s);
+#ifdef __AVX2__
+#include "blocked_transform.hpp"
+#endif
+
+namespace waltz_cpu_detail {
+
+template<class T>
+void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic) {
+#ifdef __AVX2__
+    // Reuse the repair buffer for low bands before PWE collection.
+    tile::run<T, false>(input, b.data, b.scratch, c, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
+#else
+    std::memcpy(b.data, input, c.num * sizeof(T));
+    waltz_cpu::transform<T, false>(b.data, b.scratch, c, lx, lz, dyadic);
+#endif
 }
+
+template<class T>
+T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe) {
+#ifdef __AVX2__
+    // Each inverse axis grows the infinity norm by less than 32. Reserve
+    // 31 bits for magnitude plus two bits for rounding and the final repair.
+    const T largest = std::numeric_limits<T>::max();
+    if (uintptr_t(out) % alignof(T) || !(q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz))))
+        return nullptr;
+    for (uint32_t i = 0; i < num_pwe; ++i)
+        if (!(std::fabs(errors[i]) <= largest / 2)) return nullptr;
+    return out;
+#else
+    return nullptr; // Scalar lifting transforms the coefficient array in place.
+#endif
+}
+
+template<class T>
+T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output) {
+#ifdef __AVX2__
+    // Plane synthesis with both passes uses scratch for the intermediate XY result.
+    if (!output) output = (!dyadic && lz && lx) ? b.data : b.scratch;
+    tile::run<T, true>(b.data, b.data, b.scratch, c, lx, lz, dyadic, tile::NoHook{}, output, bands);
+    return output;
+#else
+    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
+    return b.data;
+#endif
+}
+
+#ifdef __AVX2__
 using U = uint32_t;
 using H = uint16_t;
+
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
-template <class T> U pack_q(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T inv) {
+template<class T>
+U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T inv_q) {
+    tile::activity.init(cfg, bz);
     const U n = U(cfg.num);
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     U bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
@@ -33,10 +77,11 @@ template <class T> U pack_q(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T i
         for (U row = 0; row < bricks / bx; row++) {
             U y0 = row % by * 16, z0 = row / by * bz;
             U h = std::min(16U, cfg.dimy - y0), dep = std::min(bz, cfg.dimz - z0);
+            // Quantize and write back code * q for IDWT, then pack this row in Morton order.
             for (U z = 0; z < dep; z++) {
                 size_t a = plane * (z0 + z) + size_t(cfg.dimx) * y0;
                 U len = cfg.dimx * h;
-                bad |= !quantize(b.data + a, len, q, inv, codes + a);
+                bad |= !quantize(b.data + a, len, q, inv_q, codes + a);
             }
             if (bad) continue; // The quantizer may have stopped before filling codes.
             for (U x0 = 0; x0 < cfg.dimx; x0 += 16) {
@@ -123,66 +168,22 @@ template <class T> U pack_q(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T i
             }
         }
     }
-    if (bad) fail("coefficient out of domain");
-    U nq = 0;
+    if (bad) throw std::runtime_error("coefficient out of domain");
+    U num_quant_outliers = 0;
     for (auto &v : excess)
         for (auto p : v) {
-            b.qidx[nq] = p.first;
-            b.qval[nq++] = p.second;
+            b.qidx[num_quant_outliers] = p.first;
+            b.qval[num_quant_outliers++] = p.second;
         }
-    return nq;
+    return num_quant_outliers;
 }
-template <class T> struct Repair {
-    const T *in;
-    T *rec;
-    double bound;
-    Buffers<T> b;
-    U n;
-    int bx;
-    std::vector<U> counts;
-    std::atomic<bool> bad{false};
-    Repair(const T *in, T *rec, double d, Buffers<T> b, U n, int x)
-        : in(in), rec(rec), bound(d), b(b), n(n), bx(x), counts((size_t(n) + x - 1) / x) {}
-    void collect(U off, U count, U slot) {
-        U m = 0;
-        if (collect_repairs(in + off, rec + off, count, bound, b.pidx + off, b.errors + off, &m)) {
-            for (U i = 0; i < m; i++) b.pidx[off + i] += off;
-        } else {
-            m = 0;
-            for (U i = off; i < off + count; i++) {
-                T v = rec[i], e = v - in[i];
-                if (!std::isfinite(e)) {
-                    bad = true;
-                    break;
-                }
-                if (std::fabs(e) < T(bound) || (std::fabs(e) == T(bound) && within_bound(v, in[i], bound)))
-                    continue;
-                if (!within_bound(T(v - e), in[i], bound)) {
-                    bad = true;
-                    break;
-                }
-                b.pidx[off + m] = i;
-                b.errors[off + m++] = e;
-            }
-        }
-        counts[slot] = m;
-    }
-    U merge(U stride) {
-        if (bad.load()) fail("nonfinite or unrecoverable repair");
-        U np = 0, cols = tile::ceildiv(stride, bx);
-        for (U j = 0; j < counts.size(); j++)
-            if (U m = counts[j]) {
-                U off = j / cols * stride + j % cols * bx;
-                memmove(b.pidx + np, b.pidx + off, 4 * m);
-                memmove(b.errors + np, b.errors + off, sizeof(T) * m);
-                np += m;
-            }
-        return np;
-    }
-};
-template <class T>
-void inverse_reorder(const uint16_t *ranks, const WaltzConfig& cfg, uint32_t bz, const uint16_t *mag, const uint32_t *sign,
-                     T *output, T q) {
+
+template<class T>
+void dequantize_morton(Buffers<T> b, const WaltzConfig& cfg, U bz, T q) {
+    tile::activity.init(cfg, bz);
+    const uint16_t *ranks = b.rank, *mag = b.mag;
+    const uint32_t *sign = b.sign;
+    T *output = b.data;
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     uint32_t bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
     auto live = tile::activity.nz.data();
@@ -275,38 +276,60 @@ void inverse_reorder(const uint16_t *ranks, const WaltzConfig& cfg, uint32_t bz,
                     }
     }
 }
-
-template <class T>
-void forward(Buffers<T> b, const WaltzConfig& cfg, U bz, int lx, int lz, bool dyadic, const T *input,
-             T q, T inv, double bound, U &nq, U &np) {
-    const U n = U(cfg.num);
-    // Repair values are collected only after both transforms finish.
-    tile::run<T, false>(input, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
-    tile::activity.init(cfg, bz);
-    nq = pack_q(b, cfg, bz, q, inv);
-    T *target = (!dyadic && lz && lx) ? b.data : b.scratch;
-    tile::run<T, true>(b.data, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, target, b.errors);
-    constexpr U chunk = 65536;
-    Repair<T> r(input, target, bound, b, n, chunk);
-#pragma omp parallel for schedule(static)
-    for (size_t j = 0; j < r.counts.size(); j++) r.collect(j * chunk, std::min<U>(chunk, n - j * chunk), j);
-    np = r.merge(chunk);
-}
-template <class T> void restore(Buffers<T> b, const WaltzConfig& cfg, U bz, T q) {
-    tile::activity.init(cfg, bz);
-    inverse_reorder(b.rank, cfg, bz, b.mag, b.sign, b.data, q);
-}
-template <class T> void inverse(Buffers<T> b, const WaltzConfig& cfg, int lx, int lz, bool dyadic, T *out) {
-    // During decompression the two consecutive n * sizeof(uint32_t)
-    // outlier slots in the aligned slab are unused, even for FP64.
-    auto *bands = reinterpret_cast<T *>(b.qidx);
-    tile::run<T, true>(b.data, b.data, b.scratch, cfg, lx, lz, dyadic, tile::NoHook{}, out, bands);
+#else
+template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uint32_t bz, F fn) {
+    size_t base = 0, plane = size_t(c.dimx) * c.dimy;
+    for (uint32_t z0 = 0; z0 < c.dimz; z0 += bz)
+        for (uint32_t y0 = 0; y0 < c.dimy; y0 += 16)
+            for (uint32_t x0 = 0; x0 < c.dimx; x0 += 16) {
+                uint32_t nx = std::min(16U, c.dimx - x0), ny = std::min(16U, c.dimy - y0),
+                         nz = std::min(bz, c.dimz - z0);
+                unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
+                const uint16_t *r = rank + s * 8192;
+                for (uint32_t z = 0; z < nz; ++z)
+                    for (uint32_t y = 0; y < ny; ++y)
+                        for (uint32_t x = 0; x < nx; ++x)
+                            fn((z0 + z) * plane + size_t(y0 + y) * c.dimx + x0 + x,
+                               base + r[(z * ny + y) * nx + x]);
+                base += size_t(nx) * ny * nz;
+            }
 }
 
-template <class T> bool all_equal(const T *input, size_t n, T value) {
+template<class T>
+uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q, T inv_q) {
+    const uint32_t n = uint32_t(c.num);
+    uint32_t num_quant_outliers = 0;
+    std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
+    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
+        int32_t code;
+        if (!quantize_one(b.data[at], q, inv_q, code))
+            throw std::runtime_error("coefficient exceeds quantization range");
+        const uint32_t mag = uint32_t(std::abs(code));
+        b.mag[packed] = uint16_t(std::min(mag, 65535u));
+        if (code < 0) b.sign[packed / 32] |= 1U << (packed % 32);
+        if (mag > 65535) {
+            b.qidx[num_quant_outliers] = uint32_t(at);
+            b.qval[num_quant_outliers++] = uint32_t(mag);
+        }
+    });
+    return num_quant_outliers;
+}
+
+template<class T>
+void dequantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q) {
+    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
+        const T value = T(b.mag[packed]) * q;
+        b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
+    });
+}
+#endif
+
+template<class T>
+bool all_equal(const T *input, size_t n, T value) {
+    size_t i = 0;
+#ifdef __AVX2__
     using V = typename tile::Vec<T>::V;
     constexpr size_t lanes = tile::Vec<T>::W;
-    size_t i = 0;
     for (; i + lanes <= n; i += lanes) {
         const V x = tile::Vec<T>::load(input + i);
 #ifdef __AVX512F__
@@ -319,45 +342,64 @@ template <class T> bool all_equal(const T *input, size_t n, T value) {
         if (_mm256_movemask_epi8(reinterpret_cast<__m256i>(x != value))) return false;
 #endif
     }
+#endif
     for (; i < n; ++i)
         if (input[i] != value) return false;
     return true;
 }
 
-// Reduce full vectors. The scalar path handles the remaining samples.
-template <class T> size_t extrema(const T *input, size_t n, T &lo, T &hi) {
+template<class T>
+double value_range(const T* input, size_t n) {
+    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
+        throw std::invalid_argument("Expected a nonempty CPU array");
+    T lo = input[0], hi = input[0];
+    size_t i = 0;
+#ifdef __AVX2__
     using V = typename tile::Vec<T>::V;
     constexpr size_t lanes = tile::Vec<T>::W;
-    const size_t end = n - n % lanes;
-    if (!end) return 0;
-    V low = tile::Vec<T>::load(input);
-    V high = low;
-    auto nan = low != low;
-    for (size_t i = lanes; i < end; i += lanes) {
-        const V x = tile::Vec<T>::load(input + i);
-        nan |= x != x; // A later minimum or maximum can hide a NaN.
-        low = low < x ? low : x;
-        high = high > x ? high : x;
+    if (n >= lanes) {
+        V low = tile::Vec<T>::load(input);
+        V high = low;
+        auto nan = low != low;
+        for (i = lanes; i + lanes <= n; i += lanes) {
+            const V x = tile::Vec<T>::load(input + i);
+            nan |= x != x; // A later minimum or maximum can hide a NaN.
+            low = low < x ? low : x;
+            high = high > x ? high : x;
+        }
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            if (nan[lane]) throw std::invalid_argument("Non-finite input");
+            lo = std::min(lo, low[lane]);
+            hi = std::max(hi, high[lane]);
+        }
     }
-    for (size_t i = 0; i < lanes; ++i) {
-        if (nan[i]) throw std::invalid_argument("Non-finite input");
-        lo = std::min(lo, low[i]);
-        hi = std::max(hi, high[i]);
+#endif
+    for (; i < n; ++i) {
+        const T x = input[i];
+        if (!std::isfinite(x)) throw std::invalid_argument("Non-finite input");
+        lo = std::min(lo, x);
+        hi = std::max(hi, x);
     }
-    return end;
+    if (!std::isfinite(lo) || !std::isfinite(hi)) throw std::invalid_argument("Non-finite input");
+    const double range = double(hi) - double(lo);
+    if (!std::isfinite(range)) throw std::range_error("Field range exceeds double");
+    return range == 0 ? 0.0 : range;
 }
 
-template void forward<float>(Buffers<float>, const WaltzConfig&, U, int, int, bool, const float *,
-                            float, float, double, U &, U &);
-template void restore<float>(Buffers<float>, const WaltzConfig&, U, float);
-template void inverse<float>(Buffers<float>, const WaltzConfig&, int, int, bool, float *);
-template bool all_equal<float>(const float *, size_t, float);
-template size_t extrema<float>(const float *, size_t, float &, float &);
+template void dwt(const float*, Buffers<float>, const WaltzConfig&, int, int, bool);
+template uint32_t quantize_morton(Buffers<float>, const WaltzConfig&, uint32_t, float, float);
+template void dequantize_morton(Buffers<float>, const WaltzConfig&, uint32_t, float);
+template float* direct_output(float*, float, int, int, const float*, uint32_t);
+template float* idwt(Buffers<float>, const WaltzConfig&, int, int, bool, float*, float*);
+template bool all_equal(const float*, size_t, float);
+template double value_range(const float*, size_t);
 
-template void forward<double>(Buffers<double>, const WaltzConfig&, U, int, int, bool, const double *,
-                            double, double, double, U &, U &);
-template void restore<double>(Buffers<double>, const WaltzConfig&, U, double);
-template void inverse<double>(Buffers<double>, const WaltzConfig&, int, int, bool, double *);
-template bool all_equal<double>(const double *, size_t, double);
-template size_t extrema<double>(const double *, size_t, double &, double &);
-} // namespace waltz_cpu_detail::simd
+template void dwt(const double*, Buffers<double>, const WaltzConfig&, int, int, bool);
+template uint32_t quantize_morton(Buffers<double>, const WaltzConfig&, uint32_t, double, double);
+template void dequantize_morton(Buffers<double>, const WaltzConfig&, uint32_t, double);
+template double* direct_output(double*, double, int, int, const double*, uint32_t);
+template double* idwt(Buffers<double>, const WaltzConfig&, int, int, bool, double*, double*);
+template bool all_equal(const double*, size_t, double);
+template double value_range(const double*, size_t);
+
+} // namespace waltz_cpu_detail

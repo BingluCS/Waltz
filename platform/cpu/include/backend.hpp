@@ -51,8 +51,8 @@ inline bool within_bound(double a, double b, double bound) {
 
 // Scalar Morton traversal and incomplete SIMD vectors use identical rounding.
 template<class T>
-inline bool quantize_one(T& value, T q, T inv, int32_t& code) noexcept {
-    const T scaled = value * inv;
+inline bool quantize_one(T& value, T q, T inv_q, int32_t& code) noexcept {
+    const T scaled = value * inv_q;
     // Exclude NaN, infinity and LLONG_MIN before the signed conversion.
     if (!(std::fabs(scaled) < T(0x1p63))) return false;
     constexpr long long limit = INT32_MAX;
@@ -62,7 +62,7 @@ inline bool quantize_one(T& value, T q, T inv, int32_t& code) noexcept {
 }
 
 template<class T>
-bool quantize(T* data, uint32_t n, T q, T inv, int32_t* codes) noexcept;
+bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept;
 
 // Decode one brick. A false return leaves the output untouched for the scalar fallback.
 // sign_base is a coefficient index. Row and plane strides count output elements.
@@ -79,16 +79,24 @@ bool collect_repairs(const T* original, const T* reconstructed, uint32_t n, doub
                      uint32_t* indices, T* errors, uint32_t* count) noexcept;
 template<class T> bool all_finite(const T* values, uint32_t n) noexcept;
 
-#ifdef __AVX2__
-namespace simd {
-template <class T>
-void forward(Buffers<T>, const WaltzConfig&, uint32_t, int, int, bool, const T *, T, T,
-             double, uint32_t &, uint32_t &);
-template <class T> void restore(Buffers<T>, const WaltzConfig&, uint32_t, T);
-template <class T> void inverse(Buffers<T>, const WaltzConfig&, int, int, bool, T *);
-template <class T> size_t extrema(const T *, size_t, T &, T &);
-template <class T> bool all_equal(const T *input, size_t n, T value);
-}
-#endif
+// All CPU builds expose the same operations to the codec.
+template<class T> double value_range(const T *input, size_t n);
+template<class T> bool all_equal(const T *input, size_t n, T value);
+
+template<class T>
+void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic);
+template<class T>
+uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q, T inv_q);
+template<class T>
+void dequantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q);
+
+// A null destination keeps synthesis in the workspace. The caller always
+// consumes the pointer returned by idwt, including for in-place scalar lifting.
+template<class T>
+T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe);
+template<class T>
+T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output = nullptr);
+template<class T>
+uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double bound, Buffers<T> b);
 
 } // namespace waltz_cpu_detail

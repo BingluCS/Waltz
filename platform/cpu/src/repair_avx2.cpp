@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -239,6 +240,63 @@ bool collect_repairs(const T* original, const T* reconstructed, uint32_t n, doub
 #endif
 }
 
+// Also used for SIMD chunks with a difference on the rounded error bound.
+template<class T>
+static bool scalar_pwe(const T *input, const T *reconstructed, uint32_t begin, uint32_t end,
+                double bound, uint32_t *indices, T *errors, uint32_t& count) {
+    count = 0;
+    const T threshold = T(bound);
+    for (uint32_t i = begin; i < end; ++i) {
+        const T value = reconstructed[i], error = value - input[i], magnitude = std::fabs(error);
+        if (!std::isfinite(error)) return false;
+        if (magnitude < threshold ||
+            (magnitude == threshold && within_bound(double(value), double(input[i]), bound)))
+            continue;
+        if (!within_bound(double(T(value - error)), double(input[i]), bound))
+            return false;
+        indices[count] = i;
+        errors[count++] = error;
+    }
+    return true;
+}
+
+template<class T>
+uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double bound, Buffers<T> b) {
+    uint32_t num_pwe = 0;
+#ifdef __AVX2__
+    // Each chunk writes to its own slice, then the slices are compacted in input order.
+    constexpr uint32_t chunk = 65536;
+    std::vector<uint32_t> counts((size_t(n) + chunk - 1) / chunk);
+    int bad = 0;
+#pragma omp parallel for schedule(static) reduction(| : bad)
+    for (size_t j = 0; j < counts.size(); ++j) {
+        const uint32_t off = j * chunk;
+        const uint32_t len = std::min(chunk, n - off);
+        uint32_t *indices = b.pidx + off;
+        T *errors = b.errors + off;
+        uint32_t count = 0;
+        if (collect_repairs(input + off, reconstructed + off, len, bound, indices, errors, &count)) {
+            for (uint32_t i = 0; i < count; ++i) indices[i] += off;
+        } else {
+            bad |= !scalar_pwe(input, reconstructed, off, off + len, bound, indices, errors, count);
+        }
+        counts[j] = count;
+    }
+    if (bad) throw std::runtime_error("nonfinite or unrecoverable repair");
+    for (size_t j = 0; j < counts.size(); ++j) {
+        const uint32_t count = counts[j];
+        if (!count) continue;
+        std::memmove(b.pidx + num_pwe, b.pidx + j * chunk, count * sizeof(uint32_t));
+        std::memmove(b.errors + num_pwe, b.errors + j * chunk, count * sizeof(T));
+        num_pwe += count;
+    }
+#else
+    if (!scalar_pwe(input, reconstructed, 0, n, bound, b.pidx, b.errors, num_pwe))
+        throw std::runtime_error("nonfinite or unrecoverable repair");
+#endif
+    return num_pwe;
+}
+
 template<class T>
 bool all_finite(const T* values, uint32_t n) noexcept {
     if (!n) return true;
@@ -252,6 +310,8 @@ bool all_finite(const T* values, uint32_t n) noexcept {
 
 template bool collect_repairs(const float*, const float*, uint32_t, double, uint32_t*, float*, uint32_t*) noexcept;
 template bool collect_repairs(const double*, const double*, uint32_t, double, uint32_t*, double*, uint32_t*) noexcept;
+template uint32_t collect_pwe(const float*, const float*, uint32_t, double, Buffers<float>);
+template uint32_t collect_pwe(const double*, const double*, uint32_t, double, Buffers<double>);
 template bool all_finite(const float*, uint32_t) noexcept;
 template bool all_finite(const double*, uint32_t) noexcept;
 

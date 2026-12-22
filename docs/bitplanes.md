@@ -1,7 +1,7 @@
 # Sparse bitplane stream
 
 CUDA, HIP and CPU use the same little-endian format. A transform archive
-has a 32-byte header. Byte zero has tag `0x90` in bits 7–3. Bits 2, 1 and 0
+has a 32-byte header. Byte zero has tag `0x98` in bits 7–3. Bits 2, 1 and 0
 select FP64, packed pointwise repairs and dyadic lifting respectively. Bytes
 1–3 contain the XY and Z level counts and the reorder depth. The header
 also contains the repair byte count (offset 4), binary64 quantum (8),
@@ -56,6 +56,24 @@ bytes is stored verbatim. The repeated-bit form covers 5–27 occupied bytes
 when all are `0xff`. Other planes use a short descriptor when possible
 and the full byte mask otherwise. A chunk whose coded magnitudes would
 reach the raw length or the reserved length code uses raw storage.
+
+## Pointwise repairs
+
+Packed repairs start with one little-endian 32-bit offset per group of
+up to 128 repairs. Offsets are relative to the beginning of the repair
+section. Each group starts on a four-byte boundary and contains
+
+- the first sample index (four bytes), followed by one byte each for
+  gap width, residual width, shift and a reserved zero
+- the bitwise AND of all unsigned residual magnitudes (four or eight bytes)
+- the successive index differences minus one, packed at the group gap width
+- one token per residual, packed at the group residual width
+
+Both streams start at byte boundaries and use least-significant bits first.
+A token contains the sign in bit zero and the magnitude XOR the group base,
+shifted right by the number of shared low bits, in the remaining bits. The
+decoder restores the original floating-point bit pattern before subtraction.
+Group padding is zero. There is no residual quantization step.
 
 ## Reader contract
 

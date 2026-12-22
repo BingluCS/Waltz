@@ -12,10 +12,6 @@ namespace WALTZ {
 #define WALTZ_BLOB_HD
 #endif
 
-// Keep the CPU encoder within the same side-channel limits as CUDA and HIP.
-inline constexpr uint32_t max_pwe_count = 1u << 22;
-inline constexpr uint32_t max_quant_outliers = 1u << 20;
-
 enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 // Little-endian archive header; 8-byte-aligned sections follow:
 // WZP magnitude/sign stream, PWE indices/errors, quantization outlier indices/values.
@@ -23,7 +19,7 @@ enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 // Bits 7..3 select sparse bitplanes and all-level lifting. Bits 2..0 encode
 // FP64, packed repairs and the dyadic schedule, respectively.
 struct WaltzBlobHeader {
-    static constexpr uint8_t TransformTag = 0x90U;
+    static constexpr uint8_t TransformTag = 0x98U;
     uint8_t flags, levels_xy, levels_z, reorder_bz;
     uint32_t pwe_bytes;
     double q;

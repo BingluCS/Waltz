@@ -17,5 +17,10 @@ int main(void) {
         *Waltz_cpu_last_error() || memcmp(values, decoded, sizeof(values))) return 4;
     cfg.errorBoundMode = WALTZ_ABS;
     if (Waltz_cpu_compressed_buffer_capacity(&cfg) != sizeof(archive)) return 5;
+    // Fail inside the codec, then verify that the next success clears the error.
+    if (Waltz_cpu_compress(&cfg, values, archive, sizeof(archive) - 1) || !*Waltz_cpu_last_error()) return 6;
+    if (Waltz_cpu_decompress(&cfg, archive, used - 1, decoded, sizeof(decoded)) || !*Waltz_cpu_last_error()) return 7;
+    if (Waltz_cpu_value_range(values, 0, FP32) != -1.0 || !*Waltz_cpu_last_error()) return 8;
+    if (Waltz_cpu_value_range(values, 4, FP32) != 0 || *Waltz_cpu_last_error()) return 9;
     return 0;
 }

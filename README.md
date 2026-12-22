@@ -21,11 +21,12 @@ scalar, AVX2 and AVX-512 paths and a separate native AMD/DCU HIP backend.
   the archive header. Both fuse sign restoration, inverse Morton ordering and
   dequantization in the decoder. CPU workers use the same group ordering.
 - The encoder sorts repair and quantization-outlier records by index.
-  It packs repairs in groups of 128 when that saves space and stores them
-  at native precision otherwise. Both encodings preserve the same values.
+  It packs index gaps and the exact floating-point bits of each residual
+  in groups of 128. If packing saves no bytes after alignment, the encoder
+  writes the original indices and residuals directly.
 
 **Format change.** Transform archives use a 32-byte header with
-`(flags & 0xf8) == 0x90`. Readers reject the previous `0xd8` format.
+`(flags & 0xf8) == 0x98`. Readers reject older transform archives.
 To migrate old transform archives, decode them with the matching earlier
 release before recompressing. The [32-byte constant record](#constant-fields)
 is unchanged. CPU, CUDA and HIP use the same representation.
@@ -323,11 +324,19 @@ cfg.type = FP64;
 cfg.absErrorBound = 1e-6;
 const size_t cap = Waltz_cuda_compressed_buffer_capacity(&cfg);
 if (!cap) throw std::runtime_error(Waltz_cuda_last_error());
-// Allocate d_archive with at least cap bytes before calling compress.
+// Allocate cap bytes for d_archive to cover the worst case.
 const size_t used = Waltz_cuda_compress(&cfg, d_input, d_archive, cap, stream);
 if (!used || !Waltz_cuda_decompress(&cfg, d_archive, used, d_output, cfg.bytes(), stream))
     throw std::runtime_error(Waltz_cuda_last_error());
 ```
+
+The capacity query allows for one quantization outlier per coefficient and
+one repair per sample. It is an upper bound, not the actual archive size.
+CUDA and HIP grow their internal record buffers on demand. If a reservation
+is exceeded, the encoder regenerates the records once and reuses the WZP
+payload. The caller owns the output buffer. A smaller GPU buffer must fit
+the header, the worst-case WZP payload, and the final archive. On insufficient
+space compression returns zero. Discard partial output before retrying.
 
 Supply the original shape, sample type, exact compressed length and actual
 output capacity in bytes. The reader ignores the encoder tolerance. Use

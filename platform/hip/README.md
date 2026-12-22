@@ -57,7 +57,7 @@ disable `-Wreturn-type`, which also covers non-void return warnings.
 Include `<waltz.h>` and link `waltz_hip` (CMake target `Waltz::hip`).
 The [device example](../../README.md#device-buffers-and-archive-validation)
 uses the shared `WaltzConfig` with device buffers. Pass a native stream or
-`NULL` for the default stream. Allocate the archive with at least
+`NULL` for the default stream. For worst-case output, allocate
 `Waltz_hip_compressed_buffer_capacity(&cfg)` bytes. Both
 `Waltz_hip_compress` and `Waltz_hip_decompress` return the byte count on
 success. On zero, read `Waltz_hip_last_error()` on the calling thread.

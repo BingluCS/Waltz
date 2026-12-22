@@ -14,15 +14,18 @@ size_t save_error(const char* message) noexcept {
     return 0;
 }
 
-// Translate the current exception for C callers.
-size_t save_error() noexcept {
+// Keep C++ exceptions inside the library. Only value_range returns -1 on error.
+template<class F, class Result = size_t>
+Result api_call(F call, Result failure = 0) noexcept {
+    last_error[0] = 0;
     try {
-        throw;
+        return call();
     } catch (const std::exception& e) {
-        return save_error(e.what());
+        save_error(e.what());
     } catch (...) {
-        return save_error("Unknown Waltz error");
+        save_error("Unknown Waltz error");
     }
+    return failure;
 }
 
 } // namespace

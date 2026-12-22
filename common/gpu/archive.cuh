@@ -48,7 +48,6 @@ struct ArchiveSources {
     const void* values;
     const int* qvalues;
     unsigned slot_bytes;
-    double step;
 };
 __device__ inline void zero_padding(unsigned char* dst,size_t size) {
     if(threadIdx.x<blob_align(size)-size)dst[size+threadIdx.x]=0;
@@ -66,7 +65,7 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
     const size_t raw=size_t(h.n_pwe)*width, keys_bytes=size_t(h.n_pwe)*4;
     const size_t raw_extent=blob_align(raw)+blob_align(keys_bytes);
     const unsigned candidate=s.offsets?s.offsets[ng]:0;
-    const bool packed=s.offsets && blob_align(candidate)<raw_extent;
+    const bool packed=candidate && blob_align(candidate)<raw_extent;
     h.pwe_bytes=packed?candidate:unsigned(raw);
     if(packed)h.flags|=2u;
     if(!block) {*reinterpret_cast<WaltzBlobHeader*>(dst)=h;return;}
@@ -75,8 +74,7 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
     if(g<ng) {
         if(packed) {
             const unsigned off=s.offsets[g], len=s.offsets[g+1]-off;
-            if(!t) {reinterpret_cast<unsigned*>(repairs+8)[g]=off;
-                    if(!g)memcpy(repairs,&s.step,8);}
+            if (!t) reinterpret_cast<unsigned*>(repairs)[g] = off;
             auto* out=reinterpret_cast<uint32_t*>(repairs+off);
             const auto* in=reinterpret_cast<const uint32_t*>(s.slots+size_t(g)*s.slot_bytes);
             for(unsigned j=t;j<len/4;j+=blockDim.x)out[j]=in[j];
@@ -104,12 +102,12 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
 
 
 template <typename T>
-static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic,
+static size_t Waltz_gather(void* output, size_t capacity, uint32_t element_count, bool use_dyadic,
                      uint32_t reorder_bz, uint8_t levels_xy, uint8_t levels_z,
                      double quantity, size_t mag_bytes,
                      uint32_t pwe_count, const uint32_t* pwe_index, const T* pwe_error,
                      uint32_t qout_count, const uint32_t* quant_index,
-                     const int32_t* quant_value, double repair_step, gpu::Stream stream,
+                     const int32_t* quant_value, gpu::Stream stream,
                      float& pack_ms) {
     WaltzBlobHeader hdr{};
     hdr.reorder_bz = static_cast<uint8_t>(reorder_bz);
@@ -123,17 +121,18 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
     const size_t value_bytes=size_t(pwe_count)*sizeof(T), key_bytes=size_t(pwe_count)*4;
     const size_t keys_at = blob_align(value_bytes);
     const size_t native_bytes = keys_at + blob_align(key_bytes);
+    const size_t fixed_bytes = sizeof(hdr) + blob_align(mag_bytes) + 2 * blob_align(size_t(qout_count) * 4);
+    if (fixed_bytes > capacity) throw std::runtime_error("GPU archive capacity too small");
+    const bool preflight = native_bytes > capacity - fixed_bytes || value_bytes > UINT32_MAX;
+    if (preflight && pwe_count <= 1) throw std::runtime_error("GPU archive capacity too small");
     const unsigned ng=packed_pwe::groups(pwe_count);
     unsigned packed_bytes=0;
     uint8_t* slots=nullptr;
     unsigned* offsets=nullptr;
     if(pwe_count>1) {
-        // A finite quantization quantum can still have an overflowing 1.875x
-        // repair step. Canonicalize the native pairs in that case as well.
-        const bool can_pack=std::isfinite(repair_step);
         const size_t slots_at = native_bytes;
         const size_t sizes_at=slots_at+size_t(ng)*packed_pwe::slot_bytes<T>;
-        const size_t scratch_bytes=can_pack?sizes_at+(2*size_t(ng)+1)*4:slots_at;
+        const size_t scratch_bytes=sizes_at+(2*size_t(ng)+1)*4;
         auto* work=reinterpret_cast<uint8_t*>(packed_scratch.reserve(scratch_bytes));
         auto* keys=reinterpret_cast<unsigned*>(work+keys_at);
         auto* vals=reinterpret_cast<T*>(work);
@@ -141,17 +140,25 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
             work+keys_at,work,sort_scratch,stream));
         pwe_index=keys;
         pwe_error=vals;
-        if(can_pack) {
-            slots=work+slots_at;
-            auto* sizes=reinterpret_cast<unsigned*>(work+sizes_at);
-            offsets=sizes+ng;
-            if (!WALTZ_HIP || Waltz_report_enabled)
-                gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.begin, stream));
-            packed_pwe::encode_groups<T><<<ng,128,0,stream>>>(keys,vals,pwe_count,repair_step,slots,sizes);
-            packed_pwe::directory<<<1,256,0,stream>>>(sizes,offsets,ng);
-            if (!WALTZ_HIP || Waltz_report_enabled)
-                gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.done, stream));
-        }
+        slots=work+slots_at;
+        auto* sizes=reinterpret_cast<unsigned*>(work+sizes_at);
+        offsets=sizes+ng;
+        if (!WALTZ_HIP || Waltz_report_enabled)
+            gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.begin, stream));
+        packed_pwe::encode_groups<T><<<ng,128,0,stream>>>(keys,vals,pwe_count,slots,sizes);
+        packed_pwe::directory<<<1,256,0,stream>>>(sizes,offsets,ng);
+        if (!WALTZ_HIP || Waltz_report_enabled)
+            gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.done, stream));
+    }
+    // Only tight buffers and oversized native sections need an early size read.
+    if (preflight) {
+        gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes, offsets + ng, sizeof(unsigned),
+                                          WALTZ_GPU(MemcpyDeviceToHost), stream));
+        gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
+        if (value_bytes > UINT32_MAX && (!packed_bytes || blob_align(packed_bytes) >= native_bytes))
+            throw std::runtime_error("PWE section exceeds 32-bit archive size");
+        if (!packed_bytes || blob_align(packed_bytes) > capacity - fixed_bytes)
+            throw std::runtime_error("GPU archive capacity too small");
     }
     if(qout_count>1) {
         const size_t span=blob_align(size_t(qout_count)*4);
@@ -163,17 +170,15 @@ static size_t Waltz_gather(void* output, uint32_t element_count, bool use_dyadic
     }
     hdr.flags=WaltzBlobHeader::pack_flags(use_dyadic,sizeof(T),PweEncoding::Native);
     const ArchiveSources sources{slots,
-        pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>,repair_step};
+        pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>};
     gather_sections<<<1+ng+(qout_count+255)/256,256,0,stream>>>(
         static_cast<unsigned char*>(output),hdr,sources,ng);
     gpu::check(WALTZ_GPU(GetLastError)());
-    if(offsets)gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes,offsets+ng,4,WALTZ_GPU(MemcpyDeviceToHost),stream));
+    if(offsets && !preflight)gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes,offsets+ng,4,WALTZ_GPU(MemcpyDeviceToHost),stream));
     gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
     if (offsets && (!WALTZ_HIP || Waltz_report_enabled))
         gpu::check(WALTZ_GPU(EventElapsedTime)(&pack_ms, compression_overlap.begin, compression_overlap.done));
-    const size_t repair_bytes=offsets && blob_align(packed_bytes)<native_bytes?blob_align(packed_bytes):native_bytes;
-    const size_t offset=sizeof(hdr)+blob_align(mag_bytes)+repair_bytes+2*blob_align(size_t(qout_count)*4);
-    return offset;
+    return fixed_bytes + (packed_bytes ? std::min(blob_align(packed_bytes), native_bytes) : native_bytes);
 }
 
 struct BlobView {

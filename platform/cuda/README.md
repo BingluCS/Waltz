@@ -38,7 +38,7 @@ CPU/CUDA interchange tests.
 Include `<waltz.h>` and link `Waltz::cuda`. Installed builds support `find_package(Waltz CONFIG REQUIRED)`.
 The [device example](../../README.md#device-buffers-and-archive-validation)
 uses the shared `WaltzConfig` with device buffers. Pass a native stream or
-`NULL` for the default stream. Allocate the archive with at least
+`NULL` for the default stream. For worst-case output, allocate
 `Waltz_cuda_compressed_buffer_capacity(&cfg)` bytes. Both
 `Waltz_cuda_compress` and `Waltz_cuda_decompress` return the byte count on
 success. On zero, read `Waltz_cuda_last_error()` on the calling thread.

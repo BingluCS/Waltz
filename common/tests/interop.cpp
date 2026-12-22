@@ -1,6 +1,7 @@
 #include "runtime.cuh"
 #include "waltz.h"
 #include "format/Blob.hpp"
+#include "format/Layout.hpp"
 #include "packed_pwe.hpp"
 #include <vector>
 
@@ -193,6 +194,7 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     }
     const size_t cpu_capacity = Waltz_cpu_compressed_buffer_capacity(&cfg);
     const size_t gpu_capacity = WALTZ_GPU_API(compressed_buffer_capacity)(&cfg);
+    check(gpu_capacity && gpu_capacity == cpu_capacity, "consistent archive capacity");
     const size_t capacity = cpu_capacity > gpu_capacity ? cpu_capacity : gpu_capacity;
     Host input(bytes), saved(bytes), cpu_decoded(bytes), gpu_decoded(bytes), archive(capacity), cpu_archive(capacity);
     const size_t offset = offset_io ? sizeof(T) : 0;
@@ -263,7 +265,18 @@ void run_case(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double bo
     // Poison unused storage before encoding again so nondeterministic
     // ordering or uncleared padding cannot accidentally compare equal.
     if (!gpu_ok(WALTZ_GPU(Memset)(device_archive.data, 0xa5, capacity), "poison archive")) return;
-    const size_t repeat = WALTZ_GPU_API(compress)(&cfg, device_input.data, device_archive.data, capacity, nullptr);
+    const size_t wzp_limit = WALTZ::BlobSize + WALTZ::lossless::wzp_maxsize(uint32_t(n));
+    if (written > wzp_limit) {
+        const size_t short_size = written - 1;
+        check(!WALTZ_GPU_API(compress)(&cfg, device_input.data, device_archive.data, short_size, nullptr),
+              "reject a one-byte-short side section");
+        unsigned char guard = 0;
+        if (!gpu_ok(WALTZ_GPU(Memcpy)(&guard, static_cast<unsigned char*>(device_archive.data) + short_size,
+                                      1, WALTZ_GPU(MemcpyDeviceToHost)), "read archive guard")) return;
+        check(guard == 0xa5, "archive guard intact");
+    }
+    const size_t repeat_capacity = written > wzp_limit ? written : capacity;
+    const size_t repeat = WALTZ_GPU_API(compress)(&cfg, device_input.data, device_archive.data, repeat_capacity, nullptr);
     if (!gpu_ok(WALTZ_GPU(Memcpy)(archive.data, device_archive.data, written, WALTZ_GPU(MemcpyDeviceToHost)), "download repeated encoding")) return;
     check(repeat == cpu_written && written == cpu_written && !std::memcmp(archive.data, cpu_archive.data, written),
           "repeated ordinary encoding matches CPU archive");
@@ -323,6 +336,12 @@ void suite(bool full) {
         // Exercise nonempty quantization-outlier index/value radix sorting;
         // the ordinary error bounds above usually keep all magnitudes u16.
         run_case<T>(17, 19, 23, 2, 0.00001);
+        // Dense outliers force slab growth. FP32 also exceeds the original
+        // repair reservation. Repeat encoding exercises the enlarged slab.
+        if constexpr (std::is_same_v<T, float>)
+            run_case<T>(256, 256, 128, 3, 5e-8);
+        else
+            run_case<T>(256, 256, 32, 3, 1e-6);
     }
 }
 } // namespace

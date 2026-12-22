@@ -31,7 +31,8 @@ double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type);
 const char* Waltz_cpu_last_error(void);
 
 /* GPU buffers reside on the device. Pass a native stream or NULL for the default stream.
- * Allocate at least compressed_buffer_capacity bytes before GPU compression. */
+ * compressed_buffer_capacity covers the worst case. A smaller archive buffer must
+ * fit both the header plus the maximum WZP payload and the actual final archive. */
 size_t Waltz_cuda_compressed_buffer_capacity(const WaltzConfig* config);
 size_t Waltz_cuda_archive_size_limit(const WaltzConfig* config);
 size_t Waltz_cuda_compress(const WaltzConfig* config, const void* input, void* archive,

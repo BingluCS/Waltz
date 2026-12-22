@@ -21,16 +21,9 @@ using namespace WALTZ;
 [[noreturn]] void fail(const char *message) {
     throw std::runtime_error(message);
 }
-size_t add(size_t a, size_t b) {
-    if (b > SIZE_MAX - a) fail("size overflow");
-    return a + b;
-}
-size_t mul(size_t a, size_t b) {
-    if (a && b > SIZE_MAX / a) fail("size overflow");
-    return a * b;
-}
-size_t align(size_t a, size_t by = 8) {
-    return add(a, by - 1) & ~(by - 1);
+// Counts and section lengths are 32-bit. Sum their padded sizes in 64 bits.
+uint64_t align(uint64_t bytes, uint64_t boundary = 8) {
+    return (bytes + boundary - 1) & ~(boundary - 1);
 }
 uint32_t rd32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -40,11 +33,7 @@ void wr32(uint8_t *p, uint32_t v) {
 }
 size_t archive_capacity(const WaltzConfig& c) {
     if (c.bytes() > UINT32_MAX) fail("volume exceeds section limits");
-    const uint32_t n = uint32_t(c.num);
-    size_t z = add(BlobSize, align(wzp_max_bytes(n)));
-    z = add(z, align(c.bytes()));
-    for (int i = 0; i < 3; ++i) z = add(z, align(mul(n, 4)));
-    return z;
+    return archive_size_limit(uint32_t(c.num), c.type);
 }
 void check_buffers(const WaltzConfig& c, const void *a, const void *b, size_t bs) {
     if (!a || !b) fail("missing field or archive buffer");
@@ -78,19 +67,15 @@ struct AlignedBuffer {
 thread_local AlignedBuffer storage;
 
 template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
-    const uint32_t n = uint32_t(c.num);
-    size_t sizes[] = {mul(n, sizeof(T)),
-                      mul(waltz_cpu::workspace_elements(c), sizeof(T)),
-                      mul(n, sizeof(T)),
-                      mul(n, 2),
-                      mul((size_t(n) + 31) / 32, 4),
-                      mul(n, 4),
-                      mul(n, 4),
-                      mul(n, 4),
-                      n};
+    const uint64_t n = c.num;
+    const uint64_t field_bytes = n * sizeof(T);
+    const uint64_t scratch_bytes = uint64_t(waltz_cpu::workspace_elements(c)) * sizeof(T);
+    const uint64_t sizes[] = {field_bytes, scratch_bytes, field_bytes, n * sizeof(uint16_t),
+                              ((n + 31) / 32) * 4, n * 4, n * 4, n * 4, n};
     constexpr size_t rank_bytes = 8 * 8192 * sizeof(uint16_t);
-    size_t total = rank_bytes;
-    for (size_t size : sizes) total = add(total, align(size, 64));
+    uint64_t total = rank_bytes;
+    for (uint64_t bytes : sizes) total += align(bytes, 64);
+    if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) {
         void *p = std::aligned_alloc(64, total);
         if (!p) throw std::bad_alloc();
@@ -165,7 +150,7 @@ void order_quant_outliers(Buffers<T> b, uint32_t n, uint32_t num_quant_outliers)
 }
 
 template <class T>
-size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) try {
+size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) {
     const uint32_t n = uint32_t(c.num);
     if (cap < BlobSize) fail("archive capacity too small");
     const bool relative = c.errorBoundMode == WALTZ_REL;
@@ -215,49 +200,57 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     const uint32_t num_pwe = collect_pwe(input, reconstructed, n, bound, b);
     order_quant_outliers(b, n, num_quant_outliers);
 
-    // Match the existing GPU's finite auxiliary-buffer domain explicitly.
-    if (num_quant_outliers > max_quant_outliers || num_pwe > max_pwe_count)
-        fail("portable GPU side-channel capacity exceeded");
-    const size_t wb = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
-    const double repair_step = bound * 1.875;
-    const size_t raw = mul(num_pwe, sizeof(T)), native = align(mul(num_pwe, 4)) + align(raw);
-    const size_t candidate = num_pwe > 1 && std::isfinite(repair_step)
-                                 ? pack_repairs(b.pidx, b.errors, num_pwe, repair_step, nullptr)
-                                 : native;
-    const bool packed = align(candidate) < native;
-    const size_t pb = packed ? candidate : raw;
-    const size_t pi = align(add(BlobSize, wb));
-    const size_t pe = align(add(pi, packed ? 0 : mul(num_pwe, 4)));
-    const size_t qo = align(add(pe, pb));
-    const size_t qv = align(add(qo, mul(num_quant_outliers, 4)));
-    const size_t end = align(add(qv, mul(num_quant_outliers, 4)));
-    if (end > cap) fail("archive capacity too small");
-    out[0] =
-        WaltzBlobHeader::pack_flags(dyadic, sizeof(T), packed ? PweEncoding::Packed : PweEncoding::Native);
+    const size_t wzp_bytes = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
+    const uint64_t index_bytes = uint64_t(num_pwe) * sizeof(uint32_t);
+    const uint64_t error_bytes = uint64_t(num_pwe) * sizeof(T);
+    const uint64_t native_bytes = align(index_bytes) + align(error_bytes);
+    const uint64_t quant_bytes = uint64_t(num_quant_outliers) * sizeof(uint32_t);
+    const uint64_t pwe_index_offset = BlobSize + align(wzp_bytes);
+    const uint64_t fixed_bytes = pwe_index_offset + 2 * align(quant_bytes);
+    if (fixed_bytes > cap) fail("archive capacity too small");
+
+    // Packed repairs must save at least one aligned word and fit the remaining space.
+    size_t packed_bytes = 0;
+    if (num_pwe > 1) {
+        const uint64_t available = (cap - fixed_bytes) & ~uint64_t(7);
+        const size_t budget = std::min<uint64_t>({native_bytes - 8, available, UINT32_MAX});
+        packed_bytes = pack_repairs(b.pidx, b.errors, num_pwe, out + pwe_index_offset, budget);
+    }
+    const bool packed = packed_bytes != 0;
+    const uint64_t pwe_bytes = packed ? packed_bytes : error_bytes;
+    if (pwe_bytes > UINT32_MAX) fail("PWE section exceeds 32-bit archive size");
+    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : align(index_bytes));
+    const uint64_t quant_index_offset = pwe_data_offset + align(pwe_bytes);
+    const uint64_t quant_value_offset = quant_index_offset + align(quant_bytes);
+    const uint64_t archive_bytes = quant_value_offset + align(quant_bytes);
+    if (archive_bytes > cap) fail("archive capacity too small");
+
+    out[0] = WaltzBlobHeader::pack_flags(dyadic, sizeof(T), packed ? PweEncoding::Packed : PweEncoding::Native);
     out[1] = lx;
     out[2] = lz;
     out[3] = uint8_t(bz);
-    wr32(out + BlobPweBytes, uint32_t(pb));
+    wr32(out + BlobPweBytes, uint32_t(pwe_bytes));
     pw::put(out + BlobQuantum, pw::raw(quantum), sizeof(quantum));
-    pw::put(out + BlobWzpBytes, wb, sizeof(uint64_t));
+    pw::put(out + BlobWzpBytes, wzp_bytes, sizeof(uint64_t));
     wr32(out + BlobPweCount, num_pwe);
     wr32(out + BlobQoutCount, num_quant_outliers);
-    std::memset(out + BlobSize + wb, 0, pi - BlobSize - wb);
-    std::memset(out + pi, 0, end - pi);
-    if (packed)
-        pack_repairs(b.pidx, b.errors, num_pwe, repair_step, out + pe);
-    else
+
+    std::fill(out + BlobSize + wzp_bytes, out + pwe_index_offset, uint8_t(0));
+    if (!packed) {
         for (uint32_t i = 0; i < num_pwe; ++i) {
-            wr32(out + pi + size_t(i) * 4, b.pidx[i]);
-            pw::put(out + pe + size_t(i) * sizeof(T), pw::raw(b.errors[i]), sizeof(T));
+            wr32(out + pwe_index_offset + size_t(i) * 4, b.pidx[i]);
+            pw::put(out + pwe_data_offset + size_t(i) * sizeof(T), pw::raw(b.errors[i]), sizeof(T));
         }
-    for (uint32_t i = 0; i < num_quant_outliers; ++i) {
-        wr32(out + qo + size_t(i) * 4, b.qidx[i]);
-        wr32(out + qv + size_t(i) * 4, b.qval[i]);
+        std::fill(out + pwe_index_offset + index_bytes, out + pwe_data_offset, uint8_t(0));
     }
-    return end;
-} catch (...) {
-    return save_error();
+    std::fill(out + pwe_data_offset + pwe_bytes, out + quant_index_offset, uint8_t(0));
+    for (uint32_t i = 0; i < num_quant_outliers; ++i) {
+        wr32(out + quant_index_offset + size_t(i) * 4, b.qidx[i]);
+        wr32(out + quant_value_offset + size_t(i) * 4, b.qval[i]);
+    }
+    std::fill(out + quant_index_offset + quant_bytes, out + quant_value_offset, uint8_t(0));
+    std::fill(out + quant_value_offset + quant_bytes, out + archive_bytes, uint8_t(0));
+    return archive_bytes;
 }
 
 void validate_indices(const uint8_t *indices, uint32_t count, uint32_t n, uint8_t *seen) {
@@ -287,7 +280,7 @@ void apply_pwe(T *data, const uint32_t *indices, const T *errors, uint32_t count
 }
 
 template <class T>
-size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) try {
+size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) {
     check_buffers(c, out, in, size);
     const uint32_t n = uint32_t(c.num);
     if (size >= BlobSize && constant::tagged(in[0])) {
@@ -300,7 +293,7 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     }
     if (size < BlobSize || !WaltzBlobHeader::valid_flags(in[0]) || WaltzBlobHeader::width(in[0]) != sizeof(T))
         fail("invalid Waltz archive header");
-    const bool compact = WaltzBlobHeader::repair_of(in[0]) == PweEncoding::Packed;
+    const bool packed = WaltzBlobHeader::repair_of(in[0]) == PweEncoding::Packed;
     const uint8_t lx = wavelet_levels(std::min(c.dimx, c.dimy));
     const uint8_t lz = wavelet_levels(c.dimz);
     const bool dyadic = lx == lz;
@@ -311,41 +304,43 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     T q = T(quantum);
     if (!(quantum > 0) || !std::isfinite(quantum) || !(q > T(0)) || !std::isfinite(q))
         fail("invalid quantum");
-    const uint64_t w64 = pw::get(in + BlobWzpBytes, sizeof(uint64_t));
+    const uint64_t wzp_bytes = pw::get(in + BlobWzpBytes, sizeof(uint64_t));
     const uint32_t num_pwe = rd32(in + BlobPweCount);
     const uint32_t num_quant_outliers = rd32(in + BlobQoutCount);
-    const uint32_t pb = rd32(in + BlobPweBytes);
-    if (w64 > UINT32_MAX || num_pwe > n || num_quant_outliers > n) fail("invalid section counts");
-    const size_t wb = size_t(w64);
-    const size_t pi = align(add(BlobSize, wb));
-    const size_t pe = align(add(pi, compact ? 0 : mul(num_pwe, 4)));
-    const size_t qo = align(add(pe, pb));
-    const size_t qv = align(add(qo, mul(num_quant_outliers, 4)));
-    const size_t end = align(add(qv, mul(num_quant_outliers, 4)));
-    if (end != size) fail("truncated archive or trailing data");
-    if (!compact && pb != size_t(num_pwe) * sizeof(T)) fail("invalid native correction section");
-    if (compact && (!num_pwe || pb < 8 + size_t(pw::groups(num_pwe)) * 4 ||
-                    align(pb) >= align(mul(num_pwe, 4)) + align(mul(num_pwe, sizeof(T)))))
-        fail("invalid compact correction section");
+    const uint32_t pwe_bytes = rd32(in + BlobPweBytes);
+    if (wzp_bytes > UINT32_MAX || num_pwe > n || num_quant_outliers > n) fail("invalid section counts");
+    const uint64_t index_bytes = uint64_t(num_pwe) * sizeof(uint32_t);
+    const uint64_t error_bytes = uint64_t(num_pwe) * sizeof(T);
+    const uint64_t native_bytes = align(index_bytes) + align(error_bytes);
+    const uint64_t quant_bytes = uint64_t(num_quant_outliers) * sizeof(uint32_t);
+    const uint64_t pwe_index_offset = BlobSize + align(wzp_bytes);
+    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : align(index_bytes));
+    const uint64_t quant_index_offset = pwe_data_offset + align(pwe_bytes);
+    const uint64_t quant_value_offset = quant_index_offset + align(quant_bytes);
+    const uint64_t archive_bytes = quant_value_offset + align(quant_bytes);
+    if (archive_bytes != size) fail("truncated archive or trailing data");
+    if (!packed && pwe_bytes != error_bytes) fail("invalid native correction section");
+    if (packed && align(pwe_bytes) >= native_bytes) fail("invalid packed correction section");
     Buffers<T> b = buffers<T>(c, bz);
-    wzp_decode(in + BlobSize, wb, n, b.mag, b.sign);
+    wzp_decode(in + BlobSize, wzp_bytes, n, b.mag, b.sign);
     dequantize_morton(b, c, bz, q);
 
-    validate_indices(in + qo, num_quant_outliers, n, b.seen);
+    validate_indices(in + quant_index_offset, num_quant_outliers, n, b.seen);
     for (uint32_t i = 0; i < num_quant_outliers; ++i) {
-        uint32_t idx = rd32(in + qo + size_t(i) * 4), v = rd32(in + qv + size_t(i) * 4);
-        if (v <= 65535 || v > INT32_MAX) fail("invalid quantization outlier");
-        T x = T(v) * q;
+        const uint32_t idx = rd32(in + quant_index_offset + size_t(i) * 4);
+        const uint32_t mag = rd32(in + quant_value_offset + size_t(i) * 4);
+        if (mag <= 65535 || mag > INT32_MAX) fail("invalid quantization outlier");
+        const T x = T(mag) * q;
         b.data[idx] = b.data[idx] < T(0) ? -x : x;
     }
     // Validate repairs before synthesis or exposing caller output.
-    if (compact)
-        unpack_repairs(in + pe, pb, num_pwe, n, b.pidx, b.errors);
+    if (packed)
+        unpack_repairs(in + pwe_data_offset, pwe_bytes, num_pwe, n, b.pidx, b.errors);
     else {
-        validate_indices(in + pi, num_pwe, n, b.seen);
+        validate_indices(in + pwe_index_offset, num_pwe, n, b.seen);
         for (uint32_t i = 0; i < num_pwe; ++i) {
-            b.pidx[i] = rd32(in + pi + size_t(i) * 4);
-            b.errors[i] = pw::real<T>(pw::get(in + pe + size_t(i) * sizeof(T), sizeof(T)));
+            b.pidx[i] = rd32(in + pwe_index_offset + size_t(i) * 4);
+            b.errors[i] = pw::real<T>(pw::get(in + pwe_data_offset + size_t(i) * sizeof(T), sizeof(T)));
             if (!std::isfinite(b.errors[i])) fail("nonfinite correction");
         }
     }
@@ -360,8 +355,6 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         std::memcpy(out, reconstructed, c.bytes());
     }
     return c.bytes();
-} catch (...) {
-    return save_error();
 }
 } // namespace
 
@@ -369,52 +362,50 @@ const char* Waltz_cpu_last_error(void) {
     return last_error;
 }
 
-double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type) try {
-    last_error[0] = 0;
-    if (type == FP32) return value_range(static_cast<const float*>(input), n);
-    if (type == FP64) return value_range(static_cast<const double*>(input), n);
-    fail("invalid sample type");
-} catch (...) {
-    save_error();
-    return -1.0;
+double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type) {
+    return api_call([&] {
+        if (type == FP32) return value_range(static_cast<const float*>(input), n);
+        if (type == FP64) return value_range(static_cast<const double*>(input), n);
+        fail("invalid sample type");
+    }, -1.0);
 }
 
-size_t Waltz_cpu_archive_size_limit(const WaltzConfig* c) try {
-    last_error[0] = 0;
-    if (!c) fail("missing CPU configuration");
-    c->validateShape();
-    return archive_capacity(*c);
-} catch (...) {
-    return save_error();
+size_t Waltz_cpu_archive_size_limit(const WaltzConfig* c) {
+    return api_call([&] {
+        if (!c) fail("missing CPU configuration");
+        c->validateShape();
+        return archive_capacity(*c);
+    });
 }
 
-size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* c) try {
-    last_error[0] = 0;
-    if (!c) fail("missing CPU configuration");
-    c->validate();
-    const size_t limit = archive_capacity(*c);
-    return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? BlobSize : limit;
-} catch (...) {
-    return save_error();
+size_t Waltz_cpu_compressed_buffer_capacity(const WaltzConfig* c) {
+    return api_call([&] {
+        if (!c) fail("missing CPU configuration");
+        c->validate();
+        const size_t limit = archive_capacity(*c);
+        return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? BlobSize : limit;
+    });
 }
 
 size_t Waltz_cpu_compress(const WaltzConfig* c, const void* input, void* archive, size_t capacity) {
-    last_error[0] = 0;
-    if (!c) return save_error("missing CPU configuration");
-    if (!input || !archive || input == archive || !c->num) return save_error("Invalid CPU buffers");
-    uint8_t* out = static_cast<uint8_t*>(archive);
-    if (c->type == FP32) return compress(*c, static_cast<const float*>(input), out, capacity);
-    if (c->type == FP64) return compress(*c, static_cast<const double*>(input), out, capacity);
-    return save_error("invalid sample type");
+    return api_call([&] {
+        if (!c) return save_error("missing CPU configuration");
+        if (!input || !archive || input == archive || !c->num) return save_error("Invalid CPU buffers");
+        uint8_t* out = static_cast<uint8_t*>(archive);
+        if (c->type == FP32) return compress(*c, static_cast<const float*>(input), out, capacity);
+        if (c->type == FP64) return compress(*c, static_cast<const double*>(input), out, capacity);
+        return save_error("invalid sample type");
+    });
 }
 
 size_t Waltz_cpu_decompress(const WaltzConfig* c, const void* archive, size_t bytes,
                             void* output, size_t output_bytes) {
-    last_error[0] = 0;
-    if (!c) return save_error("missing CPU configuration");
-    if (output_bytes < c->bytes()) return save_error("output capacity too small");
-    const uint8_t* in = static_cast<const uint8_t*>(archive);
-    if (c->type == FP32) return decompress(*c, in, bytes, static_cast<float*>(output));
-    if (c->type == FP64) return decompress(*c, in, bytes, static_cast<double*>(output));
-    return save_error("invalid sample type");
+    return api_call([&] {
+        if (!c) return save_error("missing CPU configuration");
+        if (output_bytes < c->bytes()) return save_error("output capacity too small");
+        const uint8_t* in = static_cast<const uint8_t*>(archive);
+        if (c->type == FP32) return decompress(*c, in, bytes, static_cast<float*>(output));
+        if (c->type == FP64) return decompress(*c, in, bytes, static_cast<double*>(output));
+        return save_error("invalid sample type");
+    });
 }

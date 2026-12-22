@@ -138,7 +138,7 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(archive.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
-    check((archive.data[0] & ~3U) == (sizeof(T)==8 ? 0x94U : 0x90U), "32-byte header flags");
+    check((archive.data[0] & ~3U) == (sizeof(T)==8 ? 0x9cU : 0x98U), "32-byte header flags");
     const unsigned lxy = levels(nx < ny ? nx : ny), lz = levels(nz);
     check(archive.data[1] == lxy && archive.data[2] == lz && (archive.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");
@@ -146,9 +146,10 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
     if (!decode(c, archive, written, output, "decode")) return;
     check(within_bound(reinterpret_cast<T*>(input.data), reinterpret_cast<T*>(output.data), n, bound, &max_error),
           "strict pointwise absolute error");
-    size_t written2 = Waltz_cpu_compress(&c, input.data, other.data, other.size);
+    check(!Waltz_cpu_compress(&c, input.data, other.data, written - 1), "reject short archive buffer");
+    size_t written2 = Waltz_cpu_compress(&c, input.data, other.data, written);
     check(written == written2 && std::memcmp(archive.data, other.data, written) == 0,
-          "deterministic archive on repeat");
+          "exact-capacity archive matches first compression");
     if (decode(c, other, written2, output2, "repeat decode"))
         check(std::memcmp(output.data, output2.data, bytes) == 0, "repeat decode bits");
     std::printf("PASS f%zu %ux%ux%u %s pattern=%u eb=%.3g bytes=%zu max_error=%.9g\n",
@@ -221,7 +222,8 @@ void malformed_archives() {
     const Mutation mutations[] = {
         {0, 1, 0, "reject unset synthesis"}, {0, 1, 0x57, "reject obsolete 40-byte header flags"},
         {0, 1, 0xdc, "reject legacy transform tag"},
-        {0, 1, 0x90, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
+        {0, 1, 0x90u | (archive.data[0] & 7u), "reject previous format"},
+        {0, 1, 0x98, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
         {0, 1, 204, "reject unsupported convolution synthesis"},
         {1, 1, 255, "reject excess XY levels"}, {2, 1, 255, "reject excess Z levels"},
         {3, 1, 0, "reject zero reorder band"}, {3, 1, 33, "reject excessive reorder band"},
@@ -271,9 +273,21 @@ void malformed_archives() {
         put32(copy.data+indices+4,u32(copy.data+indices));
         rejected(c,copy,written,output,"reject duplicate side-channel indices");
     }
+    if (packed) {
+        const size_t first = pvalues + u32(archive.data + pvalues);
+        std::memcpy(copy.data, archive.data, written);
+        put32(copy.data + pvalues, UINT32_MAX);
+        rejected(c, copy, written, output, "reject invalid PWE directory");
+        std::memcpy(copy.data, archive.data, written);
+        copy.data[first + 5] = 0;
+        rejected(c, copy, written, output, "reject zero residual width");
+        std::memcpy(copy.data, archive.data, written);
+        copy.data[first + 7] = 1;
+        rejected(c, copy, written, output, "reject reserved PWE byte");
+    }
     if (repairs) {
         std::memcpy(copy.data, archive.data, written);
-        if(packed)put32(copy.data+pvalues+u32(copy.data+pvalues+8),uint32_t(n));
+        if(packed)put32(copy.data+pvalues+u32(copy.data+pvalues),uint32_t(n));
         else put32(copy.data+pwe_indices,uint32_t(n));
         rejected(c, copy, written, output, "reject repair index outside output");
     }

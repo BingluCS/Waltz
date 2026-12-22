@@ -1,14 +1,11 @@
 #pragma once
 
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 
-// Little-endian PWE section: binary64 step, one LE32 absolute record offset per
-// 128 repairs, then 4-byte-aligned records. A record holds its LE32 anchor,
-// gap width, code mode, exception width, trailing-bit count and magnitude base.
-// Gap bits, optional signed byte codes (zero = exception), and exact exception
-// bits follow. Bits are least-significant first. All padding is zero.
+// Each LE32 directory entry points to a 4-byte-aligned group of up to 128 repairs.
+// A record stores its anchor, gap width, value width, shift, a reserved byte and
+// the common magnitude bits. Index gaps and exact residuals follow, LSB first.
 namespace WALTZ::packed_pwe {
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define PW_HD __host__ __device__
@@ -54,42 +51,37 @@ template<class T> PW_HD inline T real(uint64_t x) {
 }
 template<class T> constexpr uint64_t signbit_v = uint64_t(1) << (8*sizeof(T)-1);
 
-// Native synthesis already verifies the pointwise bound. Only substitute a
-// quantized repair when its T value is identical, preserving the checked PSNR.
-template<class T> PW_HD inline int code(T value, double step) {
-    const double ratio = double(value) / step;
-    if (!(ratio > -127.5 && ratio < 127.5)) return 0;
-    const int k = int(ratio + (ratio < 0 ? -.5 : .5));
-    return k && T(double(k)*step)==value ? k : 0;
-}
 struct Desc {
     uint64_t base;
-    unsigned gap_width, mixed, value_width, shift;
+    unsigned gap_width, value_width, shift;
 };
-PW_HD inline Desc describe(uint64_t common, uint64_t any, unsigned gaps,
-                           unsigned codes, unsigned n) {
+PW_HD inline Desc describe(uint64_t common, uint64_t any, unsigned gaps) {
     const uint64_t varying = common ^ any;
     const unsigned shift = trailing(varying);
-    const unsigned vw = 1 + width(varying >> shift);
-    const bool mixed = n + bitbytes(n-codes,vw) < bitbytes(n,vw);
-    return {common,width(gaps),unsigned(mixed),vw,shift};
+    return {common, width(gaps), 1 + width(varying >> shift), shift};
 }
-template<class T> PW_HD inline uint64_t exception(T x, Desc d) {
+// Each token stores the varying magnitude bits and one sign bit, even if
+// all magnitudes in the group are identical.
+template<class T> PW_HD inline uint64_t token(T x, Desc d) {
     const uint64_t u = raw(x), mag = u & ~signbit_v<T>;
     return (((mag ^ d.base) >> d.shift) << 1) | unsigned(bool(u & signbit_v<T>));
 }
 template<class T> PW_HD inline T restore(uint64_t token, Desc d) {
     return real<T>(d.base ^ ((token >> 1) << d.shift) ^ ((token & 1) * signbit_v<T>));
 }
-template<class T> PW_HD inline unsigned record_size(Desc d,unsigned n,unsigned exceptions) {
-    return align4(8+sizeof(T)+bitbytes(n-1,d.gap_width)+n*d.mixed+bitbytes(exceptions,d.value_width));
+template<class T> PW_HD inline unsigned record_size(Desc d, unsigned n) {
+    return align4(8 + sizeof(T) + bitbytes(n - 1, d.gap_width) + bitbytes(n, d.value_width));
 }
-template<class T> PW_HD inline void header(uint8_t* p,Desc d,uint32_t anchor) {
-    put(p,anchor,4); p[4]=uint8_t(d.gap_width); p[5]=uint8_t(d.mixed);
-    p[6]=uint8_t(d.value_width); p[7]=uint8_t(d.shift); put(p+8,d.base,sizeof(T));
+template<class T> PW_HD inline void header(uint8_t* p, Desc d, uint32_t anchor) {
+    put(p, anchor, 4);
+    p[4] = uint8_t(d.gap_width);
+    p[5] = uint8_t(d.value_width);
+    p[6] = uint8_t(d.shift);
+    p[7] = 0;
+    put(p + 8, d.base, sizeof(T));
 }
 template<class T> PW_HD inline Desc descriptor(const uint8_t* p) {
-    return {get(p+8,sizeof(T)),p[4],p[5],p[6],p[7]};
+    return {get(p + 8, sizeof(T)), p[4], p[5], p[6]};
 }
 template<class U> PW_HD inline uint8_t packed_byte(const U* tokens,unsigned n,unsigned w,unsigned byte) {
     unsigned bit = byte*8, pos=bit/w, skip=bit%w, filled=0, result=0;

@@ -10,8 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
-#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -73,10 +71,6 @@ template<class T> struct EncodeJob {
     size_t run(gpu::Stream stream, gpu::Timer* timers, double& wzp_ms, double& idwt_ms) const;
 };
 
-// Output capacity for the current fixed-cap side channels plus one input-volume
-// worth of magnitude/header storage.  The extra MiB covers small-volume codec
-// metadata and section alignment. Compact PWE is selected only when smaller
-// than native PWE (including its header/directory), so it needs no extra capacity.
 static size_t archive_capacity(const WaltzConfig& config) {
     const uint64_t num = config.num;
     const uint64_t width = unsigned(config.type);
@@ -85,15 +79,7 @@ static size_t archive_capacity(const WaltzConfig& config) {
         throw std::invalid_argument("Invalid GPU field size");
     if (config.ndims == 2 && num * width > UINT32_MAX)
         throw std::invalid_argument("Waltz 2D field exceeds section capacity");
-    constexpr uint64_t safety_bytes = uint64_t{1} << 20U;
-    const uint64_t pwe_count = num < max_pwe_count ? num : max_pwe_count;
-    const uint64_t qout_count = num < max_quant_outliers ? num : max_quant_outliers;
-    const uint64_t side_bytes = pwe_count * (sizeof(uint32_t) + width) +
-                                qout_count * (sizeof(uint32_t) + sizeof(int32_t)) + safety_bytes;
-    const uint64_t max_bytes = std::numeric_limits<size_t>::max();
-    if (side_bytes > max_bytes || num > (max_bytes - side_bytes) / width)
-        throw std::overflow_error("Waltz compressed buffer capacity exceeds size_t");
-    return static_cast<size_t>(num * width + side_bytes);
+    return archive_size_limit(uint32_t(num), config.type);
 }
 
 namespace gpu {
@@ -114,7 +100,7 @@ static double value_range(const T* input, size_t n, Stream stream) {
 
 template<class T>
 size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
-                  T* d_decomp_data, Stream stream, const void* host_archive) try {
+                  T* d_decomp_data, Stream stream, const void* host_archive) {
     WaltzBlobHeader hdr;
     if (host_archive) {
         std::memcpy(&hdr, host_archive, sizeof(hdr));
@@ -241,8 +227,6 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
              idwt_timer.elapsed_ready(), pwe_timer.elapsed_ready()});
     }
     return orig;
-} catch (...) {
-    return save_error();
 }
 
 template size_t decompress<float>(const WaltzConfig&, const char*, size_t, float*, Stream, const void*);
@@ -250,7 +234,7 @@ template size_t decompress<double>(const WaltzConfig&, const char*, size_t, doub
 
 template<class T>
 static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_comp_data,
-                       size_t capacity, Stream stream) try {
+                       size_t capacity, Stream stream) {
     if (!d_ori_data || !d_comp_data) return save_error("Missing GPU compression buffer");
     const size_t limit = archive_capacity(config);
     if (config.errorBoundMode != WALTZ_ABS && config.errorBoundMode != WALTZ_REL)
@@ -271,8 +255,11 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     const uintptr_t dst_address=reinterpret_cast<uintptr_t>(d_comp_data);
     if (real_error != 0 && (dst_address & 7U))
         throw std::invalid_argument("Waltz: archive must be 8-byte aligned");
-    const size_t dst_capacity = real_error == 0 ? constant::size : limit;
-    if (capacity < dst_capacity) throw std::invalid_argument("GPU archive capacity too small");
+    // WZP writes directly to the caller. The side sections are checked once
+    // their actual lengths are known, so smaller existing buffers still work.
+    const size_t dst_capacity = real_error == 0 ? constant::size : std::min(capacity, limit);
+    const size_t required = real_error == 0 ? constant::size : BlobSize + lossless::wzp_maxsize(datasize);
+    if (capacity < required) throw std::invalid_argument("GPU archive capacity too small");
     if (src_address<=dst_address ? dst_address-src_address<config.num*sizeof(T)
                                  : src_address-dst_address<dst_capacity)
         throw std::invalid_argument("Waltz: input and output buffers overlap");
@@ -305,117 +292,142 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     const uint32_t reorder_bz = morton_depth(config, use_dyadic, levels_z);
     const uint32_t rank_shapes = (data_dims.x % 16U || data_dims.y % 16U || data_dims.z % reorder_bz) ? 8U : 1U;
     const size_t bytes = static_cast<size_t>(datasize) * sizeof(T);
-    const uint32_t qout_cap = std::min(datasize, max_quant_outliers);
-    const uint32_t pout_cap = std::min(datasize, max_pwe_count);
     const size_t mag_bytes = static_cast<size_t>(datasize) * sizeof(uint16_t);
     const size_t sb_bytes = ((static_cast<size_t>(datasize) + 8191) / 8192) * 1024;
 
-    // All scratch buffers have the same lifetime. Allocate once, preserving
-    // the allocator's 256-byte alignment for every typed/vectorized view.
-    const size_t scratch_sizes[] = {
-        size_t(rank_shapes) * 16U * 16U * reorder_bz * sizeof(uint16_t),
-        bytes, bytes, bytes, mag_bytes, sb_bytes,
-        static_cast<size_t>(qout_cap) * (sizeof(uint32_t) + sizeof(int32_t)),
-        static_cast<size_t>(pout_cap) * (sizeof(T) + sizeof(uint32_t)),
-        counter_count * sizeof(unsigned int),
-    };
-    size_t scratch_bytes = 0;
-    for (size_t size : scratch_sizes)
-        scratch_bytes += (size + 255U) & ~size_t(255U);
-    char* scratch = compression_workspace.reserve(scratch_bytes);
-    gpu::Timer* const timers = compression_workspace.timers;
-    gpu::Timer& block_rank_timer = timers[0];
-    constexpr size_t slots = sizeof(scratch_sizes) / sizeof(*scratch_sizes);
-    void* buffers[slots];
-    size_t offset = 0;
-    for (size_t i = 0; i < slots; ++i) {
-        buffers[i] = scratch + offset;
-        offset += (scratch_sizes[i] + 255U) & ~size_t(255U);
-    }
-    auto* d_tb = static_cast<uint16_t*>(buffers[0]);
-    auto* d_data = static_cast<T*>(buffers[1]);
-    auto* tmp_data = static_cast<T*>(buffers[2]);
-    auto* d_q = static_cast<T*>(buffers[3]);
-    auto* d_q_abs = static_cast<uint16_t*>(buffers[4]);
-    auto* d_q_sign = static_cast<uint32_t*>(buffers[5]);
-    auto* d_qoi = static_cast<uint32_t*>(buffers[6]);
-    auto* d_qov = reinterpret_cast<int32_t*>(d_qoi + qout_cap);
-    auto* d_poe = static_cast<T*>(buffers[7]);
-    auto* d_poi = reinterpret_cast<uint32_t*>(d_poe + pout_cap);
-    auto* d_cnt = static_cast<unsigned int*>(buffers[8]);
-    auto* d_qoc = d_cnt + 1;
-    auto* packed_counter=d_cnt+2;
-    const double repair_step=1.875*real_error;
-
-    // Geometry-only lookup cache. Content-dependent coefficients/results are
-    // recomputed on every call. API synchronization makes cross-stream reuse safe.
-    const auto old_dims = compression_workspace.dims;
-    const bool build_rank = compression_workspace.bz != reorder_bz ||
-        old_dims.x != data_dims.x || old_dims.y != data_dims.y || old_dims.z != data_dims.z;
+    // Initial reservations only. Both emitters count every record, including
+    // those past their write limit. Cache growth for repeated calls.
+    static thread_local uint32_t qout_reserve = 1u << 20;
+    static thread_local uint32_t pwe_reserve = 1u << 22;
     const bool record_events = !WALTZ_HIP || Waltz_report_enabled;
-    if (build_rank) {
-        if (record_events) block_rank_timer.start(stream);
-        lossless::d_build_block_rank<<<dim3(reorder_bz, rank_shapes), 256, 0, stream>>>(
-            d_tb, 16U, 16U, reorder_bz, data_dims);
-        if (record_events) block_rank_timer.record_stop(stream);
-        compression_workspace.dims = data_dims;
-        compression_workspace.bz = reorder_bz;
-    }
+    size_t magc = 0;
+    double rank_ms = 0, dwt_ms = 0, t_mag = 0, t_idwt = 0;
+    for (unsigned attempt = 0; ; ++attempt) {
+        const bool retry = attempt != 0;
+        const uint32_t qout_cap = std::min(datasize, qout_reserve);
+        const uint32_t pout_cap = std::min(datasize, pwe_reserve);
+        // All scratch buffers have the same lifetime. Allocate once, preserving
+        // the allocator's 256-byte alignment for every typed/vectorized view.
+        const size_t scratch_sizes[] = {
+            size_t(rank_shapes) * 16U * 16U * reorder_bz * sizeof(uint16_t),
+            bytes, bytes, bytes, mag_bytes, sb_bytes,
+            static_cast<size_t>(qout_cap) * (sizeof(uint32_t) + sizeof(int32_t)),
+            static_cast<size_t>(pout_cap) * (sizeof(T) + sizeof(uint32_t)),
+            counter_count * sizeof(unsigned int),
+        };
+        size_t scratch_bytes = 0;
+        for (size_t size : scratch_sizes)
+            scratch_bytes += (size + 255U) & ~size_t(255U);
+        char* scratch = compression_workspace.reserve(scratch_bytes);
+        gpu::Timer* const timers = compression_workspace.timers;
+        gpu::Timer& block_rank_timer = timers[0];
+        constexpr size_t slots = sizeof(scratch_sizes) / sizeof(*scratch_sizes);
+        void* buffers[slots];
+        size_t offset = 0;
+        for (size_t i = 0; i < slots; ++i) {
+            buffers[i] = scratch + offset;
+            offset += (scratch_sizes[i] + 255U) & ~size_t(255U);
+        }
+        auto* d_tb = static_cast<uint16_t*>(buffers[0]);
+        auto* d_data = static_cast<T*>(buffers[1]);
+        auto* tmp_data = static_cast<T*>(buffers[2]);
+        auto* d_q = static_cast<T*>(buffers[3]);
+        auto* d_q_abs = static_cast<uint16_t*>(buffers[4]);
+        auto* d_q_sign = static_cast<uint32_t*>(buffers[5]);
+        auto* d_qoi = static_cast<uint32_t*>(buffers[6]);
+        auto* d_qov = reinterpret_cast<int32_t*>(d_qoi + qout_cap);
+        auto* d_poe = static_cast<T*>(buffers[7]);
+        auto* d_poi = reinterpret_cast<uint32_t*>(d_poe + pout_cap);
+        auto* d_cnt = static_cast<unsigned int*>(buffers[8]);
+        auto* d_qoc = d_cnt + 1;
+        auto* packed_counter=d_cnt+2;
 
-    // The sparse emitter skips zero magnitudes. Sign bits use atomic OR.
-    gpu::check(WALTZ_GPU(MemsetAsync)(d_q_abs, 0, mag_bytes, stream));
-    gpu::check(WALTZ_GPU(MemsetAsync)(d_q_sign, 0, sb_bytes, stream));
+        // Geometry-only lookup cache. Content-dependent coefficients/results are
+        // recomputed on every call. API synchronization makes cross-stream reuse safe.
+        const auto old_dims = compression_workspace.dims;
+        const bool build_rank = compression_workspace.bz != reorder_bz ||
+            old_dims.x != data_dims.x || old_dims.y != data_dims.y || old_dims.z != data_dims.z;
+        if (build_rank) {
+            if (record_events) block_rank_timer.start(stream);
+            lossless::d_build_block_rank<<<dim3(reorder_bz, rank_shapes), 256, 0, stream>>>(
+                d_tb, 16U, 16U, reorder_bz, data_dims);
+            if (record_events) block_rank_timer.record_stop(stream);
+            compression_workspace.dims = data_dims;
+            compression_workspace.bz = reorder_bz;
+        }
+
+        // The sparse emitter skips zero magnitudes. Sign bits use atomic OR.
+        gpu::check(WALTZ_GPU(MemsetAsync)(d_q_abs, 0, mag_bytes, stream));
+        gpu::check(WALTZ_GPU(MemsetAsync)(d_q_sign, 0, sb_bytes, stream));
 #if WALTZ_HIP
-    gpu::check(hipMemsetAsync(d_cnt, 0, 3 * sizeof(unsigned), stream));
+        gpu::check(hipMemsetAsync(d_cnt, 0, 3 * sizeof(unsigned), stream));
 #else
-    // The independent repair stream clears its own count after the DWT.
-    gpu::check(cudaMemsetAsync(d_qoc, 0, sizeof(unsigned), stream));
-    gpu::check(cudaMemsetAsync(packed_counter, 0, sizeof(unsigned), stream));
+        // The independent repair stream clears its own count on the first pass.
+        if (retry) gpu::check(cudaMemsetAsync(d_cnt, 0, sizeof(unsigned), stream));
+        gpu::check(cudaMemsetAsync(d_qoc, 0, sizeof(unsigned), stream));
+        gpu::check(cudaMemsetAsync(packed_counter, 0, sizeof(unsigned), stream));
 #endif
-    gpu::check(CDF97::set_quant_params<T>(d_q_abs, d_q_sign, d_q, d_tb,
-        data_dims, reorder_bz, quantity, d_qoi, d_qov, d_qoc, qout_cap, stream));
-    gpu::Timer& timer = timers[1];
-    if (record_events) timer.start(stream);
-    // CUDA also uses the DWT stop event to order the repair stream.
-    const bool regular = rank_shapes == 1 && (reorder_bz & (reorder_bz - 1U)) == 0;
-    if (regular)
-        allhalo::forward<T,true,true>(d_ori_data, d_data, tmp_data, d_q, data_dims,
-                                      levels_xy, levels_z, use_dyadic, stream);
-    else
-        allhalo::forward<T,false,true>(d_ori_data, d_data, tmp_data, d_q, data_dims,
-                                       levels_xy, levels_z, use_dyadic, stream);
-    gpu::check(WALTZ_GPU(GetLastError)());
-    if (record_events) timer.record_stop(stream);
+        gpu::check(CDF97::set_quant_params<T>(d_q_abs, d_q_sign, d_q, d_tb,
+            data_dims, reorder_bz, quantity, d_qoi, d_qov, d_qoc, qout_cap, stream));
+        gpu::Timer& timer = timers[1];
+        if (record_events) timer.start(stream);
+        // CUDA also uses the DWT stop event to order the repair stream.
+        const bool regular = rank_shapes == 1 && (reorder_bz & (reorder_bz - 1U)) == 0;
+        if (regular)
+            allhalo::forward<T,true,true>(d_ori_data, d_data, tmp_data, d_q, data_dims,
+                                          levels_xy, levels_z, use_dyadic, stream);
+        else
+            allhalo::forward<T,false,true>(d_ori_data, d_data, tmp_data, d_q, data_dims,
+                                           levels_xy, levels_z, use_dyadic, stream);
+        gpu::check(WALTZ_GPU(GetLastError)());
+        if (record_events) timer.record_stop(stream);
 
-    compression_overlap.ensure();
-    const EncodeJob<T> job{
-        d_q_abs, d_q_sign, datasize, reinterpret_cast<unsigned char*>(d_comp_data) + BlobSize,
-        dst_capacity - BlobSize, d_q, d_data, tmp_data, data_dims, levels_xy, levels_z,
-        {d_ori_data, real_error, T(real_error), d_cnt, d_poi, d_poe, pout_cap, packed_counter}};
-    double t_mag = 0, t_idwt = 0;
-    const size_t magc = job.run(stream, timers, t_mag, t_idwt);
-    const uint32_t pwe_count = g_host_outlier_counts[0];
-    const uint32_t qout_count = g_host_outlier_counts[1];
-    if (pwe_count > pout_cap)
-        throw std::runtime_error("Waltz: PWE repair count " + std::to_string(pwe_count) +
-                                 " exceeds capacity " + std::to_string(pout_cap));
-    if (qout_count > qout_cap)
-        throw std::runtime_error("Waltz: quantization outlier count " + std::to_string(qout_count) +
-                                 " exceeds capacity " + std::to_string(qout_cap));
-    if (g_host_outlier_counts[2])
-        throw std::runtime_error("Waltz: nonfinite coefficient or unrepresentable pointwise repair");
-    const double dwt_ms = record_events ? timer.elapsed_ready() : 0;
-    float pack_ms = 0;
-    const size_t blob_bytes = Waltz_gather<T>(d_comp_data, datasize, use_dyadic, reorder_bz,
-        levels_xy, levels_z, quantity, magc, pwe_count, d_poi, d_poe, qout_count, d_qoi, d_qov,
-        repair_step, stream, pack_ms);
-    Waltz_print_compression<T>(bytes,
-        {build_rank && record_events ? block_rank_timer.elapsed_ready() : 0.0,
-         dwt_ms, 0.0, t_mag, t_idwt, double(pack_ms)},
-        magc, pwe_count, qout_count, blob_bytes);
-    return blob_bytes;
-} catch (...) {
-    return save_error();
+        compression_overlap.ensure();
+        const EncodeJob<T> job{
+            d_q_abs, d_q_sign, datasize, reinterpret_cast<unsigned char*>(d_comp_data) + BlobSize,
+            dst_capacity - BlobSize, d_q, d_data, tmp_data, data_dims, levels_xy, levels_z,
+            {d_ori_data, real_error, T(real_error), d_cnt, d_poi, d_poe, pout_cap, packed_counter}};
+        if (!retry) {
+            magc = job.run(stream, timers, t_mag, t_idwt);
+        } else {
+            // IDWT consumed the coefficients. Regenerate both lists in the new
+            // slab, keeping the completed WZP payload in the caller's archive.
+            if (record_events) gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.begin, stream));
+            job.verify(stream);
+            if (record_events) gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.done, stream));
+            gpu::check(WALTZ_GPU(MemcpyAsync)(g_host_outlier_counts, d_cnt, 3 * sizeof(unsigned),
+                                              WALTZ_GPU(MemcpyDeviceToHost), stream));
+            gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
+            if (record_events) {
+                float elapsed = 0;
+                gpu::check(WALTZ_GPU(EventElapsedTime)(&elapsed, compression_overlap.begin, compression_overlap.done));
+                t_idwt += elapsed;
+            }
+        }
+        const uint32_t pwe_count = g_host_outlier_counts[0];
+        const uint32_t qout_count = g_host_outlier_counts[1];
+        if (g_host_outlier_counts[2])
+            throw std::runtime_error("Waltz: nonfinite coefficient or unrepresentable pointwise repair");
+        if (record_events) {
+            if (build_rank) rank_ms += block_rank_timer.elapsed_ready();
+            dwt_ms += timer.elapsed_ready();
+        }
+        if (pwe_count > pout_cap || qout_count > qout_cap) {
+            if (retry || pwe_count > datasize || qout_count > datasize)
+                throw std::runtime_error("Waltz: inconsistent outlier counts");
+            pwe_reserve = std::max(pwe_reserve, pwe_count);
+            qout_reserve = std::max(qout_reserve, qout_count);
+            continue;
+        }
+        float pack_ms = 0;
+        const size_t blob_bytes = Waltz_gather<T>(d_comp_data, dst_capacity, datasize, use_dyadic, reorder_bz,
+            levels_xy, levels_z, quantity, magc, pwe_count, d_poi, d_poe, qout_count, d_qoi, d_qov,
+            stream, pack_ms);
+        Waltz_print_compression<T>(bytes,
+            {rank_ms, dwt_ms, 0.0, t_mag, t_idwt, double(pack_ms)},
+            magc, pwe_count, qout_count, blob_bytes);
+        return blob_bytes;
+    }
 }
 } // namespace gpu
 } // namespace WALTZ
@@ -424,55 +436,53 @@ const char* WALTZ_GPU_API(last_error)(void) {
     return last_error;
 }
 
-double WALTZ_GPU_API(value_range)(const void* input, size_t n, waltz_type type, void* stream) try {
-    last_error[0] = 0;
-    const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-    if (type == FP32) return WALTZ::gpu::value_range(static_cast<const float*>(input), n, queue);
-    if (type == FP64) return WALTZ::gpu::value_range(static_cast<const double*>(input), n, queue);
-    throw std::invalid_argument("Invalid GPU sample type");
-} catch (...) {
-    save_error();
-    return -1.0;
+double WALTZ_GPU_API(value_range)(const void* input, size_t n, waltz_type type, void* stream) {
+    return api_call([&] {
+        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
+        if (type == FP32) return WALTZ::gpu::value_range(static_cast<const float*>(input), n, queue);
+        if (type == FP64) return WALTZ::gpu::value_range(static_cast<const double*>(input), n, queue);
+        throw std::invalid_argument("Invalid GPU sample type");
+    }, -1.0);
 }
 
-size_t WALTZ_GPU_API(archive_size_limit)(const WaltzConfig* c) try {
-    last_error[0] = 0;
-    if (!c) return save_error("Missing GPU configuration");
-    c->validateShape();
-    return WALTZ::archive_capacity(*c);
-} catch (...) {
-    return save_error();
+size_t WALTZ_GPU_API(archive_size_limit)(const WaltzConfig* c) {
+    return api_call([&] {
+        if (!c) return save_error("Missing GPU configuration");
+        c->validateShape();
+        return WALTZ::archive_capacity(*c);
+    });
 }
 
-size_t WALTZ_GPU_API(compressed_buffer_capacity)(const WaltzConfig* c) try {
-    last_error[0] = 0;
-    if (!c) return save_error("Missing GPU configuration");
-    c->validate();
-    const size_t limit = WALTZ::archive_capacity(*c);
-    return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? WALTZ::BlobSize : limit;
-} catch (...) {
-    return save_error();
+size_t WALTZ_GPU_API(compressed_buffer_capacity)(const WaltzConfig* c) {
+    return api_call([&] {
+        if (!c) return save_error("Missing GPU configuration");
+        c->validate();
+        const size_t limit = WALTZ::archive_capacity(*c);
+        return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? WALTZ::BlobSize : limit;
+    });
 }
 
 size_t WALTZ_GPU_API(compress)(const WaltzConfig* c, const void* input, void* archive,
                                size_t capacity, void* stream) {
-    last_error[0] = 0;
-    if (!c) return save_error("Missing GPU configuration");
-    const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-    char* out = static_cast<char*>(archive);
-    if (c->type == FP32) return WALTZ::gpu::compress(*c, static_cast<const float*>(input), out, capacity, queue);
-    if (c->type == FP64) return WALTZ::gpu::compress(*c, static_cast<const double*>(input), out, capacity, queue);
-    return save_error("Invalid sample type");
+    return api_call([&] {
+        if (!c) return save_error("Missing GPU configuration");
+        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
+        char* out = static_cast<char*>(archive);
+        if (c->type == FP32) return WALTZ::gpu::compress(*c, static_cast<const float*>(input), out, capacity, queue);
+        if (c->type == FP64) return WALTZ::gpu::compress(*c, static_cast<const double*>(input), out, capacity, queue);
+        return save_error("Invalid sample type");
+    });
 }
 
 size_t WALTZ_GPU_API(decompress)(const WaltzConfig* c, const void* archive, size_t bytes,
                                  void* output, size_t output_bytes, void* stream) {
-    last_error[0] = 0;
-    if (!c) return save_error("Missing GPU configuration");
-    if (output_bytes < c->bytes()) return save_error("Output capacity too small");
-    const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-    const char* in = static_cast<const char*>(archive);
-    if (c->type == FP32) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<float*>(output), queue);
-    if (c->type == FP64) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<double*>(output), queue);
-    return save_error("Invalid sample type");
+    return api_call([&] {
+        if (!c) return save_error("Missing GPU configuration");
+        if (output_bytes < c->bytes()) return save_error("Output capacity too small");
+        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
+        const char* in = static_cast<const char*>(archive);
+        if (c->type == FP32) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<float*>(output), queue);
+        if (c->type == FP64) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<double*>(output), queue);
+        return save_error("Invalid sample type");
+    });
 }

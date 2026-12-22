@@ -58,9 +58,10 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             ++compact_cases;
             require(align8(header.pwe_bytes)<align8(size_t(header.n_pwe)*sizeof(T))+align8(size_t(header.n_pwe)*4),
                     "packed representation expanded");
-            double step;
-            check(WALTZ_GPU(Memcpy)(&step,archive+align8(sizeof(header)+header.mag_comp_bytes),8,WALTZ_GPU(MemcpyDeviceToHost)));
-            require(step==1.875*bound,"wrong stored repair step");
+            uint32_t first_offset;
+            check(WALTZ_GPU(Memcpy)(&first_offset, archive + align8(sizeof(header) + header.mag_comp_bytes),
+                                     sizeof(first_offset), WALTZ_GPU(MemcpyDeviceToHost)));
+            require(first_offset == 4 * ((header.n_pwe + 127) / 128), "wrong PWE directory size");
         } else {
             ++native_cases;
             require(header.pwe_bytes==size_t(header.n_pwe)*sizeof(T),"wrong native residual length");
@@ -108,7 +109,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
                 "archive round-trip mismatch");
 
         auto invalid = header;
-        for (unsigned flags : {0u, 0x20u, 0x57u, 0xc8u, 0xd0u, 0xf8u, 255u, 0xd8u | (header.flags & 7u)}) {
+        for (unsigned flags : {0u, 0x20u, 0x57u, 0xc8u, 0xd0u, 0xf8u, 255u, 0x90u | (header.flags & 7u), 0xd8u | (header.flags & 7u)}) {
             invalid.flags = uint8_t(flags);
             check(WALTZ_GPU(MemcpyAsync)(fresh.p, &invalid, sizeof(invalid), WALTZ_GPU(MemcpyHostToDevice), stream));
             require(!WALTZ_GPU_API(decompress)(&config, fresh.p, bytes, decoded, config.bytes(), stream),

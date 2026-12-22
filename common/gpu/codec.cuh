@@ -125,9 +125,6 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     }
     if (uintptr_t(d_comp_data) % 8 || hdr.mag_comp_bytes > lossless::wzp_maxsize(N))
         throw std::runtime_error("Invalid GPU archive alignment or magnitude size");
-    if (hdr.pwe_encoding() == PweEncoding::Packed &&
-        blob_align(hdr.pwe_bytes) >= blob_align(size_t(hdr.n_pwe) * 4) + blob_align(size_t(hdr.n_pwe) * sizeof(T)))
-        throw std::runtime_error("Invalid compact PWE size");
     const uint8_t levels_xy = wavelet_levels(std::min(config.dimx, config.dimy));
     const uint8_t levels_z = wavelet_levels(config.dimz);
     const bool dec_use_dyadic = levels_xy == levels_z;

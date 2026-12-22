@@ -56,8 +56,8 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
                 header.element_bytes()==sizeof(T),"wrong Waltz header");
         if (header.pwe_encoding() == WALTZ::PweEncoding::Packed) {
             ++compact_cases;
-            require(align8(header.pwe_bytes)<align8(size_t(header.n_pwe)*sizeof(T))+align8(size_t(header.n_pwe)*4),
-                    "packed representation expanded");
+            const size_t native_bytes = align8(size_t(header.n_pwe) * (sizeof(uint32_t) + sizeof(T)));
+            require(align8(header.pwe_bytes) < native_bytes, "packed representation saves no space");
             uint32_t first_offset;
             check(WALTZ_GPU(Memcpy)(&first_offset, archive + align8(sizeof(header) + header.mag_comp_bytes),
                                      sizeof(first_offset), WALTZ_GPU(MemcpyDeviceToHost)));
@@ -81,15 +81,20 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         try { WALTZ::validate_archive<T>(saved.data(), bytes - 1, dims.x, dims.y, dims.z); }
         catch (const std::runtime_error&) { truncated = true; }
         require(truncated,"truncated archive accepted");
-        size_t section_offset=align8(sizeof(header));
-        const size_t lengths[]={size_t(header.mag_comp_bytes),header.pwe_encoding()==WALTZ::PweEncoding::Native?size_t(header.n_pwe)*4U:0U,
-            size_t(header.pwe_bytes),size_t(header.n_qo)*4U,size_t(header.n_qo)*4U};
-        for(size_t length:lengths) {
-            const size_t end=section_offset+length;
-            for(size_t k=end;k<align8(end);++k)require(saved[k]==0,"uninitialized section padding");
-            section_offset=align8(end);
-        }
-        require(section_offset==bytes,"archive section size mismatch");
+        size_t offset_bytes = sizeof(header);
+        auto section = [&](size_t length, size_t alignment = 8) {
+            const size_t end = offset_bytes + length;
+            offset_bytes = (end + alignment - 1) & ~(alignment - 1);
+            require(offset_bytes <= bytes, "section exceeds archive");
+            for (size_t k = end; k < offset_bytes; ++k)
+                require(saved[k] == 0, "uninitialized section padding");
+        };
+        section(header.mag_comp_bytes);
+        if (header.pwe_encoding() == WALTZ::PweEncoding::Native)
+            section(size_t(header.n_pwe) * sizeof(uint32_t), alignof(T));
+        section(header.pwe_bytes);
+        section(2 * size_t(header.n_qo) * sizeof(uint32_t));
+        require(offset_bytes == bytes, "archive section size mismatch");
         const size_t repeated = WALTZ_GPU_API(compress)(&config, source, archive, capacity, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         require(repeated == bytes, "repeated compression changed archive size");
@@ -152,6 +157,11 @@ int main(int argc, char** argv) try {
     roundtrip<double>(dim3(65,67,33),false,1e12);
     roundtrip<float>(dim3(72,70,25),false,100.0);
     roundtrip<double>(dim3(72,70,25),false,100.0);
+    // One, two and three native repairs exercise both index parities.
+    for (unsigned rows : {13u, 18u, 22u}) {
+        roundtrip<float>(dim3(9, rows, 1), false, 0.0, true);
+        roundtrip<double>(dim3(9, rows, 1), false, 0.0, true);
+    }
     roundtrip<float>(dim3(63,65,1),false,0.0,true);
     roundtrip<double>(dim3(129,97,1),false,0.0,true);
     require(compact_cases && native_cases && zero_cases,"missing compact/native/zero coverage");

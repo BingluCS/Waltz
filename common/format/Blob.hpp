@@ -12,6 +12,10 @@ namespace WALTZ {
 #define WALTZ_BLOB_HD
 #endif
 
+WALTZ_BLOB_HD constexpr uint64_t align_bytes(uint64_t bytes, uint64_t boundary = 8) {
+    return (bytes + boundary - 1) & ~(boundary - 1);
+}
+
 enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 // Little-endian archive header; 8-byte-aligned sections follow:
 // WZP magnitude/sign stream, PWE indices/errors, quantization outlier indices/values.
@@ -21,7 +25,7 @@ enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
 struct WaltzBlobHeader {
     static constexpr uint8_t TransformTag = 0x98U;
     uint8_t flags, levels_xy, levels_z, reorder_bz;
-    uint32_t pwe_bytes;
+    uint32_t pwe_bytes; // Native residual bytes only, or the complete packed stream.
     double q;
     uint64_t mag_comp_bytes;
     uint32_t n_pwe, n_qo;

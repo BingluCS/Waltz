@@ -172,18 +172,30 @@ struct Stats { unsigned long long common, any; unsigned gaps; };
 __device__ inline Stats merge(Stats a, Stats b) {
     return {a.common & b.common, a.any | b.any, a.gaps | b.gaps};
 }
+// The caller supplies a starting bit inside the stream, so width is nonzero.
+template<class U>
+__device__ inline uint32_t packed_word(const U* values, unsigned count, unsigned width, unsigned bit) {
+    unsigned i = bit / width;
+    const unsigned skip = bit - i * width;
+    uint32_t word = uint32_t(values[i] >> skip);
+    for (unsigned shift = width - skip; shift < 32 && ++i < count; shift += width)
+        word |= uint32_t(values[i]) << shift;
+    return word;
+}
+
 template<class T> __global__ void encode_groups(const unsigned* keys, const T* values,
         unsigned total, uint8_t* slots, unsigned* sizes) {
     const unsigned g = blockIdx.x, t = threadIdx.x, first = g * block, n = min(block, total - first);
     const unsigned lane = t % lanes, warp = t / lanes;
     __shared__ uint32_t gaps[block];
-    __shared__ uint64_t tokens[block];
+    __shared__ Word<T> tokens[block];
     __shared__ Stats warps[block / lanes];
     __shared__ Desc spec;
     const T v = t < n ? values[first + t] : T(0);
     const unsigned gap = t && t < n ? keys[first + t] - keys[first + t - 1] - 1 : 0;
     if (t) gaps[t - 1] = gap;
-    const uint64_t mag = raw(v) & ~signbit_v<T>;
+    const Word<T> bits = raw(v);
+    const uint64_t mag = bits & ~signbit_v<T>;
     Stats s{t < n ? mag : UINT64_MAX, mag, gap};
     for (unsigned d = lanes / 2; d; d /= 2)
         s = merge(s, {gpu::down(s.common, d), gpu::down(s.any, d), gpu::down(s.gaps, d)});
@@ -197,20 +209,26 @@ template<class T> __global__ void encode_groups(const unsigned* keys, const T* v
     }
     __syncthreads();
     const Desc d = spec;
-    if (t < n) tokens[t] = token(v, d);
+    if (t < n) tokens[t] = token(bits, d);
     __syncthreads();
     uint8_t* record = slots + size_t(g) * slot_bytes<T>;
     if (!t) header<T>(record, d, keys[first]);
     uint8_t* data = record + 8 + sizeof(T);
     const unsigned gap_bytes = bitbytes(n - 1, d.gap_width);
-    for (unsigned j = t; j < gap_bytes; j += block)
-        data[j] = packed_byte(gaps, n - 1, d.gap_width, j);
-    data += gap_bytes;
     const unsigned value_bytes = bitbytes(n, d.value_width);
-    for (unsigned j = t; j < value_bytes; j += block)
-        data[j] = packed_byte(tokens, n, d.value_width, j);
-    const unsigned used = 8 + sizeof(T) + gap_bytes + value_bytes;
-    if (t < align4(used) - used) record[used + t] = 0;
+    auto* words = reinterpret_cast<uint32_t*>(data);
+    for (unsigned j = 4 * t; j < gap_bytes + value_bytes; j += 4 * block) {
+        uint32_t word;
+        if (j < gap_bytes) {
+            word = packed_word(gaps, n - 1, d.gap_width, 8 * j);
+            // The two byte streams can share one output word.
+            if (j + 4 > gap_bytes)
+                word |= packed_word(tokens, n, d.value_width, 0) << (8 * (gap_bytes - j));
+        } else {
+            word = packed_word(tokens, n, d.value_width, 8 * (j - gap_bytes));
+        }
+        words[j / 4] = word;
+    }
 }
 
 // One CTA scans group lengths in tiles. The directory is deterministic across

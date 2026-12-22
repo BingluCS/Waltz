@@ -1,7 +1,9 @@
 #pragma once
 
+#include "Blob.hpp"
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 // Each LE32 directory entry points to a 4-byte-aligned group of up to 128 repairs.
 // A record stores its anchor, gap width, value width, shift, a reserved byte and
@@ -13,6 +15,9 @@ namespace WALTZ::packed_pwe {
 #define PW_HD
 #endif
 constexpr unsigned block = 128;
+// One directory offset, one group header, a base and at least one sign bit.
+template<class T> constexpr uint64_t min_packed_bytes = align_bytes(4 + 8 + sizeof(T) + 1);
+
 PW_HD inline unsigned groups(unsigned n) { return n / block + (n % block != 0); }
 PW_HD inline unsigned bitbytes(unsigned n, unsigned w) { return (n * w + 7) / 8; }
 PW_HD inline unsigned align4(unsigned n) { return (n + 3) & ~3u; }
@@ -39,9 +44,11 @@ PW_HD inline uint64_t get(const uint8_t* p, unsigned n) {
 PW_HD inline void put(uint8_t* p, uint64_t v, unsigned n) {
     for (unsigned b=0; b<n; ++b) p[b] = uint8_t(v >> (8*b));
 }
-template<class T> PW_HD inline uint64_t raw(T x) {
-    if constexpr (sizeof(T)==4) { uint32_t v; memcpy(&v,&x,4); return v; }
-    else { uint64_t v; memcpy(&v,&x,8); return v; }
+template<class T> using Word = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+template<class T> PW_HD inline Word<T> raw(T x) {
+    Word<T> bits;
+    memcpy(&bits, &x, sizeof(T));
+    return bits;
 }
 template<class T> PW_HD inline T real(uint64_t x) {
     T v;
@@ -62,9 +69,9 @@ PW_HD inline Desc describe(uint64_t common, uint64_t any, unsigned gaps) {
 }
 // Each token stores the varying magnitude bits and one sign bit, even if
 // all magnitudes in the group are identical.
-template<class T> PW_HD inline uint64_t token(T x, Desc d) {
-    const uint64_t u = raw(x), mag = u & ~signbit_v<T>;
-    return (((mag ^ d.base) >> d.shift) << 1) | unsigned(bool(u & signbit_v<T>));
+template<class U> PW_HD inline U token(U bits, Desc d) {
+    const U varying = (bits & ~U(signbit_v<U>)) ^ U(d.base);
+    return ((varying >> d.shift) << 1) | (bits >> (8 * sizeof(U) - 1));
 }
 template<class T> PW_HD inline T restore(uint64_t token, Desc d) {
     return real<T>(d.base ^ ((token >> 1) << d.shift) ^ ((token & 1) * signbit_v<T>));
@@ -82,14 +89,6 @@ template<class T> PW_HD inline void header(uint8_t* p, Desc d, uint32_t anchor) 
 }
 template<class T> PW_HD inline Desc descriptor(const uint8_t* p) {
     return {get(p + 8, sizeof(T)), p[4], p[5], p[6]};
-}
-template<class U> PW_HD inline uint8_t packed_byte(const U* tokens,unsigned n,unsigned w,unsigned byte) {
-    unsigned bit = byte*8, pos=bit/w, skip=bit%w, filled=0, result=0;
-    while (filled<8 && pos<n) {
-        result |= unsigned(uint64_t(tokens[pos++])>>skip)<<filled;
-        filled += w-skip; skip=0;
-    }
-    return uint8_t(result);
 }
 PW_HD inline uint64_t unpack(const uint8_t* p,unsigned i,unsigned w) {
     if (!w) return 0;

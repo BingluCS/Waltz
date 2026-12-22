@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Config.h"
+#include "Blob.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -63,12 +64,11 @@ inline size_t wzp_maxsize(uint32_t n) {
 }
 } // namespace lossless
 
-// At most one repair per sample and one outlier per coefficient. Native
-// records use three uint32 arrays and one sample array, each aligned to 8.
+// One native repair and one quantization outlier per sample at most.
 inline size_t archive_size_limit(uint32_t n, waltz_type type) {
-    const auto padded = [](uint64_t bytes) { return (bytes + 7) & ~uint64_t(7); };
-    const uint64_t bytes = BlobSize + padded(lossless::wzp_maxsize(n)) +
-                           3 * padded(uint64_t(n) * sizeof(uint32_t)) + padded(uint64_t(n) * unsigned(type));
+    const uint64_t indices = uint64_t(n) * sizeof(uint32_t);
+    const uint64_t repairs = align_bytes(indices + uint64_t(n) * unsigned(type));
+    const uint64_t bytes = BlobSize + align_bytes(lossless::wzp_maxsize(n)) + repairs + 2 * indices;
     if (bytes > SIZE_MAX) throw std::overflow_error("Waltz archive exceeds address space");
     return size_t(bytes);
 }

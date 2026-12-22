@@ -15,7 +15,9 @@ template<class T> void test(unsigned n,unsigned pattern) {
     const unsigned ng=pw::groups(n), volume=n*9+1;
     std::vector<unsigned> ix(n);std::vector<T> residual(n),ref(volume,T(10)),restored(volume);
     for(unsigned i=0;i<n;++i) {
-        ix[i]=i*9+i%5;
+        // Include contiguous indices (zero gap width) and byte-stream joins
+        // at different offsets within a 32-bit word.
+        ix[i] = pattern == 2 ? i : i * 9 + i % 5;
         T v = T(1);
         if (pattern == 0) v = T(.0071 * (1 + i % 13));
         if (pattern == 1) v = i % 2 ? std::numeric_limits<T>::max() : std::numeric_limits<T>::denorm_min();
@@ -66,7 +68,7 @@ int main()try {
         if (end[0] != 0) throw std::runtime_error("PWE directory size wrapped");
     }
     unsigned cases=0;
-    for(unsigned n:{1,3,7,31,32,33,127,128,129,255,256,257,1025,131073})
+    for(unsigned n:{1,2,3,4,5,6,7,8,9,31,32,33,127,128,129,255,256,257,1025,131073})
         for(unsigned p=0;p<3;++p){test<float>(n,p);test<double>(n,p);cases+=2;}
     std::printf("PASS %u parallel PWE CPU/GPU wire and reconstruction checks\n",cases);
 } catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}

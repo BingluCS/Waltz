@@ -257,7 +257,7 @@ void malformed_archives() {
     const bool packed=archive.data[0]&2U;
     const size_t pvalues=align8(pwe_indices+(packed?0:size_t(repairs)*4));
     const size_t qindices=align8(pvalues+u32(archive.data+4));
-    const size_t qvalues=align8(qindices+size_t(outliers)*4);
+    const size_t qvalues = qindices + size_t(outliers) * sizeof(uint32_t);
     const auto swapped=[&](size_t start,size_t width,uint32_t count){
         for(size_t j=0;j<width;++j){unsigned char t=copy.data[start+j];
             copy.data[start+j]=copy.data[start+size_t(count-1)*width+j];

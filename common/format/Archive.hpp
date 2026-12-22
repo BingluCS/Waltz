@@ -66,8 +66,8 @@ void validate_archive(const void *data, size_t bytes, uint32_t nx, uint32_t ny, 
     check(h.valid_flags(h.flags) && h.element_bytes() == sizeof(T) && h.q > 0 && T(h.q) > 0 &&
           std::isfinite(T(h.q)) && h.n_pwe <= n && h.n_qo <= n && h.mag_comp_bytes <= UINT32_MAX);
     size_t pos = BlobSize;
-    auto take = [&](size_t length) {
-        size_t aligned = (length + 7) & ~size_t(7);
+    auto take = [&](uint64_t length) {
+        const uint64_t aligned = align_bytes(length);
         check(aligned >= length && aligned <= bytes - pos);
         const auto *start = in + pos;
         pos += aligned;
@@ -75,19 +75,21 @@ void validate_archive(const void *data, size_t bytes, uint32_t nx, uint32_t ny, 
     };
     const auto *magnitudes = take(h.mag_comp_bytes);
     check(planes::valid(magnitudes, h.mag_comp_bytes, n));
-    auto indices = [&](uint32_t count) {
-        auto p = take(size_t(count) * 4);
+    auto indices = [&](const uint8_t *p, uint32_t count) {
         for (uint32_t i = 0; i < count; i++, p += 4) check(planes::read<uint32_t>(p) < n);
     };
+    const uint64_t native_bytes = uint64_t(h.n_pwe) * (sizeof(uint32_t) + sizeof(T));
     if (h.pwe_encoding() == PweEncoding::Packed) {
+        check(align_bytes(h.pwe_bytes) < align_bytes(native_bytes));
         unpack_repairs<T>(take(h.pwe_bytes), h.pwe_bytes, h.n_pwe, n, nullptr, nullptr);
     } else {
-        check(h.pwe_bytes == size_t(h.n_pwe) * sizeof(T));
-        indices(h.n_pwe);
-        take(h.pwe_bytes);
+        check(h.pwe_bytes == uint64_t(h.n_pwe) * sizeof(T));
+        indices(take(native_bytes), h.n_pwe);
     }
-    indices(h.n_qo);
-    const auto *values = take(size_t(h.n_qo) * 4);
+    const uint64_t quant_bytes = uint64_t(h.n_qo) * sizeof(uint32_t);
+    const auto *quant = take(2 * quant_bytes);
+    indices(quant, h.n_qo);
+    const auto *values = quant + quant_bytes;
     for (uint32_t i = 0; i < h.n_qo; i++) {
         auto v = planes::read<uint32_t>(values + size_t(i) * 4);
         check(v > 65535 && v <= INT32_MAX);

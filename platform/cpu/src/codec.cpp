@@ -21,10 +21,6 @@ using namespace WALTZ;
 [[noreturn]] void fail(const char *message) {
     throw std::runtime_error(message);
 }
-// Counts and section lengths are 32-bit. Sum their padded sizes in 64 bits.
-uint64_t align(uint64_t bytes, uint64_t boundary = 8) {
-    return (bytes + boundary - 1) & ~(boundary - 1);
-}
 uint32_t rd32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
@@ -74,7 +70,7 @@ template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
                               ((n + 31) / 32) * 4, n * 4, n * 4, n * 4, n};
     constexpr size_t rank_bytes = 8 * 8192 * sizeof(uint16_t);
     uint64_t total = rank_bytes;
-    for (uint64_t bytes : sizes) total += align(bytes, 64);
+    for (uint64_t bytes : sizes) total += align_bytes(bytes, 64);
     if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) {
         void *p = std::aligned_alloc(64, total);
@@ -96,7 +92,7 @@ template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
     void *starts[9];
     for (unsigned i = 0; i < 9; ++i) {
         starts[i] = p;
-        p += align(sizes[i], 64);
+        p += align_bytes(sizes[i], 64);
     }
     return {static_cast<T *>(starts[0]),        static_cast<T *>(starts[1]),
             static_cast<T *>(starts[2]),        static_cast<uint16_t *>(starts[3]),
@@ -203,15 +199,16 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     const size_t wzp_bytes = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
     const uint64_t index_bytes = uint64_t(num_pwe) * sizeof(uint32_t);
     const uint64_t error_bytes = uint64_t(num_pwe) * sizeof(T);
-    const uint64_t native_bytes = align(index_bytes) + align(error_bytes);
+    const uint64_t index_span = align_bytes(index_bytes, alignof(T));
+    const uint64_t native_bytes = index_span + error_bytes;
     const uint64_t quant_bytes = uint64_t(num_quant_outliers) * sizeof(uint32_t);
-    const uint64_t pwe_index_offset = BlobSize + align(wzp_bytes);
-    const uint64_t fixed_bytes = pwe_index_offset + 2 * align(quant_bytes);
+    const uint64_t pwe_index_offset = BlobSize + align_bytes(wzp_bytes);
+    const uint64_t fixed_bytes = pwe_index_offset + 2 * quant_bytes;
     if (fixed_bytes > cap) fail("archive capacity too small");
 
     // Packed repairs must save at least one aligned word and fit the remaining space.
     size_t packed_bytes = 0;
-    if (num_pwe > 1) {
+    if (native_bytes > pw::min_packed_bytes<T>) {
         const uint64_t available = (cap - fixed_bytes) & ~uint64_t(7);
         const size_t budget = std::min<uint64_t>({native_bytes - 8, available, UINT32_MAX});
         packed_bytes = pack_repairs(b.pidx, b.errors, num_pwe, out + pwe_index_offset, budget);
@@ -219,10 +216,10 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     const bool packed = packed_bytes != 0;
     const uint64_t pwe_bytes = packed ? packed_bytes : error_bytes;
     if (pwe_bytes > UINT32_MAX) fail("PWE section exceeds 32-bit archive size");
-    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : align(index_bytes));
-    const uint64_t quant_index_offset = pwe_data_offset + align(pwe_bytes);
-    const uint64_t quant_value_offset = quant_index_offset + align(quant_bytes);
-    const uint64_t archive_bytes = quant_value_offset + align(quant_bytes);
+    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : index_span);
+    const uint64_t quant_index_offset = align_bytes(pwe_data_offset + pwe_bytes);
+    const uint64_t quant_value_offset = quant_index_offset + quant_bytes;
+    const uint64_t archive_bytes = quant_value_offset + quant_bytes;
     if (archive_bytes > cap) fail("archive capacity too small");
 
     out[0] = WaltzBlobHeader::pack_flags(dyadic, sizeof(T), packed ? PweEncoding::Packed : PweEncoding::Native);
@@ -248,8 +245,6 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
         wr32(out + quant_index_offset + size_t(i) * 4, b.qidx[i]);
         wr32(out + quant_value_offset + size_t(i) * 4, b.qval[i]);
     }
-    std::fill(out + quant_index_offset + quant_bytes, out + quant_value_offset, uint8_t(0));
-    std::fill(out + quant_value_offset + quant_bytes, out + archive_bytes, uint8_t(0));
     return archive_bytes;
 }
 
@@ -311,16 +306,17 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     if (wzp_bytes > UINT32_MAX || num_pwe > n || num_quant_outliers > n) fail("invalid section counts");
     const uint64_t index_bytes = uint64_t(num_pwe) * sizeof(uint32_t);
     const uint64_t error_bytes = uint64_t(num_pwe) * sizeof(T);
-    const uint64_t native_bytes = align(index_bytes) + align(error_bytes);
+    const uint64_t index_span = align_bytes(index_bytes, alignof(T));
+    const uint64_t native_bytes = index_span + error_bytes;
     const uint64_t quant_bytes = uint64_t(num_quant_outliers) * sizeof(uint32_t);
-    const uint64_t pwe_index_offset = BlobSize + align(wzp_bytes);
-    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : align(index_bytes));
-    const uint64_t quant_index_offset = pwe_data_offset + align(pwe_bytes);
-    const uint64_t quant_value_offset = quant_index_offset + align(quant_bytes);
-    const uint64_t archive_bytes = quant_value_offset + align(quant_bytes);
+    const uint64_t pwe_index_offset = BlobSize + align_bytes(wzp_bytes);
+    const uint64_t pwe_data_offset = pwe_index_offset + (packed ? 0 : index_span);
+    const uint64_t quant_index_offset = align_bytes(pwe_data_offset + pwe_bytes);
+    const uint64_t quant_value_offset = quant_index_offset + quant_bytes;
+    const uint64_t archive_bytes = quant_value_offset + quant_bytes;
     if (archive_bytes != size) fail("truncated archive or trailing data");
     if (!packed && pwe_bytes != error_bytes) fail("invalid native correction section");
-    if (packed && align(pwe_bytes) >= native_bytes) fail("invalid packed correction section");
+    if (packed && align_bytes(pwe_bytes) >= native_bytes) fail("invalid packed correction section");
     Buffers<T> b = buffers<T>(c, bz);
     wzp_decode(in + BlobSize, wzp_bytes, n, b.mag, b.sign);
     dequantize_morton(b, c, bz, q);

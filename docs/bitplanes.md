@@ -59,6 +59,11 @@ reach the raw length or the reserved length code uses raw storage.
 
 ## Pointwise repairs
 
+Native repairs form one eight-byte-aligned section. The 32-bit indices
+are followed by the original residuals. FP32 needs no padding. For FP64,
+an odd index count requires four zero bytes before the first residual.
+The header counts only the residual bytes in native mode.
+
 Packed repairs start with one little-endian 32-bit offset per group of
 up to 128 repairs. Offsets are relative to the beginning of the repair
 section. Each group starts on a four-byte boundary and contains
@@ -77,10 +82,17 @@ Group padding is zero. There is no residual quantization step.
 
 ## Reader contract
 
-The outer archive aligns each section to eight bytes. Following the
-lossless stream are native repair indices (absent for packed repairs),
-repair data, quantization outlier indices and their values. The shape
-and sample type must be supplied by the caller. The CLI checks the
+The outer archive aligns each section to eight bytes. The lossless
+stream is followed by the repair section and the quantization outlier
+section. The latter contains two contiguous arrays of 32-bit words,
+indices first and values second, with no padding between them.
+
+The header tag remains `0x98`. Earlier writers padded each array to eight
+bytes. A file with that extra padding (an odd native FP32 repair count or
+an odd outlier count) needs its matching reader. Readers check the total
+archive size before decoding.
+
+The caller supplies the shape and sample type. The CLI checks the
 directory, descriptors, literal extents, sign counts and repair/outlier
 bounds before device decode. See [Archive.hpp](../common/format/Archive.hpp)
 and [Bitplanes.hpp](../common/format/Bitplanes.hpp).

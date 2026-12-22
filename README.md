@@ -48,6 +48,14 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
 | [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |
 
+Both GPU implementations use the same source layout.
+
+| Stage | CUDA | HIP | Shared implementation |
+| --- | --- | --- | --- |
+| Compression and decompression | [codec.cu](platform/cuda/src/codec.cu) | [codec.hip](platform/hip/src/codec.hip) | [codec.cuh](common/gpu/codec.cuh) runs the pipeline. The platform files schedule WZP encoding and verification on separate streams. |
+| CDF 9/7 | [transform.cu](platform/cuda/src/transform.cu) | [transform.hip](platform/hip/src/transform.hip) | The DWT [quantizes](common/gpu/quantize.cuh) each finished subband. The verification IDWT [checks the error](common/gpu/pwe.cuh) as it produces each sample. |
+| Lossless coding | [lossless.cu](platform/cuda/src/lossless.cu) | [lossless.hip](platform/hip/src/lossless.hip) | WZP decodes [bitplanes](common/gpu/bitplanes.cuh), restores signs, reverses [Morton ordering](common/gpu/wzp_layout.cuh) and dequantizes in one kernel. |
+
 Every backend installs the same public headers from `include/`. Link the
 libraries for the backends you use. Applications need no include path into
 `common/` or `platform/`. Include the matching GPU runtime header explicitly

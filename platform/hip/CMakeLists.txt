@@ -33,7 +33,7 @@ if(CMAKE_HIP_COMPILER_ID STREQUAL "Clang")
   endif()
 endif()
 
-add_library(waltz_hip SHARED src/waltz.hip src/lossless/wzp.hip)
+add_library(waltz_hip SHARED src/codec.hip src/transform.hip src/lossless.hip)
 waltz_public_api(waltz_hip)
 add_library(Waltz::hip ALIAS waltz_hip)
 target_include_directories(waltz_hip PRIVATE include "${WALTZ_ROOT}/common/gpu")

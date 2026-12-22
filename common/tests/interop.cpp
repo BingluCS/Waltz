@@ -116,7 +116,7 @@ bool same_bits(const T* cpu, const T* gpu, size_t n, const char* label, const Ho
         const size_t at = (WALTZ::BlobSize + size_t(h.mag_comp_bytes) + 7) & ~size_t(7);
         if(h.pwe_encoding()==WALTZ::PweEncoding::Packed) {
             std::vector<uint32_t> indices(h.n_pwe);std::vector<T> values(h.n_pwe);
-            waltz_cpu_detail::unpack_repairs(wire->data+at,h.pwe_bytes,h.n_pwe,unsigned(n),indices.data(),values.data());
+            WALTZ::unpack_pwe(wire->data+at,h.pwe_bytes,h.n_pwe,unsigned(n),indices.data(),values.data());
             for(auto idx:indices)repaired[idx]=1;
         } else for (uint32_t j = 0; j < h.n_pwe; ++j) {
             uint32_t index = 0;

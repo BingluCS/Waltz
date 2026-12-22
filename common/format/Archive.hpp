@@ -11,8 +11,8 @@ namespace WALTZ {
 // A validation-only pass supplies null destinations. No array is allocated
 // based on counts from the file.
 template <class T>
-void unpack_repairs(const uint8_t *src, size_t bytes, unsigned num_pwe, unsigned volume,
-                    uint32_t *idx, T *val) {
+void unpack_pwe(const uint8_t *src, size_t bytes, unsigned num_pwe, unsigned volume,
+                uint32_t *idx, T *val) {
     const unsigned ng = packed_pwe::groups(num_pwe);
     size_t offset = size_t(ng) * 4;
     auto require = [](bool condition) {
@@ -64,36 +64,21 @@ void validate_archive(const void *data, size_t bytes, uint32_t nx, uint32_t ny, 
     WaltzBlobHeader h;
     std::memcpy(&h, in, sizeof(h));
     check(h.valid_flags(h.flags) && h.element_bytes() == sizeof(T) && h.q > 0 && T(h.q) > 0 &&
-          std::isfinite(T(h.q)) && h.n_pwe <= n && h.n_qo <= n && h.mag_comp_bytes <= UINT32_MAX);
-    size_t pos = BlobSize;
-    auto take = [&](uint64_t length) {
-        const uint64_t aligned = align_bytes(length);
-        check(aligned >= length && aligned <= bytes - pos);
-        const auto *start = in + pos;
-        pos += aligned;
-        return start;
-    };
-    const auto *magnitudes = take(h.mag_comp_bytes);
-    check(planes::valid(magnitudes, h.mag_comp_bytes, n));
+          std::isfinite(T(h.q)) && h.n_pwe <= n && h.n_qo <= n);
+    const uint8_t *wzp_data, *pwe_index, *pwe_error, *quant_index, *quant_value;
+    decompress_scatter(in, bytes, h, wzp_data, pwe_index, pwe_error, quant_index, quant_value);
+    check(planes::valid(wzp_data, h.mag_comp_bytes, n));
     auto indices = [&](const uint8_t *p, uint32_t count) {
         for (uint32_t i = 0; i < count; i++, p += 4) check(planes::read<uint32_t>(p) < n);
     };
-    const uint64_t native_bytes = uint64_t(h.n_pwe) * (sizeof(uint32_t) + sizeof(T));
-    if (h.pwe_encoding() == PweEncoding::Packed) {
-        check(align_bytes(h.pwe_bytes) < align_bytes(native_bytes));
-        unpack_repairs<T>(take(h.pwe_bytes), h.pwe_bytes, h.n_pwe, n, nullptr, nullptr);
-    } else {
-        check(h.pwe_bytes == uint64_t(h.n_pwe) * sizeof(T));
-        indices(take(native_bytes), h.n_pwe);
-    }
-    const uint64_t quant_bytes = uint64_t(h.n_qo) * sizeof(uint32_t);
-    const auto *quant = take(2 * quant_bytes);
-    indices(quant, h.n_qo);
-    const auto *values = quant + quant_bytes;
+    if (h.pwe_encoding() == PweEncoding::Packed)
+        unpack_pwe<T>(pwe_error, h.pwe_bytes, h.n_pwe, n, nullptr, nullptr);
+    else
+        indices(pwe_index, h.n_pwe);
+    indices(quant_index, h.n_qo);
     for (uint32_t i = 0; i < h.n_qo; i++) {
-        auto v = planes::read<uint32_t>(values + size_t(i) * 4);
+        const uint32_t v = planes::read<uint32_t>(quant_value + size_t(i) * 4);
         check(v > 65535 && v <= INT32_MAX);
     }
-    check(pos == bytes);
 }
 }

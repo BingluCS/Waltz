@@ -1,8 +1,11 @@
 # Waltz CUDA
 
-The CUDA implementation keeps warp lifting and sparse synthesis in
-`include/transformers/`, the codec in `src/`, and the independent lifting
-reference test in `tests/`. It uses the shared [C and C++ API](../../include/waltz.h),
+Start in [codec.cu](src/codec.cu) for stream scheduling. CUDA runs
+[WZP encoding](src/lossless.cu) on the caller stream and the verification
+IDWT on a second stream. [transform.cu](src/transform.cu) schedules the
+CDF 9/7 levels using the warp lifting and sparse synthesis kernels in
+[`include/transformers/`](include/transformers/). The independent lifting
+reference test lives in `tests/`. CUDA uses the shared [C and C++ API](../../include/waltz.h),
 [device code](../../common/gpu/), [GPU regression and interchange tests](../../common/tests/)
 and [CLI](../../examples/waltz.cpp).
 

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <stdexcept>
 
 namespace WALTZ {
 
@@ -41,13 +42,36 @@ struct WaltzBlobHeader {
     WALTZ_BLOB_HD constexpr bool use_dyadic() const { return flags & 1U; }
     WALTZ_BLOB_HD constexpr PweEncoding pwe_encoding() const { return repair_of(flags); }
 };
-inline constexpr size_t BlobPweBytes = offsetof(WaltzBlobHeader, pwe_bytes);
-inline constexpr size_t BlobQuantum = offsetof(WaltzBlobHeader, q);
-inline constexpr size_t BlobWzpBytes = offsetof(WaltzBlobHeader, mag_comp_bytes);
-inline constexpr size_t BlobPweCount = offsetof(WaltzBlobHeader, n_pwe);
-inline constexpr size_t BlobQoutCount = offsetof(WaltzBlobHeader, n_qo);
-static_assert(sizeof(WaltzBlobHeader) == BlobSize && BlobPweBytes == 4 && BlobQuantum == 8 &&
-              BlobWzpBytes == 16 && BlobPweCount == 24 && BlobQoutCount == 28);
+static_assert(sizeof(WaltzBlobHeader) == BlobSize &&
+              offsetof(WaltzBlobHeader, pwe_bytes) == 4 && offsetof(WaltzBlobHeader, q) == 8 &&
+              offsetof(WaltzBlobHeader, mag_comp_bytes) == 16 && offsetof(WaltzBlobHeader, n_pwe) == 24 &&
+              offsetof(WaltzBlobHeader, n_qo) == 28);
 #undef WALTZ_BLOB_HD
+
+// Check the complete layout before forming pointers into host or device memory.
+inline void decompress_scatter(const void* input, size_t bytes, const WaltzBlobHeader& hdr,
+                               const uint8_t*& wzp_data, const uint8_t*& pwe_index, const uint8_t*& pwe_error,
+                               const uint8_t*& quant_index, const uint8_t*& quant_value) {
+    const bool packed = hdr.pwe_encoding() == PweEncoding::Packed;
+    const uint64_t index_span = align_bytes(uint64_t(hdr.n_pwe) * sizeof(uint32_t), hdr.element_bytes());
+    const uint64_t error_bytes = uint64_t(hdr.n_pwe) * hdr.element_bytes();
+    const uint64_t native_bytes = index_span + error_bytes;
+    if (hdr.mag_comp_bytes > UINT32_MAX) throw std::runtime_error("invalid WZP size");
+    if (!packed && hdr.pwe_bytes != error_bytes) throw std::runtime_error("invalid native correction section");
+    if (packed && align_bytes(hdr.pwe_bytes) >= native_bytes)
+        throw std::runtime_error("invalid packed correction section");
+
+    const uint64_t pwe_offset = BlobSize + align_bytes(hdr.mag_comp_bytes);
+    const uint64_t quant_offset = pwe_offset + (packed ? align_bytes(hdr.pwe_bytes) : native_bytes);
+    const uint64_t quant_bytes = uint64_t(hdr.n_qo) * sizeof(uint32_t);
+    if (quant_offset + 2 * quant_bytes != bytes) throw std::runtime_error("truncated archive or trailing data");
+
+    const uint8_t* data = static_cast<const uint8_t*>(input);
+    wzp_data = data + BlobSize;
+    pwe_index = data + pwe_offset;
+    pwe_error = packed ? pwe_index : pwe_index + index_span;
+    quant_index = data + quant_offset;
+    quant_value = quant_index + quant_bytes;
+}
 
 } // namespace WALTZ

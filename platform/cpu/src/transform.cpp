@@ -1,4 +1,4 @@
-#include "transform.hpp"
+#include "codec.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,8 +8,63 @@
 #include <type_traits>
 
 #ifdef __AVX2__
-#include <immintrin.h>
+#include "blocked_transform.hpp"
 #endif
+
+namespace waltz_cpu_detail {
+
+template<class T>
+void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic) {
+#ifdef __AVX2__
+    // Reuse the repair buffer for low bands before PWE collection.
+    tile::run<T, false>(input, b.data, b.scratch, c, lx, lz, dyadic, tile::NoHook{}, nullptr, b.errors);
+#else
+    std::memcpy(b.data, input, c.num * sizeof(T));
+    waltz_cpu::transform<T, false>(b.data, b.scratch, c, lx, lz, dyadic);
+#endif
+}
+
+template<class T>
+T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe) {
+#ifdef __AVX2__
+    // Each inverse axis grows the infinity norm by less than 32. Reserve
+    // 31 bits for magnitude plus two bits for rounding and the final repair.
+    const T largest = std::numeric_limits<T>::max();
+    if (uintptr_t(out) % alignof(T) || !(q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz))))
+        return nullptr;
+    for (uint32_t i = 0; i < num_pwe; ++i)
+        if (!(std::fabs(errors[i]) <= largest / 2)) return nullptr;
+    return out;
+#else
+    return nullptr; // Scalar lifting transforms the coefficient array in place.
+#endif
+}
+
+template<class T>
+T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output) {
+#ifdef __AVX2__
+    // Plane synthesis with both passes uses scratch for the intermediate XY result.
+    if (!output) output = (!dyadic && lz && lx) ? b.data : b.scratch;
+    tile::run<T, true>(b.data, b.data, b.scratch, c, lx, lz, dyadic, tile::NoHook{}, output, bands);
+    return output;
+#else
+    waltz_cpu::transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
+    return b.data;
+#endif
+}
+
+template void dwt(const float*, Buffers<float>, const WaltzConfig&, int, int, bool);
+template float* direct_output(float*, float, int, int, const float*, uint32_t);
+template float* idwt(Buffers<float>, const WaltzConfig&, int, int, bool, float*, float*);
+template void dwt(const double*, Buffers<double>, const WaltzConfig&, int, int, bool);
+template double* direct_output(double*, double, int, int, const double*, uint32_t);
+template double* idwt(Buffers<double>, const WaltzConfig&, int, int, bool, double*, double*);
+
+} // namespace waltz_cpu_detail
+
+// Scalar builds use the axis-by-axis transform. SIMD builds keep it only
+// as a reference for the transform tests.
+#if !defined(__AVX2__) || defined(WALTZ_CPU_BUILD_TESTS)
 
 #if defined(__clang__)
 #define WALTZ_CPU_UNROLL _Pragma("clang loop unroll(full)")
@@ -406,3 +461,4 @@ template void transform<double, true, true>(double*, double*, const WaltzConfig&
 #endif
 
 } // namespace waltz_cpu
+#endif

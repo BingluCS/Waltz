@@ -59,10 +59,10 @@ template<class T> struct Emit {
     T* errors;
     unsigned capacity;
     unsigned* invalid;
-    __device__ void operator()(T value, size_t i) const {
+    __device__ __forceinline__ void operator()(T value, size_t i) const {
         check(value, original[i], i);
     }
-    __device__ void pair(T left, T right, size_t i) const {
+    __device__ __forceinline__ void pair(T left, T right, size_t i) const {
         if constexpr (std::is_same_v<T,float>) {
             if ((reinterpret_cast<uintptr_t>(original+i)&7u)==0) {
                 const float2 refs=*reinterpret_cast<const float2*>(original+i);
@@ -74,7 +74,7 @@ template<class T> struct Emit {
         check(left,original[i],i);
         check(right,original[i+1],i+1);
     }
-    __device__ void check(T value, T ref, size_t i) const {
+    __device__ __forceinline__ void check(T value, T ref, size_t i) const {
         const T err = value - ref;
         const T mag = fabs(err);
         if (mag < native_bound) return;
@@ -161,6 +161,14 @@ template<class T, class Workspace> WALTZ::gpu::Error write_pairs(
     auto e = run(nullptr);
     return e == WALTZ_GPU(Success) ? run(workspace.reserve(bytes)) : e;
 }
+// Decompression: apply the exact, original-precision PWE error.
+template <typename T>
+__global__ void apply(T* x, const uint32_t* oidx, const T* oerr, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        x[oidx[i]] -= oerr[i];
+}
+
 } // namespace WALTZ::native_repairs
 
 namespace WALTZ::packed_pwe {

@@ -4,7 +4,6 @@
 
 namespace waltz_cpu_detail {
 namespace pw = WALTZ::packed_pwe;
-using WALTZ::unpack_repairs;
 
 // Both streams start on byte boundaries, least significant bits first.
 template<class U>
@@ -31,8 +30,8 @@ uint8_t* pack_bits(uint8_t* dst, const U* values, unsigned count, unsigned width
 // Write once. If a group would exceed the budget, the caller replaces the
 // partial section with native indices and residuals.
 template<class T>
-size_t pack_repairs(const uint32_t* indices, const T* errors, unsigned total,
-                    uint8_t* dst, size_t budget) {
+size_t pack_pwe(const uint32_t* indices, const T* errors, unsigned total,
+                uint8_t* dst, size_t budget) {
     const unsigned groups = pw::groups(total);
     size_t offset = size_t(groups) * 4;
     if (offset > budget) return 0;

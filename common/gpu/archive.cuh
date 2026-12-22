@@ -3,7 +3,7 @@
 #include "format/Blob.hpp"
 #include "workspace.cuh"
 #include "wzp.hpp"
-#include "packed_pwe.cuh"
+#include "pwe.cuh"
 #include "format/Constant.hpp"
 #include <algorithm>
 #include "Statistics.hpp"
@@ -100,30 +100,22 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
 
 
 template <typename T>
-static size_t Waltz_gather(void* output, size_t capacity, uint32_t element_count, bool use_dyadic,
-                     uint32_t reorder_bz, uint8_t levels_xy, uint8_t levels_z,
-                     double quantity, size_t mag_bytes,
-                     uint32_t pwe_count, const uint32_t* pwe_index, const T* pwe_error,
-                     uint32_t qout_count, const uint32_t* quant_index,
-                     const int32_t* quant_value, gpu::Stream stream,
-                     float& pack_ms) {
-    WaltzBlobHeader hdr{};
-    hdr.reorder_bz = static_cast<uint8_t>(reorder_bz);
-    hdr.levels_xy = levels_xy;
-    hdr.levels_z = levels_z;
-    hdr.q = quantity;
-    hdr.mag_comp_bytes = static_cast<uint64_t>(mag_bytes);
-    hdr.n_pwe = pwe_count;
-    hdr.n_qo = qout_count;
+static void compress_gather(void* output, size_t capacity, uint32_t element_count,
+                            const WaltzBlobHeader& hdr, const uint32_t* pwe_index,
+                            const T* pwe_error, const uint32_t* quant_index,
+                            const int32_t* quant_value, gpu::Stream stream,
+                            float& pack_ms, size_t& archive_bytes) {
+    const uint32_t pwe_count = hdr.n_pwe;
+    const uint32_t qout_count = hdr.n_qo;
     static thread_local CompressionWorkspace sort_scratch, packed_scratch, quant_scratch;
     const size_t value_bytes = size_t(pwe_count) * sizeof(T);
     const size_t index_span = align_bytes(size_t(pwe_count) * sizeof(uint32_t), alignof(T));
     const size_t native_bytes = index_span + value_bytes;
     const size_t quant_bytes = size_t(qout_count) * sizeof(uint32_t);
-    const size_t fixed_bytes = sizeof(hdr) + align_bytes(mag_bytes) + 2 * quant_bytes;
+    const size_t fixed_bytes = sizeof(hdr) + align_bytes(hdr.mag_comp_bytes) + 2 * quant_bytes;
     if (fixed_bytes > capacity) throw std::runtime_error("GPU archive capacity too small");
     const bool preflight = native_bytes > capacity - fixed_bytes || value_bytes > UINT32_MAX;
-    const bool try_packing = native_bytes > packed_pwe::min_packed_bytes<T>;
+    const bool try_packing = native_bytes > 24;
     if (preflight && !try_packing) throw std::runtime_error("GPU archive capacity too small");
     const unsigned ng=packed_pwe::groups(pwe_count);
     unsigned packed_bytes=0;
@@ -168,7 +160,6 @@ static size_t Waltz_gather(void* output, size_t capacity, uint32_t element_count
         quant_index = reinterpret_cast<const unsigned*>(q);
         quant_value = reinterpret_cast<const int*>(q + quant_bytes);
     }
-    hdr.flags=WaltzBlobHeader::pack_flags(use_dyadic,sizeof(T),PweEncoding::Native);
     const ArchiveSources sources{slots,
         pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>};
     gather_sections<<<1+ng+(qout_count+255)/256,256,0,stream>>>(
@@ -178,41 +169,7 @@ static size_t Waltz_gather(void* output, size_t capacity, uint32_t element_count
     gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
     if (offsets && (!WALTZ_HIP || Waltz_report_enabled))
         gpu::check(WALTZ_GPU(EventElapsedTime)(&pack_ms, compression_overlap.begin, compression_overlap.done));
-    return fixed_bytes + (packed_bytes ? std::min(align_bytes(packed_bytes), native_bytes) : native_bytes);
-}
-
-struct BlobView {
-    const unsigned char* magnitude;
-    const unsigned char* pwe_index;
-    const unsigned char* pwe_error;
-    const unsigned char* quant_index;
-    const unsigned char* quant_value;
-    size_t bytes;
-};
-
-// Split the blob into device views, without allocating or copying payloads.
-static BlobView Waltz_scatter(const void* input, const WaltzBlobHeader& hdr) {
-    const auto* data = static_cast<const unsigned char*>(input);
-    const bool packed = hdr.pwe_encoding() == PweEncoding::Packed;
-    const size_t index_span = packed ? 0 : align_bytes(size_t(hdr.n_pwe) * sizeof(uint32_t), hdr.element_bytes());
-    const size_t quant_bytes = size_t(hdr.n_qo) * sizeof(uint32_t);
-
-    BlobView view{};
-    view.magnitude = data + sizeof(hdr);
-    view.pwe_index = view.magnitude + align_bytes(hdr.mag_comp_bytes);
-    view.pwe_error = view.pwe_index + index_span;
-    view.quant_index = view.pwe_index + align_bytes(index_span + hdr.pwe_bytes);
-    view.quant_value = view.quant_index + quant_bytes;
-    view.bytes = size_t(view.quant_value - data) + quant_bytes;
-    return view;
-}
-
-// Decompression: apply the exact, original-precision PWE error.
-template <typename T>
-__global__ void apply_pwe_outliers(T* x, const uint32_t* oidx, const T* oerr, uint32_t n) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-        x[oidx[i]] -= oerr[i];
+    archive_bytes = fixed_bytes + (packed_bytes ? std::min(align_bytes(packed_bytes), native_bytes) : native_bytes);
 }
 
 // decompression: patch the q-outliers (mags clamped to 65535 in the u16 stream) with the

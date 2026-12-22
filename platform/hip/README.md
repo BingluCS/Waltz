@@ -7,8 +7,11 @@ depth and plane lifting when the grid and alignment permit. Compression
 writes the group payload directly into the final archive. The standard
 32-byte constant record is unchanged.
 
-HIP-specific lifting and wave primitives live in `include/`, and the HIP
-codec is in `src/`. The [GPU regression tests](../../common/tests/),
+Start in [codec.hip](src/codec.hip) for stream scheduling. HIP runs
+the verification IDWT on the caller stream and [WZP encoding](src/lossless.hip)
+on a second stream. [transform.hip](src/transform.hip) schedules the CDF 9/7
+levels using the lifting and wave primitives in [`include/`](include/).
+The [GPU regression tests](../../common/tests/),
 [shared GPU kernels](../../common/gpu/),
 [CLI](../../examples/waltz.cpp) and [CPU codec](../cpu/) are built from this same
 checkout. The [top-level build](../../README.md#hip-and-cpu) also enables

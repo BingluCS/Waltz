@@ -1,5 +1,5 @@
 #pragma once
-#include "quant_params.cuh"
+#include "transform.cuh"
 #include "warp97.cuh"
 
 namespace WALTZ::allhalo::plane_z {

@@ -1,6 +1,6 @@
 // Check fused inverse reorder/dequant against an independent CPU octree traversal.
 #include "fused_line.hpp"
-#include "quant_params.cuh"
+#include "wzp_layout.cuh"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

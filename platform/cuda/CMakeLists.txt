@@ -28,7 +28,7 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
-add_library(waltz_shared src/waltz.cu src/lossless/wzp.cu)
+add_library(waltz_shared src/codec.cu src/transform.cu src/lossless.cu)
 waltz_public_api(waltz_shared)
 add_library(Waltz::cuda ALIAS waltz_shared)
 
@@ -59,6 +59,7 @@ if(WALTZ_BUILD_TOOLS)
 endif()
 
 if(WALTZ_BUILD_TESTS)
+    target_compile_definitions(waltz_shared PRIVATE WALTZ_BUILD_TESTS=1)
     enable_testing()
     function(waltz_cuda_regression name target source)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)

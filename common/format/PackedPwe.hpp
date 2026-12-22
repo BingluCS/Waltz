@@ -15,8 +15,6 @@ namespace WALTZ::packed_pwe {
 #define PW_HD
 #endif
 constexpr unsigned block = 128;
-// One directory offset, one group header, a base and at least one sign bit.
-template<class T> constexpr uint64_t min_packed_bytes = align_bytes(4 + 8 + sizeof(T) + 1);
 
 PW_HD inline unsigned groups(unsigned n) { return n / block + (n % block != 0); }
 PW_HD inline unsigned bitbytes(unsigned n, unsigned w) { return (n * w + 7) / 8; }

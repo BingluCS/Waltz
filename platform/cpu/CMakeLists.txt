@@ -7,7 +7,8 @@ include("${WALTZ_ROOT}/cmake/WaltzCLI.cmake")
 option(WALTZ_CPU_BUILD_TESTS "Build portable CPU tests" ON)
 option(WALTZ_CPU_SANITIZE "Enable address/undefined sanitizers" OFF)
 option(WALTZ_CPU_BUILD_GPU_INTEROP "Build CPU/CUDA interoperability tests" OFF)
-add_library(waltz_cpu src/codec.cpp src/backend.cpp src/wzp_cpu.cpp src/repair_avx2.cpp)
+add_library(waltz_cpu src/codec.cpp src/transform.cpp src/quantize.cpp
+                      src/repair_avx2.cpp src/wzp_cpu.cpp)
 waltz_public_api(waltz_cpu)
 add_library(Waltz::cpu ALIAS waltz_cpu)
 option(WALTZ_CPU_OPENMP "Parallelize independent tiles and lossless groups" OFF)
@@ -58,7 +59,7 @@ if(isa STREQUAL "AVX2" OR isa STREQUAL "AVX512")
     target_compile_options(waltz_cpu PRIVATE -Wno-ignored-attributes)
   endif()
   if(isa STREQUAL "AVX512")
-    set_property(SOURCE src/backend.cpp src/quantize.cpp tests/bench_cpu.cpp APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE src/transform.cpp src/quantize.cpp tests/bench_cpu.cpp APPEND PROPERTY COMPILE_OPTIONS
       -mavx512f -mavx512bw -mavx512dq -mavx512vl -mprefer-vector-width=256)
   else()
     # Keep an inherited -march=native from enabling a wider backend.
@@ -72,12 +73,9 @@ else()
   message(FATAL_ERROR "WALTZ_CPU_ISA must be NATIVE, SCALAR, AVX2 or AVX512")
 endif()
 target_compile_options(waltz_cpu PRIVATE ${cpu_isa_flags})
-# Tests also exercise the standalone transform and quantization kernels.
-if(isa STREQUAL "SCALAR" OR WALTZ_CPU_BUILD_TESTS)
-  target_sources(waltz_cpu PRIVATE src/transform.cpp)
-endif()
+# Scalar builds only need the AVX2 brick decoder for its standalone test.
 if(NOT isa STREQUAL "SCALAR" OR WALTZ_CPU_BUILD_TESTS)
-  target_sources(waltz_cpu PRIVATE src/morton_decode_avx2.cpp src/quantize.cpp)
+  target_sources(waltz_cpu PRIVATE src/morton_decode_avx2.cpp)
 endif()
 message(STATUS "Waltz CPU ISA: ${isa}")
 

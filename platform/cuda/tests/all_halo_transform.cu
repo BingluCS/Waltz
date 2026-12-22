@@ -70,7 +70,7 @@ template<class T>void check(dim3 d){
  const double tol=sizeof(T)==4?2e-5:2e-13;
  if(max_coeff>tol*(1+scale))throw std::runtime_error("independent lifting coefficient mismatch");
  ck(cudaMemset(b,0xff,bytes));ck(cudaMemset(work,0xff,bytes));
- inverse(a,work,b,d,lx,lz,dyadic,Store<T>{b},0);ck(cudaDeviceSynchronize());
+ idwt<CoefficientLayout::Contiguous>(a,work,b,d,lx,lz,dyadic,Store<T>{b},0);ck(cudaDeviceSynchronize());
  ck(cudaMemcpy(back.data(),b,bytes,cudaMemcpyDeviceToHost));double worst=0;
  for(size_t i=0;i<count;++i){if(!std::isfinite(back[i]))throw std::runtime_error("nonfinite inverse");worst=std::max(worst,std::abs(double(back[i])-double(input[i])));}
  if(worst>(sizeof(T)==4?3e-5:3e-13))throw std::runtime_error("unquantized roundtrip mismatch");

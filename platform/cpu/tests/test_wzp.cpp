@@ -1,4 +1,4 @@
-#include "wzp_cpu.hpp"
+#include "codec.hpp"
 #include "format/Bitplanes.hpp"
 
 #include <algorithm>

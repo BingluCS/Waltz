@@ -1,4 +1,3 @@
-#include "utils/wave.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -13,14 +12,13 @@
 #define WS 32
 #endif
 
-#include "wzp_layout.cuh"
+#include "lossless.cuh"
 #include "Statistics.hpp"
 
 namespace WALTZ::lossless {
 namespace {
 
 constexpr uint32_t ITEMS_PER_THREAD = (ELEMS_PER_CHUNK + TPB - 1u) / TPB;
-#include "bitplanes.cuh"
 
 __device__ unsigned long long chunk_counter;
 
@@ -214,11 +212,11 @@ void encode_kernel(const byte* __restrict__ input,
                     bytes = decode_mag_bytes(m, min(static_cast<uint32_t>(CS),
                         input_bytes - (first + lane) * CS)) + decode_sign_bytes(m);
                 }
-                const uint32_t mask = dcu_ballot32( bytes != 0);
+                const uint32_t mask = uint32_t(__ballot(bytes != 0));
                 uint32_t inclusive = bytes;
 #pragma unroll
                 for (uint32_t delta = 1; delta < GROUP_CHUNKS; delta <<= 1u) {
-                    const uint32_t prior = dcu_shfl_up( inclusive, delta);
+                    const uint32_t prior = __shfl_up(inclusive, delta, 32);
                     if (lane >= delta)
                         inclusive += prior;
                 }
@@ -360,7 +358,7 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                 // All predecessors of this chunk are complete.
                 bytes = decode_mag_bytes(m, CS) + decode_sign_bytes(m);
             }
-            for (int d = 16; d; d >>= 1) bytes += dcu_shfl_xor( bytes, d);
+            for (int d = 16; d; d >>= 1) bytes += __shfl_xor(bytes, d, 32);
 
             if (lane == 0) *shared_begin = bytes;
         }

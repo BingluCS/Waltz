@@ -1,5 +1,5 @@
 #include "pwe.cuh"
-#include "packed_pwe.hpp"
+#include "format/Archive.hpp"
 #include "gpu_test.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -26,12 +26,12 @@ template<class T> void test(unsigned n,unsigned pattern) {
         ref[ix[i]] -= v;
     }
     std::vector<uint8_t> expected(ng * (4 + pw::slot_bytes<T>));
-    const size_t length = waltz_cpu_detail::pack_pwe(ix.data(), residual.data(), n,
+    const size_t length = WALTZ::pack_pwe(ix.data(), residual.data(), n,
                                                     expected.data(), expected.size());
     if (!length) throw std::runtime_error("PWE section too large");
     expected.resize(length);
     std::vector<uint8_t> wire(length);
-    if (waltz_cpu_detail::pack_pwe(ix.data(), residual.data(), n, wire.data(), length - 1))
+    if (WALTZ::pack_pwe(ix.data(), residual.data(), n, wire.data(), length - 1))
         throw std::runtime_error("PWE pack accepted insufficient space");
     std::vector<unsigned> indices(n);
     std::vector<T> errors(n);

@@ -5,6 +5,9 @@
 #define WALTZ_HIP 1
 #define WALTZ_GPU_API(name) Waltz_hip_##name
 #include <hip/hip_runtime.h>
+#ifndef WALTZ_DCU_TUNED
+#define WALTZ_DCU_TUNED 1
+#endif
 #define WALTZ_GPU(name) hip##name
 #else
 #define WALTZ_HIP 0

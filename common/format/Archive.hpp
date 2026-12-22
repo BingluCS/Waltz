@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include "Bitplanes.hpp"
 #include "Blob.hpp"
@@ -8,6 +9,69 @@
 #include "PackedPwe.hpp"
 
 namespace WALTZ {
+namespace packed_pwe {
+// Both streams start on byte boundaries, least significant bits first.
+template<class U>
+uint8_t* pack_bits(uint8_t* dst, const U* values, unsigned count, unsigned width) {
+    if (!width) return dst;
+    uint64_t word = 0;
+    unsigned used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t value = values[i];
+        word |= value << used;
+        used += width;
+        if (used >= 64) {
+            put(dst, word, 8);
+            dst += 8;
+            used -= 64;
+            word = used ? value >> (width - used) : 0;
+        }
+    }
+    const unsigned tail = (used + 7) / 8;
+    put(dst, word, tail);
+    return dst + tail;
+}
+} // namespace packed_pwe
+
+// Write once. If a group would exceed the budget, the caller replaces the
+// partial section with native indices and residuals.
+template<class T>
+size_t pack_pwe(const uint32_t* indices, const T* errors, unsigned total,
+                uint8_t* dst, size_t budget) {
+    const unsigned groups = packed_pwe::groups(total);
+    size_t offset = size_t(groups) * 4;
+    if (offset > budget) return 0;
+    for (unsigned g = 0; g < groups; ++g) {
+        const unsigned first = g * packed_pwe::block;
+        const unsigned n = std::min(packed_pwe::block, total - first);
+        unsigned gaps[packed_pwe::block], gap_bits = 0;
+        packed_pwe::Word<T> common = ~packed_pwe::Word<T>(0), any = 0, tokens[packed_pwe::block];
+        std::memcpy(tokens, errors + first, n * sizeof(T));
+        for (unsigned j = 0; j < n; ++j) {
+            common &= tokens[j];
+            any |= tokens[j];
+        }
+        for (unsigned j = 1; j < n; ++j) {
+            gaps[j - 1] = indices[first + j] - indices[first + j - 1] - 1;
+            gap_bits |= gaps[j - 1];
+        }
+        const packed_pwe::Desc d = packed_pwe::describe(
+            common & ~packed_pwe::signbit_v<T>, any & ~packed_pwe::signbit_v<T>, gap_bits);
+        const unsigned bytes = packed_pwe::record_size<T>(d, n);
+        if (bytes > budget - offset) return 0;
+        packed_pwe::put(dst + 4 * g, offset, 4);
+        uint8_t* record = dst + offset;
+        packed_pwe::header<T>(record, d, indices[first]);
+        uint8_t* data = record + 8 + sizeof(T);
+        data = packed_pwe::pack_bits(data, gaps, n - 1, d.gap_width);
+        for (unsigned j = 0; j < n; ++j) tokens[j] = packed_pwe::token(tokens[j], d);
+        data = packed_pwe::pack_bits(data, tokens, n, d.value_width);
+        std::fill(data, record + bytes, uint8_t(0));
+        offset += bytes;
+    }
+    return offset;
+}
+
 // A validation-only pass supplies null destinations. No array is allocated
 // based on counts from the file.
 template <class T>

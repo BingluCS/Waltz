@@ -1,4 +1,5 @@
-#include "transform.hpp"
+#include "codec.hpp"
+#include "format/Layout.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <vector>
 
 namespace {
+using namespace waltz_cpu_detail;
 template<class T> struct C {
     static constexpr T A=T(-1.586134342059924),B=T(-0.052980118572961);
     static constexpr T G=T(0.882911075530934),D=T(0.443506852043971);
@@ -157,79 +159,113 @@ template<class T> void equal(const std::vector<T>& a,const std::vector<T>& b,con
 }
 
 template<class T> std::vector<T> samples(const WaltzConfig& s) {
-    std::vector<T> result(waltz_cpu::workspace_elements(s));std::uint32_t rng=727;
+    std::vector<T> result(s.num);std::uint32_t rng=727;
     for(auto& v:result) { rng=rng*1664525U+1013904223U;v=T(std::int32_t(rng))/T(1048576); }
     if(result.size()>7) { result[0]=T(0);result[1]=-T(0);result[2]=T(1);result[3]=T(-1); }
     return result;
 }
 
 template<class T> void test_type() {
-    const WaltzConfig shapes[]={{1,1,1},{2,2,2},{2,3,4},{3,2,1},{7,9,5},
-        {9,11,13},{15,17,19},{16,8,8},{8,16,9},
-        {17,5,33},{57,9,17},{65,17,19},{11,13,257},{64,64,64},{65,67,69}};
-    for(const WaltzConfig& s:shapes) {
-        const auto original=samples<T>(s);std::vector<T> scratch(original.size());
-        for(unsigned levels=0;levels<=5;++levels) {
-            auto scalar=original,simd=original;
-            waltz_cpu::transform<T, false, false>(scalar.data(), scratch.data(), s, levels, levels, true);
-            waltz_cpu::transform<T, false, true>(simd.data(), scratch.data(), s, levels, levels, true);
-            equal(scalar,simd,"scalar/SIMD forward",s,levels,levels);
-            waltz_cpu::transform<T, true, false>(scalar.data(), scratch.data(), s, levels, levels, true);
-            waltz_cpu::transform<T, true, true>(simd.data(), scratch.data(), s, levels, levels, true);
-            equal(scalar,simd,"scalar/SIMD inverse",s,levels,levels);
-            if(levels<=2 && s.dimx<=65 && s.dimy<=17) {
-                auto reference=original;WaltzConfig n=s;
-                for(unsigned l=0;l<levels;++l) { gpu_forward_level(reference,s,n);n={low(n.dimx),low(n.dimy),low(n.dimz)}; }
-                auto actual=original;
-                waltz_cpu::transform<T, false, false>(actual.data(), scratch.data(), s, levels, levels, true);
-                equal(actual,reference,"GPU tiled forward",s,levels,levels);
-                WaltzConfig sizes[5];n=s;
-                for(unsigned l=0;l<levels;++l) { sizes[l]=n;n={low(n.dimx),low(n.dimy),low(n.dimz)}; }
-                reference=original;
-                for(int l=int(levels)-1;l>=0;--l)gpu_inverse_level(reference,s,sizes[l],sizeof(T)==4?16:8);
-                actual=original;
-                waltz_cpu::transform<T, true, false>(actual.data(), scratch.data(), s, levels, levels, true);
-                equal(actual,reference,"GPU tiled inverse",s,levels,levels);
-            }
+    const WaltzConfig shapes[] = {
+        {1,1,1}, {2,2,2}, {2,3,4}, {3,2,1}, {7,9,5}, {9,11,13}, {15,17,19},
+        {16,8,8}, {8,16,9}, {17,5,33}, {57,9,17}, {65,17,19}, {11,13,257},
+        {64,64,64}, {65,67,69}, {137,139,141}, {113,71}, {513,65,7}
+    };
+    for (const WaltzConfig& s : shapes) {
+        const auto original = samples<T>(s);
+        std::vector<T> scratch(workspace_elements(s)), bands(s.num), actual(s.num);
+        const unsigned xy = WALTZ::wavelet_levels(std::min(s.dimx, s.dimy));
+        const unsigned z = WALTZ::wavelet_levels(s.dimz);
+        const bool dyadic = xy == z;
+
+        // Exercise the production transform at every valid pyramid depth.
+        // Without quantization, all bricks must be treated as potentially live.
+        Buffers<T> b{};
+        b.data = actual.data();
+        b.scratch = scratch.data();
+        b.errors = bands.data();
+        b.brick_depth = WALTZ::morton_depth(s, dyadic, z);
+        std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) *
+                                    ((s.dimz + b.brick_depth - 1) / b.brick_depth), 1);
+        b.active_bricks = active.data();
+        for (unsigned l = 0; l <= std::max(xy, z); ++l) {
+            const unsigned lx = std::min(xy, l), lz = std::min(z, l);
+            auto reference = original;
+            scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, dyadic);
+            dwt(original.data(), b, s, lx, lz, dyadic);
+            equal(reference, actual, "production forward", s, lx, lz);
+            scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, dyadic);
+            const T* inverse = idwt(b, s, lx, lz, dyadic, b.errors);
+            equal(reference, {inverse, inverse + s.num}, "production inverse", s, lx, lz);
         }
-        const unsigned schedules[][2]={{0,0},{0,3},{2,0},{1,2},{3,1},{5,5}};
-        for(const auto& schedule:schedules) {
-            const unsigned xy=schedule[0],z=schedule[1];auto scalar=original,simd=original;
-            waltz_cpu::transform<T, false, false>(scalar.data(), scratch.data(), s, xy, z, false);
-            waltz_cpu::transform<T, false, true>(simd.data(), scratch.data(), s, xy, z, false);
-            equal(scalar,simd,"scalar/SIMD plane forward",s,xy,z);
-            scalar=original;simd=original;
-            waltz_cpu::transform<T, true, false>(scalar.data(), scratch.data(), s, xy, z, false);
-            waltz_cpu::transform<T, true, true>(simd.data(), scratch.data(), s, xy, z, false);
-            equal(scalar,simd,"scalar/SIMD plane inverse",s,xy,z);
+
+        // Compare Plane synthesis of arbitrary coefficients, including pure Z or XY.
+        const unsigned schedules[][2] = {{0,0}, {0,3}, {2,0}, {1,2}, {3,1}, {5,5}, {xy,z}};
+        for (const auto& schedule : schedules) {
+            const unsigned lx = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
+            auto reference = original;
+            scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, false);
+            dwt(original.data(), b, s, lx, lz, false);
+            equal(reference, actual, "production plane forward", s, lx, lz);
+            reference = original;
+            std::copy(original.begin(), original.end(), b.data);
+            scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, false);
+            const T* inverse = idwt(b, s, lx, lz, false, b.errors);
+            equal(reference, {inverse, inverse + s.num}, "production plane inverse", s, lx, lz);
+        }
+
+        // Stress reflection even after axes collapse to one sample. These
+        // artificial depths are outside the codec's low-band storage contract.
+        if (s.dimx > 65 || s.dimy > 17) continue;
+        WaltzConfig sizes[6];
+        sizes[0] = s;
+        auto forward = original;
+        for (unsigned l = 0; l < 5; ++l) {
+            const WaltzConfig& n = sizes[l];
+            sizes[l+1] = {low(n.dimx), low(n.dimy), low(n.dimz)};
+            gpu_forward_level(forward, s, n);
+            auto reference = original;
+            scalar_transform<T, false>(reference.data(), b.scratch, s, l+1, l+1, true);
+            equal(reference, forward, "GPU tiled forward", s, l+1, l+1);
+            auto inverse = original;
+            for (int j = int(l); j >= 0; --j)
+                gpu_inverse_level(inverse, s, sizes[j], sizeof(T) == 4 ? 16 : 8);
+            reference = original;
+            scalar_transform<T, true>(reference.data(), b.scratch, s, l+1, l+1, true);
+            equal(reference, inverse, "GPU tiled inverse", s, l+1, l+1);
         }
     }
 }
 
 template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
-    const std::size_t n=waltz_cpu::workspace_elements(s),bytes=n*sizeof(T);
-    auto* data=static_cast<T*>(std::aligned_alloc(64,(bytes+63)&~std::size_t(63)));
-    auto* scratch=static_cast<T*>(std::aligned_alloc(64,(bytes+63)&~std::size_t(63)));
-    if(!data||!scratch)throw std::bad_alloc();
-    const auto original=samples<T>(s);
+    const size_t bytes = s.num * sizeof(T);
+    const auto original = samples<T>(s);
+    std::vector<T> data(s.num), scratch(workspace_elements(s)), bands(s.num);
+    std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) * s.dimz, 1);
+    Buffers<T> b{};
+    b.data = data.data();
+    b.scratch = scratch.data();
+    b.errors = bands.data();
+    b.active_bricks = active.data();
+    b.brick_depth = 1;
+    const T* result = b.data;
     constexpr unsigned repeats=5;
     for(bool inv:{false,true}) {
         double total=0;std::uint64_t hash=1469598103934665603ULL;
         for(unsigned run=0;run<=repeats;++run) {
-            std::memcpy(data,original.data(),bytes);
+            if (inv) std::memcpy(b.data, original.data(), bytes);
             const auto begin=std::chrono::steady_clock::now();
-            if (inv) waltz_cpu::transform<T, true, true>(data, scratch, s, xy, z, xy == z);
-            else waltz_cpu::transform<T, false, true>(data, scratch, s, xy, z, xy == z);
+            if (inv) result = idwt(b, s, xy, z, xy == z, b.errors);
+            else dwt(original.data(), b, s, xy, z, xy == z);
             const auto end=std::chrono::steady_clock::now();
             if(run)total+=std::chrono::duration<double>(end-begin).count();
         }
-        const auto* p=reinterpret_cast<const unsigned char*>(data);
+        const auto* p=reinterpret_cast<const unsigned char*>(result);
         for(std::size_t i=0;i<bytes;++i) { hash^=p[i];hash*=1099511628211ULL; }
         std::printf("RAW_BENCH f%zu %ux%ux%u %s ms=%.6f MiB_s=%.3f hash=%016llx\n",
                     sizeof(T)*8,s.dimx,s.dimy,s.dimz,inv?"inverse":"forward",total*1000/repeats,
                     double(bytes)*repeats/(1048576*total),static_cast<unsigned long long>(hash));
     }
-    std::free(data);std::free(scratch);
 }
 } // namespace
 

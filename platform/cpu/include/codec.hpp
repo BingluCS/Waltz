@@ -1,13 +1,19 @@
 #pragma once
+#include "Config.h"
 #include <algorithm>
-#include <cmath>
-#include <stdexcept>
 #include <cfenv>
-#if defined(__SSE__)
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#elif defined(__SSE__)
 #include <xmmintrin.h>
 #endif
-#include "types.h"
-#include "transform.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -21,6 +27,14 @@ constexpr int omp_get_thread_num() {
 #endif
 
 namespace waltz_cpu_detail {
+
+#ifdef __AVX2__
+#ifdef __AVX512F__
+template<class T> using SampleVector = std::conditional_t<sizeof(T) == 4, __m512, __m512d>;
+#else
+template<class T> using SampleVector = std::conditional_t<sizeof(T) == 4, __m256, __m256d>;
+#endif
+#endif
 
 // SIMD kernels reject incompatible settings without changing them.
 inline bool environment_ok() noexcept {
@@ -37,29 +51,9 @@ template <class T> struct Buffers {
     uint32_t *sign, *qidx, *qval, *pidx;
     uint8_t *seen;
     const uint16_t *rank;
+    uint32_t brick_depth;
+    uint8_t *active_bricks;  // One flag per Morton brick for the finest IDWT.
 };
-inline bool within_bound(double a, double b, double bound) {
-    // Compare the exact native difference to the double bound, independently
-    // of whether the host long double has 64, 80, or 128 bits. TwoDiff's tail
-    // matters only when the rounded high part equals the bound.
-    double high = a - b, magnitude = std::fabs(high);
-    if (!std::isfinite(high) || magnitude > bound) return false;
-    if (magnitude < bound) return true;
-    double bv = a - high, av = high + bv, br = bv - b, ar = a - av, low = ar + br;
-    return !((high > 0 && low > 0) || (high < 0 && low < 0));
-}
-
-// Scalar Morton traversal and incomplete SIMD vectors use identical rounding.
-template<class T>
-inline bool quantize_one(T& value, T q, T inv_q, int32_t& code) noexcept {
-    const T scaled = value * inv_q;
-    // Exclude NaN, infinity and LLONG_MIN before the signed conversion.
-    if (!(std::fabs(scaled) < T(0x1p63))) return false;
-    constexpr long long limit = INT32_MAX;
-    code = int32_t(std::clamp(std::llrint(scaled), -limit, limit));
-    value = T(code) * q;
-    return true;
-}
 
 template<class T>
 bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept;
@@ -86,9 +80,9 @@ template<class T> bool all_equal(const T *input, size_t n, T value);
 template<class T>
 void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic);
 template<class T>
-uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q, T inv_q);
+uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, T q, T inv_q);
 template<class T>
-void dequantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q);
+void dequantize_morton(Buffers<T> b, const WaltzConfig& c, T q);
 
 // A null destination keeps synthesis in the workspace. The caller always
 // consumes the pointer returned by idwt, including for in-place scalar lifting.
@@ -98,5 +92,32 @@ template<class T>
 T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output = nullptr);
 template<class T>
 uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double bound, Buffers<T> b);
+
+// Scratch covers the whole volume or the longest scalar lifting line.
+inline std::size_t workspace_elements(const WaltzConfig& cfg) {
+    if (!cfg.dimx || !cfg.dimy || !cfg.dimz)
+        throw std::invalid_argument("Waltz CPU: dimensions must be positive");
+    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    if (std::size_t(cfg.dimx) > maximum / cfg.dimy || std::size_t(cfg.dimx) * cfg.dimy > maximum / cfg.dimz)
+        throw std::overflow_error("Waltz CPU: transform shape overflow");
+    const std::size_t volume = std::size_t(cfg.dimx) * cfg.dimy * cfg.dimz;
+    const std::size_t longest = std::max({cfg.dimx, cfg.dimy, cfg.dimz});
+    if (longest > maximum / 32) throw std::overflow_error("Waltz CPU: line scratch overflow");
+    return std::max(volume, longest * 32);
+}
+
+// In-place split-band/octant layout, x fastest. Both directions use all-level lifting.
+// Compile transform.cpp with -ffp-contract=off -fno-fast-math. The caller must
+// use round-to-nearest and preserve subnormals for GPU bitwise compatibility.
+// Inverse endpoint expressions preserve the GPU arithmetic profile.
+template<class T, bool Inverse>
+void scalar_transform(T* data, T* scratch, const WaltzConfig& cfg, unsigned levels_xy, unsigned levels_z,
+               bool dyadic);
+
+// WZP uses one sign bit per nonzero magnitude. The input sign bitmap
+// contains ceil(n / 32) words, including a possible partial last word.
+size_t wzp_max_bytes(uint32_t n);
+size_t wzp_encode(const uint16_t* mag, const uint32_t* sign, uint32_t n, uint8_t* out, size_t capacity);
+void wzp_decode(const uint8_t* in, size_t bytes, uint32_t n, uint16_t* mag, uint32_t* sign);
 
 } // namespace waltz_cpu_detail

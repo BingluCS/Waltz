@@ -1,5 +1,5 @@
 #include "gpu_test.hpp"
-#include "transformers/halo3d.cuh"
+#include "transform.cuh"
 #include <cstdio>
 #include <cstring>
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "wzp.hpp"
+#include "lossless.cuh"
 #include "gpu_test.hpp"
 #include <cstring>
 #include <vector>

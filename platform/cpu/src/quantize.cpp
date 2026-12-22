@@ -5,10 +5,6 @@
 #include <cstring>
 #include <vector>
 
-#ifdef __AVX2__
-#include "blocked_transform.hpp"
-#endif
-
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #elif defined(__GNUC__)
@@ -22,10 +18,11 @@ template<class T>
 bool all_equal(const T *input, size_t n, T value) {
     size_t i = 0;
 #ifdef __AVX2__
-    using V = typename tile::Vec<T>::V;
-    constexpr size_t lanes = tile::Vec<T>::W;
+    using V = SampleVector<T>;
+    constexpr size_t lanes = sizeof(V) / sizeof(T);
     for (; i + lanes <= n; i += lanes) {
-        const V x = tile::Vec<T>::load(input + i);
+        V x;
+        std::memcpy(&x, input + i, sizeof(V));
 #ifdef __AVX512F__
         if constexpr (std::is_same_v<T, float>) {
             if (_mm512_cmp_ps_mask(x, _mm512_set1_ps(value), _CMP_NEQ_UQ)) return false;
@@ -49,14 +46,16 @@ double value_range(const T* input, size_t n) {
     T lo = input[0], hi = input[0];
     size_t i = 0;
 #ifdef __AVX2__
-    using V = typename tile::Vec<T>::V;
-    constexpr size_t lanes = tile::Vec<T>::W;
+    using V = SampleVector<T>;
+    constexpr size_t lanes = sizeof(V) / sizeof(T);
     if (n >= lanes) {
-        V low = tile::Vec<T>::load(input);
+        V low;
+        std::memcpy(&low, input, sizeof(V));
         V high = low;
         auto nan = low != low;
         for (i = lanes; i + lanes <= n; i += lanes) {
-            const V x = tile::Vec<T>::load(input + i);
+            V x;
+            std::memcpy(&x, input + i, sizeof(V));
             nan |= x != x; // A later minimum or maximum can hide a NaN.
             low = low < x ? low : x;
             high = high > x ? high : x;
@@ -81,6 +80,18 @@ double value_range(const T* input, size_t n) {
 }
 
 namespace {
+
+// Scalar Morton traversal and incomplete SIMD vectors use identical rounding.
+template<class T>
+inline bool quantize_one(T& value, T q, T inv_q, int32_t& code) noexcept {
+    const T scaled = value * inv_q;
+    // Exclude NaN, infinity and LLONG_MIN before the signed conversion.
+    if (!(std::fabs(scaled) < T(0x1p63))) return false;
+    constexpr long long limit = INT32_MAX;
+    code = int32_t(std::clamp(std::llrint(scaled), -limit, limit));
+    value = T(code) * q;
+    return true;
+}
 
 template <class T>
 bool scalar(T* data, std::uint32_t begin, std::uint32_t n, T q, T inv_q,
@@ -199,6 +210,147 @@ bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept {
 template bool quantize(float*, uint32_t, float, float, int32_t*) noexcept;
 template bool quantize(double*, uint32_t, double, double, int32_t*) noexcept;
 
+// Decode complete AVX2 lanes and finish clipped rows without overreading.
+#if defined(__AVX2__) || defined(WALTZ_CPU_BUILD_TESTS)
+namespace {
+
+bool valid(const std::uint16_t* rank, const std::uint16_t* mag,
+           const std::uint32_t* sign, std::size_t sign_base, const void* output,
+           std::size_t row_stride, std::size_t plane_stride,
+           std::uint32_t nx, std::uint32_t ny, std::uint32_t nz,
+           std::uint32_t width) {
+    if (rank == nullptr || mag == nullptr || sign == nullptr || output == nullptr ||
+        nx < width || nx > 16 || ny == 0 || ny > 16 || nz == 0 || nz > 32 || row_stride < nx)
+        return false;
+    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    if (row_stride > maximum / ny || plane_stride < row_stride * ny ||
+        plane_stride > maximum / nz || sign_base > maximum - std::size_t(nx) * ny * nz)
+        return false;
+    return true;
+}
+
+template<class T>
+void tail(const std::uint16_t* rank, const std::uint16_t* mag,
+          const std::uint32_t* sign, std::size_t sign_base, T* output,
+          std::uint32_t first, std::uint32_t nx, T q) {
+    for (std::uint32_t x = first; x != nx; ++x) {
+        const std::size_t index = sign_base + rank[x];
+        const T value = T(mag[rank[x]]) * q;
+        output[x] = ((sign[index >> 5u] >> (index & 31u)) & 1u) ? -value : value;
+    }
+}
+
+#ifdef __AVX2__
+void decode_f32(const std::uint16_t* rank, const std::uint16_t* mag,
+                const std::uint32_t* sign, std::size_t sign_base,
+                float* output, std::size_t row_stride, std::size_t plane_stride,
+                std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
+    const __m256 scale = _mm256_set1_ps(q);
+    const __m256i last = _mm256_set1_epi32(static_cast<int>(nx * ny * nz - 1u));
+    const __m256i safe_last = _mm256_sub_epi32(last, _mm256_set1_epi32(1));
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    const __m256i bit_base = _mm256_set1_epi32(static_cast<int>(sign_base & 31u));
+    const __m256i low5 = _mm256_set1_epi32(31);
+    const __m256i high16 = _mm256_set1_epi32(16);
+    const std::uint32_t* const signs = sign + (sign_base >> 5u);
+    for (std::uint32_t z = 0; z != nz; ++z) {
+        for (std::uint32_t y = 0; y != ny; ++y) {
+            const std::uint16_t* const row = rank + (z * ny + y) * nx;
+            float* const destination = output + std::size_t(z) * plane_stride + std::size_t(y) * row_stride;
+            std::uint32_t x = 0;
+            for (; x + 8u <= nx; x += 8u) {
+                const __m256i indices = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x)));
+                // AVX2 has no u16 gather. Clamp the final element to the
+                // preceding u16, load that safe pair, then select its high
+                // half. Every 32-bit load stays inside the exact mag span.
+                const __m256i safe = _mm256_min_epu32(indices, safe_last);
+                __m256i values = _mm256_i32gather_epi32(reinterpret_cast<const int*>(mag), safe, 2);
+                const __m256i shift = _mm256_and_si256(_mm256_cmpeq_epi32(indices, last), high16);
+                values = _mm256_and_si256(_mm256_srlv_epi32(values, shift), low16);
+                const __m256i positions = _mm256_add_epi32(indices, bit_base);
+                const __m256i words = _mm256_i32gather_epi32(reinterpret_cast<const int*>(signs),
+                                                            _mm256_srli_epi32(positions, 5), 4);
+                const __m256i bits = _mm256_srlv_epi32(words, _mm256_and_si256(positions, low5));
+                const __m256i negative = _mm256_slli_epi32(bits, 31);
+                const __m256 value = _mm256_mul_ps(_mm256_cvtepi32_ps(values), scale);
+                _mm256_storeu_ps(destination + x, _mm256_xor_ps(value, _mm256_castsi256_ps(negative)));
+            }
+            tail(row, mag, sign, sign_base, destination, x, nx, q);
+        }
+    }
+}
+
+void decode_f64(const std::uint16_t* rank, const std::uint16_t* mag,
+                const std::uint32_t* sign, std::size_t sign_base,
+                double* output, std::size_t row_stride, std::size_t plane_stride,
+                std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
+    const __m256d scale = _mm256_set1_pd(q);
+    const __m128i last = _mm_set1_epi32(static_cast<int>(nx * ny * nz - 1u));
+    const __m128i safe_last = _mm_sub_epi32(last, _mm_set1_epi32(1));
+    const __m128i low16 = _mm_set1_epi32(0xffff);
+    const __m128i bit_base = _mm_set1_epi32(static_cast<int>(sign_base & 31u));
+    const __m128i low5 = _mm_set1_epi32(31);
+    const __m128i high16 = _mm_set1_epi32(16);
+    const __m128i one = _mm_set1_epi32(1);
+    const std::uint32_t* const signs = sign + (sign_base >> 5u);
+    for (std::uint32_t z = 0; z != nz; ++z) {
+        for (std::uint32_t y = 0; y != ny; ++y) {
+            const std::uint16_t* const row = rank + (z * ny + y) * nx;
+            double* const destination = output + std::size_t(z) * plane_stride + std::size_t(y) * row_stride;
+            std::uint32_t x = 0;
+            for (; x + 4u <= nx; x += 4u) {
+                const __m128i indices = _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + x)));
+                const __m128i safe = _mm_min_epu32(indices, safe_last);
+                __m128i values = _mm_i32gather_epi32(reinterpret_cast<const int*>(mag), safe, 2);
+                const __m128i shift = _mm_and_si128(_mm_cmpeq_epi32(indices, last), high16);
+                values = _mm_and_si128(_mm_srlv_epi32(values, shift), low16);
+                const __m128i positions = _mm_add_epi32(indices, bit_base);
+                const __m128i words = _mm_i32gather_epi32(reinterpret_cast<const int*>(signs),
+                                                        _mm_srli_epi32(positions, 5), 4);
+                const __m128i bits = _mm_and_si128(_mm_srlv_epi32(words, _mm_and_si128(positions, low5)), one);
+                const __m256i negative = _mm256_slli_epi64(_mm256_cvtepi32_epi64(bits), 63);
+                const __m256d value = _mm256_mul_pd(_mm256_cvtepi32_pd(values), scale);
+                _mm256_storeu_pd(destination + x, _mm256_xor_pd(value, _mm256_castsi256_pd(negative)));
+            }
+            tail(row, mag, sign, sign_base, destination, x, nx, q);
+        }
+    }
+}
+#endif
+
+} // namespace
+
+bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
+                   const std::uint32_t* sign, std::size_t sign_base, float* output,
+                   std::size_t row_stride, std::size_t plane_stride,
+                   std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, float q) {
+    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 8))
+        return false;
+#ifdef __AVX2__
+    decode_f32(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
+    return true;
+#else
+    (void)q;
+    return false;
+#endif
+}
+
+bool morton_decode(const std::uint16_t* rank, const std::uint16_t* mag,
+                   const std::uint32_t* sign, std::size_t sign_base, double* output,
+                   std::size_t row_stride, std::size_t plane_stride,
+                   std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, double q) {
+    if (!valid(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, 4))
+        return false;
+#ifdef __AVX2__
+    decode_f64(rank, mag, sign, sign_base, output, row_stride, plane_stride, nx, ny, nz, q);
+    return true;
+#else
+    (void)q;
+    return false;
+#endif
+}
+#endif
+
 #ifdef __AVX2__
 using U = uint32_t;
 using H = uint16_t;
@@ -206,12 +358,12 @@ using H = uint16_t;
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
 template<class T>
-U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T inv_q) {
-    tile::activity.init(cfg, bz);
+U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
+    const U bz = b.brick_depth;
     const U n = U(cfg.num);
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     U bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
-    auto live = tile::activity.nz.data();
+    uint8_t *live = b.active_bricks;
 
     int bad = 0;
     auto codes = reinterpret_cast<int32_t *>(b.scratch);
@@ -328,14 +480,14 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, U bz, T q, T inv_q) {
 }
 
 template<class T>
-void dequantize_morton(Buffers<T> b, const WaltzConfig& cfg, U bz, T q) {
-    tile::activity.init(cfg, bz);
+void dequantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q) {
+    const U bz = b.brick_depth;
     const uint16_t *ranks = b.rank, *mag = b.mag;
     const uint32_t *sign = b.sign;
     T *output = b.data;
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     uint32_t bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
-    auto live = tile::activity.nz.data();
+    uint8_t *live = b.active_bricks;
 #pragma omp parallel for schedule(static)
     for (uint32_t k = 0; k < bricks; k++) {
         uint32_t x0 = k % bx * 16, y0 = k / bx % by * 16, z0 = k / (bx * by) * bz;
@@ -445,11 +597,11 @@ template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uin
 }
 
 template<class T>
-uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q, T inv_q) {
+uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, T q, T inv_q) {
     const uint32_t n = uint32_t(c.num);
     uint32_t num_quant_outliers = 0;
     std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
+    traverse(b.rank, c, b.brick_depth, [&](size_t at, size_t packed) {
         int32_t code;
         if (!quantize_one(b.data[at], q, inv_q, code))
             throw std::runtime_error("coefficient exceeds quantization range");
@@ -465,20 +617,20 @@ uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q, T
 }
 
 template<class T>
-void dequantize_morton(Buffers<T> b, const WaltzConfig& c, uint32_t bz, T q) {
-    traverse(b.rank, c, bz, [&](size_t at, size_t packed) {
+void dequantize_morton(Buffers<T> b, const WaltzConfig& c, T q) {
+    traverse(b.rank, c, b.brick_depth, [&](size_t at, size_t packed) {
         const T value = T(b.mag[packed]) * q;
         b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
     });
 }
 #endif
 
-template uint32_t quantize_morton(Buffers<float>, const WaltzConfig&, uint32_t, float, float);
-template void dequantize_morton(Buffers<float>, const WaltzConfig&, uint32_t, float);
+template uint32_t quantize_morton(Buffers<float>, const WaltzConfig&, float, float);
+template void dequantize_morton(Buffers<float>, const WaltzConfig&, float);
 template bool all_equal(const float*, size_t, float);
 template double value_range(const float*, size_t);
-template uint32_t quantize_morton(Buffers<double>, const WaltzConfig&, uint32_t, double, double);
-template void dequantize_morton(Buffers<double>, const WaltzConfig&, uint32_t, double);
+template uint32_t quantize_morton(Buffers<double>, const WaltzConfig&, double, double);
+template void dequantize_morton(Buffers<double>, const WaltzConfig&, double);
 template bool all_equal(const double*, size_t, double);
 template double value_range(const double*, size_t);
 

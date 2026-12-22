@@ -43,7 +43,7 @@ target_compile_options(
     PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>
             $<$<COMPILE_LANGUAGE:CUDA>:-O3>
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
-target_include_directories(waltz_shared PRIVATE include "${WALTZ_ROOT}/common/gpu")
+target_include_directories(waltz_shared PRIVATE "${WALTZ_ROOT}/common/gpu")
 target_link_libraries(
     waltz_shared
     PUBLIC CUDA::cudart
@@ -64,7 +64,7 @@ if(WALTZ_BUILD_TESTS)
     function(waltz_cuda_regression name target source)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)
         add_executable(${target} "${source}")
-        target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/gpu"
+        target_include_directories(${target} PRIVATE "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/gpu"
             "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/include")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)

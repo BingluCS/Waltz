@@ -6,15 +6,14 @@
 #include <cuda/atomic>
 #include <type_traits>
 
-#include "transformers/sparse_map.cuh"
+#include "transform.cuh"
 static constexpr int WS = 32;
 
-#include "wzp_layout.cuh"
+#include "lossless.cuh"
 #include "Statistics.hpp"
 
 namespace WALTZ::lossless {
 namespace {
-#include "bitplanes.cuh"
 
 __device__ unsigned int payload_size;  // Set by the final group, not an allocator.
 __device__ unsigned long long chunk_counter;

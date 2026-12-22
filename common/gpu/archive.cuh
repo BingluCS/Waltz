@@ -1,14 +1,98 @@
 #pragma once
 
 #include "format/Blob.hpp"
-#include "workspace.cuh"
-#include "wzp.hpp"
+#include "lossless.cuh"
 #include "pwe.cuh"
 #include "format/Constant.hpp"
 #include <algorithm>
 #include "Statistics.hpp"
 #include <cmath>
 #include <cstring>
+
+namespace WALTZ {
+
+// Reuse only temporary storage, never coefficients or results. Calls already
+// synchronize before returning; the next call overwrites all required contents.
+class CompressionWorkspace {
+    const unsigned timer_count;
+    char* data = nullptr;
+    size_t capacity = 0;
+    int device = -1;
+
+    void release() {
+        if (data == nullptr)
+            return;
+        int previous = 0;
+        if (WALTZ_GPU(GetDevice)(&previous) == WALTZ_GPU(Success)) {
+            (void)WALTZ_GPU(SetDevice)(device);
+            delete[] timers;
+            (void)WALTZ_GPU(Free)(data);
+            (void)WALTZ_GPU(SetDevice)(previous);
+        }
+        timers = nullptr;
+        data = nullptr;
+        capacity = 0;
+    }
+
+  public:
+    gpu::Timer* timers = nullptr;
+    // Dimensions of the rank or offset table stored at the start of this buffer.
+    dim3 dims{0, 0, 0};
+    uint32_t bz = 0;
+
+    explicit CompressionWorkspace(unsigned count = 0) : timer_count(count) {}
+    CompressionWorkspace(const CompressionWorkspace&) = delete;
+    CompressionWorkspace& operator=(const CompressionWorkspace&) = delete;
+    ~CompressionWorkspace() { release(); }
+
+    char* reserve(size_t bytes) {
+        int current = 0;
+        gpu::check(WALTZ_GPU(GetDevice)(&current));
+        if (device != current || capacity < bytes) {
+            release();
+            bz = 0;
+            device = current;
+            gpu::check(WALTZ_GPU(Malloc)(reinterpret_cast<void**>(&data), bytes));
+            capacity = bytes;
+        }
+        if (timer_count && !timers) timers = new gpu::Timer[timer_count];
+        return data;
+    }
+};
+
+static thread_local CompressionWorkspace compression_workspace(WALTZ_HIP ? 3 : 2);
+
+// The API joins this stream before returning. Reusing its handles does not
+// cache reconstruction or coefficients, and avoids per-call create/destroy.
+struct CompressionOverlap {
+    gpu::Stream stream=nullptr;
+    gpu::Event begin=nullptr, done=nullptr;
+    int device=-1;
+    void release() {
+        if(device<0) return;
+        int previous=0;
+        if(WALTZ_GPU(GetDevice)(&previous)==WALTZ_GPU(Success)) {
+            (void)WALTZ_GPU(SetDevice)(device);
+            if(begin) (void)WALTZ_GPU(EventDestroy)(begin);
+            if(done) (void)WALTZ_GPU(EventDestroy)(done);
+            if(stream) (void)WALTZ_GPU(StreamDestroy)(stream);
+            (void)WALTZ_GPU(SetDevice)(previous);
+        }
+        stream=nullptr;begin=nullptr;done=nullptr;device=-1;
+    }
+    ~CompressionOverlap(){release();}
+    void ensure() {
+        int current=-1;gpu::check(WALTZ_GPU(GetDevice)(&current));
+        if(current==device && stream && begin && done) return;
+        release();device=current;
+        gpu::check(WALTZ_GPU(StreamCreateWithFlags)(&stream,WALTZ_GPU(StreamNonBlocking)));
+        gpu::check(WALTZ_GPU(EventCreate)(&begin));
+        gpu::check(WALTZ_GPU(EventCreate)(&done));
+    }
+};
+static thread_local CompressionOverlap compression_overlap;
+
+} // namespace WALTZ
 
 namespace WALTZ::constant {
 
@@ -98,7 +182,6 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
     qvalues[j] = s.qvalues[j];
 }
 
-
 template <typename T>
 static void compress_gather(void* output, size_t capacity, uint32_t element_count,
                             const WaltzBlobHeader& hdr, const uint32_t* pwe_index,
@@ -185,6 +268,5 @@ apply_q_outliers(T* iq, const uint32_t* qidx, const int32_t* qval, uint32_t n, d
         *dst=(*dst<T(0)) ? -v : v;
     }
 }
-
 
 } // namespace WALTZ

@@ -1,5 +1,5 @@
 #include "fused_line.hpp"
-#include "wzp_cpu.hpp"
+#include "codec.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>

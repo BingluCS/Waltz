@@ -2,7 +2,7 @@
 
 The CPU library shares the [C99 and C++17 API](../../README.md#library-api) with CUDA and HIP.
 CPU builds work independently of the CUDA and HIP toolchains.
-[include/](include/) contains private CPU headers, [src/](src/) contains
+[codec.hpp](include/codec.hpp) declares the internal CPU interfaces, [src/](src/) contains
 the C++ source files, and [tests/](tests/) contains CPU tests. Only the
 [public headers](../../include/) are installed. The CLI uses
 [the shared driver](../../examples/waltz.cpp).
@@ -64,11 +64,10 @@ the same sequence of operations.
 
 | Source | Responsibility |
 | --- | --- |
-| [transform.cpp](src/transform.cpp) | CDF 9/7 `dwt` and `idwt`. Scalar builds use axis-by-axis lifting. AVX2 and AVX-512 builds use the tiled kernels in [blocked_transform.hpp](include/blocked_transform.hpp). |
-| [quantize.cpp](src/quantize.cpp) | Input range and constant checks, quantization with Morton ordering, and inverse ordering with dequantization. |
-| [morton_decode_avx2.cpp](src/morton_decode_avx2.cpp) | AVX2 routine for unpacking one Morton brick into signed, dequantized coefficients. |
-| [repair_avx2.cpp](src/repair_avx2.cpp) | Scalar and vector comparisons against the original data to collect pointwise error corrections. |
-| [wzp_cpu.cpp](src/wzp_cpu.cpp) | Lossless coding and decoding of coefficient magnitudes and signs. |
+| [codec.cpp](src/codec.cpp) | Public CPU calls, buffer reuse, archive assembly and parsing, and pointwise error checks and repairs. |
+| [transform.cpp](src/transform.cpp) | CDF 9/7 forward and inverse transforms, including scalar lifting, AVX2 and AVX-512 cache blocking, streaming, and sparse reconstruction. |
+| [quantize.cpp](src/quantize.cpp) | Range and constant checks, quantization, Morton ordering, and inverse ordering with dequantization. |
+| [lossless.cpp](src/lossless.cpp) | WZP lossless coding and decoding of coefficient magnitudes and signs. |
 
 The quantizer produces integer codes and writes back the coefficients for
 the verification IDWT in the same loop. Vector builds pack each row of bricks

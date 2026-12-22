@@ -9,8 +9,10 @@ writes the group payload directly into the final archive. The standard
 
 Start in [codec.hip](src/codec.hip) for stream scheduling. HIP runs
 the verification IDWT on the caller stream and [WZP encoding](src/lossless.hip)
-on a second stream. [transform.hip](src/transform.hip) schedules the CDF 9/7
-levels using the lifting and wave primitives in [`include/`](include/).
+on a second stream. [transform.hip](src/transform.hip) selects the wave64
+and streaming Z kernels. HIP and CUDA share the
+[lifting steps and halo kernels](../../common/gpu/transform.cuh) and
+[bitplane and Morton operations](../../common/gpu/lossless.cuh).
 The [GPU regression tests](../../common/tests/),
 [shared GPU kernels](../../common/gpu/),
 [CLI](../../examples/waltz.cpp) and [CPU codec](../cpu/) are built from this same

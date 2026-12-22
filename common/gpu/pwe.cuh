@@ -3,7 +3,6 @@
 #include "format/PackedPwe.hpp"
 #include <type_traits>
 #if WALTZ_HIP
-#include "utils/wave.hpp"
 #include <hipcub/hipcub.hpp>
 #else
 #include <cub/device/device_radix_sort.cuh>
@@ -18,8 +17,8 @@ constexpr unsigned lanes = WALTZ_DCU_TUNED ? 64 : 32;
 template<class T> __device__ inline T down(T x, unsigned d) { return __shfl_down(x,d,lanes); }
 __device__ inline unsigned up(unsigned x, unsigned d) { return __shfl_up(x,d,lanes); }
 __device__ inline unsigned shuffle(unsigned x, unsigned i) { return __shfl(x,i,lanes); }
-__device__ inline double sub(double a, double b) { return dcu_sub(a,b); }
-__device__ inline double add(double a, double b) { return dcu_add(a,b); }
+__device__ inline double sub(double a, double b) { return a - b; }
+__device__ inline double add(double a, double b) { return a + b; }
 #else
 constexpr unsigned lanes = 32;
 template<class T> __device__ inline T down(T x, unsigned d) { return __shfl_down_sync(~0u,x,d); }

@@ -381,6 +381,8 @@ void type_suite() {
     roundtrip<T>(9, 11, 17, 6, 0.00001);
     roundtrip<T>(17, 19, 23, 2, 1e-7);
     roundtrip<T>(64, 64, 64, 1, 1e-5); // Sparse nonzero quantization outlier list.
+    roundtrip<T>(1025, 17, 17, 7, 1e-4); // Sparse XYZ with a one-column tail.
+    roundtrip<T>(1, 1, 257, 2, 1e-3);    // Only Z has levels.
     tight_bound_fail_closed<T>();
     invalid_inputs<T>();
 }

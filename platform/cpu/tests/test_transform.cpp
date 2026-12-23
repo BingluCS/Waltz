@@ -225,11 +225,11 @@ template<class T> void test_type() {
         {1,1,1}, {2,2,2}, {2,3,4}, {3,2,1}, {7,9,5}, {9,11,13}, {15,17,19},
         {16,8,8}, {8,16,9}, {17,5,33}, {57,9,17}, {65,17,19}, {11,13,257},
         {64,64,64}, {65,67,69}, {137,139,141}, {7,7}, {113,71}, {113,71,1}, {513,65,7},
-        {1025,65}, {1025,33,9}
+        {1025,65}, {1025,33,9}, {1025,9,9}, {1,1,257}
     };
     for (const WaltzConfig& s : shapes) {
         const auto original = samples<T>(s);
-        std::vector<T> scratch(workspace_elements(s)), bands(s.num), actual(s.num);
+        std::vector<T> scratch(s.num), bands(s.num), actual(s.num);
         const unsigned xy = WALTZ::wavelet_levels(std::min(s.dimx, s.dimy));
         const unsigned z = WALTZ::wavelet_levels(s.dimz);
         const bool dyadic = xy == z;
@@ -243,7 +243,7 @@ template<class T> void test_type() {
             const unsigned lx = std::min(xy, l), lz = std::min(z, l);
             auto reference = original;
             reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, dyadic);
-            if (s.ndims == 2) dwt2d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lx);
             else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, dyadic);
             equal(reference, actual, "production forward", s, lx, lz);
             reference_transform<T, true>(reference.data(), scratch.data(), s, lx, lz, dyadic);
@@ -259,7 +259,7 @@ template<class T> void test_type() {
             const unsigned lx = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
             auto reference = original;
             reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, false);
-            if (s.ndims == 2) dwt2d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lx);
             else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, false);
             equal(reference, actual, "production plane forward", s, lx, lz);
             reference = original;
@@ -297,7 +297,7 @@ template<class T> void test_type() {
 template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
     const size_t bytes = s.num * sizeof(T);
     const auto original = samples<T>(s);
-    std::vector<T> data(s.num), scratch(workspace_elements(s)), bands(s.num);
+    std::vector<T> data(s.num), scratch(s.num), bands(s.num);
     std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) * s.dimz, 1);
     const T* result = data.data();
     constexpr unsigned repeats=5;
@@ -311,7 +311,7 @@ template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
                     ? idwt2d(data.data(), scratch.data(), bands.data(), active.data(), s, xy)
                     : idwt3d(data.data(), scratch.data(), bands.data(), active.data(), 1, s, xy, z, xy == z);
             else if (s.ndims == 2)
-                dwt2d(original.data(), data.data(), scratch.data(), bands.data(), s, xy);
+                dwt2d(original.data(), data.data(), bands.data(), s, xy);
             else
                 dwt3d(original.data(), data.data(), scratch.data(), bands.data(), s, xy, z, xy == z);
             const auto end=std::chrono::steady_clock::now();

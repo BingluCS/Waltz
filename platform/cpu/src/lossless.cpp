@@ -1,5 +1,4 @@
 #include "codec.hpp"
-#include "api.hpp"
 #include "format/Bitplanes.hpp"
 #include "format/Layout.hpp"
 #include <algorithm>
@@ -461,7 +460,7 @@ size_t encode(const H *x, const U *s, U n, B *out) {
     constexpr size_t stride = 131072 * 2 + 16384 + 64;
     U ng = (size_t(n) + 131071) / 131072;
     if (omp_get_max_threads() == 1 || ng < 2) return encode_groups(x, s, n, out);
-    B* work = static_cast<B*>(worker_memory(ng * (stride + sizeof(U))));
+    B* work = worker_scratch.get<B>(ng * (stride + sizeof(U)));
     U* sizes = reinterpret_cast<U*>(work + ng * stride);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)

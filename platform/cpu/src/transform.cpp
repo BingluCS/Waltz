@@ -33,17 +33,15 @@ inline int band(int p, int n) {
     return (p >> 1) + (p & 1 ? half(n) : 0);
 }
 
-template <bool inv> inline int load_index(int i, int n) {
-    int p = mirror(i, n);
-    return inv ? band(p, n) : p;
-}
-
-#ifdef __AVX2__
-// X is streamed in SIMD pairs. A worker processes up to 512 or 1024 columns.
 constexpr int cache_width = 512;
-
 template <class T> constexpr int lanes = sizeof(SimdVec<T>) / sizeof(T);
-template <class T> constexpr int strip_rows = 8 * (sizeof(SimdVec<T>) / 32);
+// Each row needs four neighbors on both sides, even for scalar loads.
+template <class T> constexpr int x_padding = std::max(8, 2 * lanes<T>);
+#ifdef __AVX512F__
+constexpr int strip_rows = 16;
+#else
+constexpr int strip_rows = 8;
+#endif
 
 template <class T> inline SimdVec<T> load_vector(const T* p) {
     SimdVec<T> v;
@@ -61,11 +59,13 @@ template <class T> inline SimdVec<T> fmadd(T a, SimdVec<T> x, SimdVec<T> y) {
         return _mm512_fmadd_ps(_mm512_set1_ps(a), x, y);
     else
         return _mm512_fmadd_pd(_mm512_set1_pd(a), x, y);
-#else
+#elif defined(__AVX2__)
     if constexpr (std::is_same_v<T, float>)
         return _mm256_fmadd_ps(_mm256_set1_ps(a), x, y);
     else
         return _mm256_fmadd_pd(_mm256_set1_pd(a), x, y);
+#else
+    return std::fma(a, x, y);
 #endif
 }
 
@@ -88,10 +88,10 @@ template <class T> inline void store_partial(T* p, SimdVec<T> v, int n) {
 
 // Forward/inverse streaming lifting. Only a single previous value of each
 // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
-template <class T, bool Inverse, int N, class Load, class Save>
-__attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
+template <class T, bool Inverse, bool FoldEndpoints = true, class Load, class Save>
+__attribute__((always_inline)) inline void lifting(int n, Load in, Save out) {
     using V = SimdVec<T>;
-    constexpr int P = N / 2 + 4;
+    const int P = n / 2 + 4;
     V e{}, o{}, f{}, r{};
     if constexpr (!Inverse) {
         e = in(0);
@@ -119,7 +119,8 @@ __attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
         }
     } else {
         o = in(3) * (-CDF97::scale<T>);
-        e = fmadd(-CDF97::delta<T>, fmadd(-CDF97::scale<T>, in(1), o), in(2) * CDF97::inv_scale<T>);
+        const V left = FoldEndpoints ? fmadd(-CDF97::scale<T>, in(1), o) : in(1) * (-CDF97::scale<T>) + o;
+        e = fmadd(-CDF97::delta<T>, left, in(2) * CDF97::inv_scale<T>);
         V x = in(5) * (-CDF97::scale<T>), h = fmadd(-CDF97::delta<T>, o + x, in(4) * CDF97::inv_scale<T>);
         f = fmadd(-CDF97::gamma<T>, e + h, o);
         e = h;
@@ -133,7 +134,7 @@ __attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
 #pragma GCC unroll 16
         for (int j = 4; j < P; j++) {
             V raw = in(2 * j + 1), on = raw * (-CDF97::scale<T>);
-            V sum = j == P - 1 ? fmadd(-CDF97::scale<T>, raw, o) : o + on;
+            V sum = FoldEndpoints && j == P - 1 ? fmadd(-CDF97::scale<T>, raw, o) : o + on;
             V en = fmadd(-CDF97::delta<T>, sum, in(2 * j) * CDF97::inv_scale<T>);
             V fn = fmadd(-CDF97::gamma<T>, e + en, o), rn = fmadd(-CDF97::beta<T>, f + fn, e);
             out(2 * j - 8, r, fmadd(-CDF97::alpha<T>, r + rn, f));
@@ -145,6 +146,7 @@ __attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
     }
 }
 
+#ifdef __AVX2__
 // Consecutive X cores can share interior pair calculations since X has
 // no contracted endpoint. Two discarded pairs remain on either side.
 #ifdef __AVX512F__
@@ -286,28 +288,52 @@ template <class T> static inline SimdVec<T> gather_edge(const T* p, const int* i
         return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx)), sizeof(T));
 #endif
 }
+#else
+// Scalar X reads adjacent pairs directly. Unlike Y/Z, its endpoints
+// round the scaling products before the sum.
+template <class T, bool Inverse, bool OnlyLow = false>
+inline void lifting_x(const T* p, T* q, int n, const T* hi = nullptr, T* detail = nullptr) {
+    if constexpr (Inverse) {
+        if (!hi && !OnlyLow) hi = p + n / 2 + 4;
+        lifting<T, true, false>(n, [&](int j) {
+            if (!(j & 1)) return p[j / 2];
+            return OnlyLow ? T(0) : hi[j / 2];
+        }, [&](int j, T even, T odd) {
+            q[j] = even;
+            q[j + 1] = odd;
+        });
+    } else {
+        if (!detail) detail = q + n / 2;
+        lifting<T, false>(n, [&](int j) { return p[j]; }, [&](int j, T low, T high) {
+            q[j / 2] = low;
+            detail[j / 2] = high;
+        });
+    }
+}
+#endif
 
 // Process one XY tile. Dyadic streams Y and X directly into the Z window.
 template <class T, bool FuseZ>
-void dwt_xy(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int level, int start_x, int start_y,
-               int start_z, int width, int height, int slices) {
+void dwt_xy_tile(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int level,
+                 int start_x, int start_y, int start_z, int width, int height, int slices) {
     using V = SimdVec<T>;
     constexpr int W = lanes<T>;
     const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
     const int nz = FuseZ ? level_size(full.dimz, level) : full.dimz;
     const size_t stride = full.dimx, plane = stride * full.dimy;
     const auto at = [=](int x, int y, int z) { return x + stride * y + plane * z; };
-    constexpr int Z = std::is_same_v<T, float> ? 8 : 4, strip = strip_rows<T>;
+    constexpr int Z = std::is_same_v<T, float> ? 8 : 4, strip = strip_rows;
     const int X = (width + 2 * W - 1) / (2 * W) * (2 * W);
     const int Y = (height + strip - 1) / strip * strip;
-    int pitch = X + 2 * W, area = X + 64 / sizeof(T);
+    const int pitch = X + x_padding<T>;
+    int area = X + 64 / sizeof(T);
 
     constexpr int depth = Z + 8;
     if constexpr (FuseZ) area = X * strip + 64 / sizeof(T);
     T* rows = buf + (FuseZ ? depth : slices) * area;
-    int ix[2 * cache_width + 2 * W];
-    for (int x = 0; x < X + 2 * W; x += W) {
-        if (start_x + x >= 4 && start_x + x - 4 + W <= nx) continue;
+    int ix[2 * cache_width + x_padding<T>];
+    for (int x = 0; x < pitch; x += W) {
+        if (W > 1 && start_x + x >= 4 && start_x + x - 4 + W <= nx) continue;
         for (int k = 0; k < W; k++)
             ix[x + k] = mirror(start_x + x - 4 + k, nx);
     }
@@ -318,20 +344,19 @@ void dwt_xy(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int l
         int z = FuseZ ? mirror(start_z + t - 4, nz) : start_z + t;
         auto base = src + plane * z;
         for (int h = y0; h < y0 + strip_height; h += strip) {
-            for (int x = 0; x < X + 2 * W; x += W) {
-                if (start_x + x >= 4 && start_x + x - 4 + W <= nx) {
-                    lifting_yz<T, false, strip>(
-                        [&](int j) { return load_vector(base + ys[h + j] + start_x + x - 4); },
-                        [&](int j, V a, V b) {
-                            store_vector(rows + j * pitch + x, a);
-                            store_vector(rows + (j + 1) * pitch + x, b);
-                        });
-                } else
-                    lifting_yz<T, false, strip>([&](int j) { return gather_edge(base + ys[h + j], ix + x); },
-                                                [&](int j, V a, V b) {
-                                                    store_vector(rows + j * pitch + x, a);
-                                                    store_vector(rows + (j + 1) * pitch + x, b);
-                                                });
+            for (int x = 0; x < pitch; x += W) {
+                auto save = [&](int j, V a, V b) {
+                    store_vector(rows + j * pitch + x, a);
+                    store_vector(rows + (j + 1) * pitch + x, b);
+                };
+#ifdef __AVX2__
+                if (start_x + x >= 4 && start_x + x - 4 + W <= nx)
+                    lifting<T, false>(strip, [&](int j) { return load_vector(base + ys[h + j] + start_x + x - 4); }, save);
+                else
+                    lifting<T, false>(strip, [&](int j) { return gather_edge(base + ys[h + j], ix + x); }, save);
+#else
+                lifting<T, false>(strip, [&](int j) { return base[ys[h + j] + ix[x]]; }, save);
+#endif
             }
             if constexpr (FuseZ) {
                 for (int j = 0; j < strip; ++j)
@@ -363,14 +388,15 @@ void dwt_xy(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int l
             auto low_dst = low && !side && !((start_y + y) & 1) ? low : dst;
             for (int x = 0; x < w; x += W) {
                 auto p = base + x;
-                lifting_yz<T, false, Z>([&](int j) { return load_vector(p + ((t + j) % depth) * area); },
-                                        [&](int j, V a, V b) {
-                                            int z = start_z + t + j;
-                                            if (z >= nz) return;
-                                            store_partial(low_dst + at(x0 + x, oy, z / 2), a, w - x);
-                                            if (z + 1 < nz)
-                                                store_partial(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
-                                        });
+                lifting<T, false>(Z,
+                    [&](int j) { return load_vector(p + ((t + j) % depth) * area); },
+                    [&](int j, V a, V b) {
+                        int z = start_z + t + j;
+                        if (z >= nz) return;
+                        store_partial(low_dst + at(x0 + x, oy, z / 2), a, w - x);
+                        if (z + 1 < nz)
+                            store_partial(dst + at(x0 + x, oy, z / 2 + half(nz)), b, w - x);
+                    });
             }
         }
     };
@@ -419,9 +445,9 @@ inline bool has_active_brick(const uint8_t* active, int brick_depth, const Waltz
 
 // Dyadic fuses the inverse Z step before X and Y.
 template <class T, bool FuseZ, bool Sparse>
-void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const T* low, T* buf,
-                const WaltzConfig& full, int level,
-                int start_x, int start_y, int start_z, int width, int height, int slices) {
+void idwt_xy_tile(const T* src, const uint8_t* active, int brick_depth, T* dst, const T* low, T* buf,
+                  const WaltzConfig& full, int level, int start_x, int start_y, int start_z,
+                  int width, int height, int slices) {
     using V = SimdVec<T>;
     constexpr int W = lanes<T>;
     const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
@@ -432,22 +458,25 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
     const int X = (width + 2 * W - 1) / (2 * W) * (2 * W);
     const int Y = (height + 7) / 8 * 8;
     const int L = FuseZ ? (slices + Z - 1) / Z * Z : slices;
-    int pitch = X + (FuseZ ? 2 * W : 8), area = pitch * (Y + 8) + 64 / sizeof(T);
-    int col[2 * cache_width + 2 * W];
+    const int pitch = X + (FuseZ ? x_padding<T> : 8);
+    int area = pitch * (Y + 8) + 64 / sizeof(T);
+    int col[2 * cache_width + x_padding<T>];
     for (int j = 0; j < pitch / 2; j++) {
-        col[j] = load_index<true>(start_x - 4 + 2 * j, nx);
-        col[j + pitch / 2] = load_index<true>(start_x - 3 + 2 * j, nx);
+        col[j] = band(mirror(start_x - 4 + 2 * j, nx), nx);
+        col[j + pitch / 2] = band(mirror(start_x - 3 + 2 * j, nx), nx);
     }
-    unsigned char regular[2 * cache_width + 2 * W] = {};
+#ifdef __AVX2__
+    unsigned char regular[2 * cache_width + x_padding<T>] = {};
     for (int j = 0; j + W <= pitch; j += W) {
         bool ok = true;
         for (int i = 1; i < W; i++)
             ok &= col[j + i] == col[j] + i;
         regular[j] = ok;
     }
+#endif
     size_t ys[136];
     for (int j = 0; j < Y + 8; j++)
-        ys[j] = stride * load_index<true>(start_y + j - 4, ny);
+        ys[j] = stride * band(mirror(start_y + j - 4, ny), ny);
     int xmin[2], xmax[2], ymin[2], ymax[2];
     if constexpr (Sparse) {
         for (int b = 0; b < 2; b++) {
@@ -474,7 +503,7 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                     zmin = nz;
                     zmax = 0;
                     for (int j = d; j < Z + 8; j += 2) {
-                        int z = load_index<true>(start_z + t - 4 + j, nz);
+                        const int z = band(mirror(start_z + t - 4 + j, nz), nz);
                         zmin = min(zmin, z);
                         zmax = std::max(zmax, z);
                     }
@@ -551,7 +580,7 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                 for (int t = 0; t < slices; t += Z) {
                     size_t off[Z + 8];
                     for (int j = 0; j < Z + 8; j++)
-                        off[j] = plane * load_index<true>(start_z + t + j - 4, nz);
+                        off[j] = plane * band(mirror(start_z + t + j - 4, nz), nz);
                     for (int y = std::max(1, first); y < first + 8; ++y) {
                         const T* p = src + ys[y];
                         for (int x = 0; x < pitch; x += W) {
@@ -565,8 +594,10 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                             }
                             auto load = [&](int j) {
                                 auto line = low && !(y & 1) && x < pitch / 2 && !(j & 1) ? low + ys[y] : p;
-                                if (regular[x]) return load_vector(line + off[j] + col[x]);
-                                return gather_edge(line + off[j], col + x);
+#ifdef __AVX2__
+                                if (!regular[x]) return gather_edge(line + off[j], col + x);
+#endif
+                                return load_vector(line + off[j] + col[x]);
                             };
                             T* q = buf + (y - first) * pitch + x;
                             if constexpr (Sparse) {
@@ -580,15 +611,16 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                                     continue;
                                 }
                                 if (qbits == 1) {
-                                    lifting_yz<T, true, Z>([&](int j) { return (j & 1) ? V{} : load(j); },
-                                                           [&](int j, V a, V b) {
-                                                               store_vector(q + j * area, a);
-                                                               store_vector(q + (j + 1) * area, b);
-                                                           });
+                                    lifting<T, true>(Z,
+                                        [&](int j) { return (j & 1) ? V{} : load(j); },
+                                        [&](int j, V a, V b) {
+                                            store_vector(q + j * area, a);
+                                            store_vector(q + (j + 1) * area, b);
+                                        });
                                     continue;
                                 }
                             }
-                            lifting_yz<T, true, Z>(load, [&](int j, V a, V b) {
+                            lifting<T, true>(Z, load, [&](int j, V a, V b) {
                                 store_vector(q + j * area, a);
                                 store_vector(q + (j + 1) * area, b);
                             });
@@ -631,7 +663,7 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
     if constexpr (!FuseZ)
         if (nz == 1) {
             // No preceding Z step. Keep one X frontier per active slice.
-            T* state = buf + 2 * X + 2 * W;
+            T* state = buf + 2 * X + x_padding<T>;
             T* rows = state + 4 * X + W;
             constexpr int t = 0;
             unsigned bands = 15;
@@ -648,12 +680,12 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                             memset(rows + (y - first) * X, 0, sizeof(T) * X);
                             continue;
                         }
-                        if (!(k & 2) && start >= 0 && start + X / 2 + W <= nx / 2) {
+                        if (!(k & 2) && start >= 0 && start + (X + x_padding<T>) / 2 <= nx / 2) {
                             lifting_x<T, true, true>(pl + start, rows + (y - first) * X, X);
                             continue;
                         }
                     }
-                    if (start >= 0 && start + X / 2 + W <= nx / 2)
+                    if (start >= 0 && start + (X + x_padding<T>) / 2 <= nx / 2)
                         lifting_x<T, true>(pl + start, rows + (y - first) * X, X, p + start + n0);
                     else {
                         int j = 0;
@@ -682,7 +714,7 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
         for (int t = 0; t < slices; t += Z) {
             size_t off[Z + 8];
             for (int j = 0; j < Z + 8; j++)
-                off[j] = plane * load_index<true>(start_z + t + j - 4, nz);
+                off[j] = plane * band(mirror(start_z + t + j - 4, nz), nz);
             for (int y = 1; y < Y + 8; y++) {
                 const T* p = src + ys[y];
                 for (int x = 0; x < pitch; x += W) {
@@ -696,8 +728,10 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                     }
                     auto load = [&](int j) {
                         auto line = low && !(y & 1) && x < pitch / 2 && !(j & 1) ? low + ys[y] : p;
-                        if (regular[x]) return load_vector(line + off[j] + col[x]);
-                        return gather_edge(line + off[j], col + x);
+#ifdef __AVX2__
+                        if (!regular[x]) return gather_edge(line + off[j], col + x);
+#endif
+                        return load_vector(line + off[j] + col[x]);
                     };
                     T* q = buf + t * area + y * pitch + x;
                     if constexpr (Sparse) {
@@ -711,15 +745,16 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                             continue;
                         }
                         if (qbits == 1) {
-                            lifting_yz<T, true, Z>([&](int j) { return (j & 1) ? V{} : load(j); },
-                                                   [&](int j, V a, V b) {
-                                                       store_vector(q + j * area, a);
-                                                       store_vector(q + (j + 1) * area, b);
-                                                   });
+                            lifting<T, true>(Z,
+                                [&](int j) { return (j & 1) ? V{} : load(j); },
+                                [&](int j, V a, V b) {
+                                    store_vector(q + j * area, a);
+                                    store_vector(q + (j + 1) * area, b);
+                                });
                             continue;
                         }
                     }
-                    lifting_yz<T, true, Z>(load, [&](int j, V a, V b) {
+                    lifting<T, true>(Z, load, [&](int j, V a, V b) {
                         store_vector(q + j * area, a);
                         store_vector(q + (j + 1) * area, b);
                     });
@@ -761,12 +796,12 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
                         memset(rows + y * X, 0, sizeof(T) * X);
                         continue;
                     }
-                    if (!(k & 2) && start >= 0 && start + X / 2 + W <= nx / 2) {
+                    if (!(k & 2) && start >= 0 && start + (X + x_padding<T>) / 2 <= nx / 2) {
                         lifting_x<T, true, true>(pl + start, rows + y * X, X);
                         continue;
                     }
                 }
-                if (start >= 0 && start + X / 2 + W <= nx / 2)
+                if (start >= 0 && start + (X + x_padding<T>) / 2 <= nx / 2)
                     lifting_x<T, true>(pl + start, rows + y * X, X, p + start + n0);
                 else {
                     int j = 0;
@@ -789,15 +824,16 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
         }
         for (int h = 0; h < height; h += 8)
             for (int x = 0; x < width; x += W) {
-                lifting_yz<T, true, 8>([&](int j) { return load_vector(rows + (h + j) * X + x); },
-                                       [&](int j, V a, V b) {
-                                           int y = start_y + h + j;
-                                           if (y >= ny) return;
-                                           store_partial(dst + at(start_x + x, y, start_z + t), a, width - x);
-                                           if (y + 1 < ny)
-                                               store_partial(dst + at(start_x + x, y + 1, start_z + t), b,
-                                                             width - x);
-                                       });
+                lifting<T, true>(8,
+                    [&](int j) { return load_vector(rows + (h + j) * X + x); },
+                    [&](int j, V a, V b) {
+                        int y = start_y + h + j;
+                        if (y >= ny) return;
+                        store_partial(dst + at(start_x + x, y, start_z + t), a, width - x);
+                        if (y + 1 < ny)
+                            store_partial(dst + at(start_x + x, y + 1, start_z + t), b,
+                                          width - x);
+                    });
             }
     }
 }
@@ -805,19 +841,21 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
 // Plane transform. Keep the nested low coefficients for a short run of X
 // in the worker's private cache, stream the detail bands once.
 template <class T, bool Inverse>
-void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int bx) {
+void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels) {
     using V = SimdVec<T>;
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8, W = lanes<T>;
     // Flatten independent XY columns so only the final vector needs a tail.
     const size_t plane = size_t(cfg.dimx) * cfg.dimy;
+    const int threads = omp_get_max_threads();
+    const int bx = min<size_t>(plane, threads == 1 ? 2 * cache_width : cache_width);
     const size_t chunks = (plane + bx - 1) / bx;
     int n[6] = {int(cfg.dimz)};
     for (int i = 0; i < levels; i++)
         n[i + 1] = half(n[i]);
-#pragma omp parallel
+#pragma omp parallel if (chunks > 1) num_threads(min(threads, int(chunks)))
     {
         const size_t cap = size_t(n[1]) * bx;
-        T* buf = static_cast<T*>(worker_memory(2 * cap * sizeof(T)));
+        T* buf = worker_scratch.get<T>(2 * cap);
 #pragma omp for schedule(static)
         for (size_t row = 0; row < chunks; ++row) {
             const size_t base = row * bx;
@@ -830,7 +868,8 @@ void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int b
                     const T* ip[Z + 8];
                     T* op[Z];
                     for (int j = 0; j < Z + 8; j++) {
-                        int z = load_index<Inverse>(u + j - 4, n[l]);
+                        int z = mirror(u + j - 4, n[l]);
+                        if constexpr (Inverse) z = band(z, n[l]);
                         ip[j] = k == 0 || (Inverse && z >= lo) ? src + base + z * plane : prior + size_t(z) * bx;
                     }
                     int len = min(Z, n[l] - u);
@@ -842,24 +881,26 @@ void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int b
                     int x = 0;
                     if (len == Z)
                         for (; x + W <= w; x += W)
-                            lifting_yz<T, Inverse, Z>([&](int j) { return load_vector(ip[j] + x); },
-                                                      [&](int j, V a, V b) {
-                                                          store_vector(op[j] + x, a);
-                                                          store_vector(op[j + 1] + x, b);
-                                                      });
+                            lifting<T, Inverse>(Z,
+                                [&](int j) { return load_vector(ip[j] + x); },
+                                [&](int j, V a, V b) {
+                                    store_vector(op[j] + x, a);
+                                    store_vector(op[j + 1] + x, b);
+                                });
                     for (; x + W <= w; x += W) {
                         V v[Z];
-                        lifting_yz<T, Inverse, Z>([&](int j) { return load_vector(ip[j] + x); },
-                                                  [&](int j, V a, V b) {
-                                                      v[j] = a;
-                                                      v[j + 1] = b;
-                                                  });
+                        lifting<T, Inverse>(Z,
+                            [&](int j) { return load_vector(ip[j] + x); },
+                            [&](int j, V a, V b) {
+                                v[j] = a;
+                                v[j + 1] = b;
+                            });
                         for (int j = 0; j < len; j++)
                             store_vector(op[j] + x, v[j]);
                     }
                     for (; x < w; x += W) {
                         V v[Z];
-                        lifting_yz<T, Inverse, Z>(
+                        lifting<T, Inverse>(Z,
                             [&](int j) {
                                 V a{};
                                 memcpy(&a, ip[j] + x, sizeof(T) * min(W, w - x));
@@ -879,212 +920,129 @@ void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int b
     }
 }
 
-#else
-// Scalar lifting updates a line in place. Read from its original values
-// until both the low and high coefficients have been written.
-template<class T, bool Inverse, int Tile, bool FoldEndpoints = true>
-void lifting_line(T* data, T* scratch, int n, size_t stride) {
-    constexpr int pairs = Tile / 2 + 4;
-    for (int i = 0; i < n; ++i) scratch[i] = data[i * stride];
-    for (int start = 0; start < n; start += Tile) {
-        T e[pairs], o[pairs];
-        for (int j = 0; j < pairs; ++j) {
-            const int p = start + 2 * j - 4;
-            e[j] = scratch[load_index<Inverse>(p, n)];
-            o[j] = scratch[load_index<Inverse>(p + 1, n)];
-        }
-        if constexpr (Inverse) {
-            const T first_odd = o[0], last_odd = o[pairs - 1];
-            for (int j = 0; j < pairs; ++j) {
-                e[j] *= CDF97::inv_scale<T>;
-                o[j] *= -CDF97::scale<T>;
+// Schedule a single pyramid level. Plane and 2D use independent XY slices.
+// Dyadic keeps adjacent Z tiles together so they share the rolling halo.
+template <class T>
+void dwt_xy(const T* input, T* data, T* low, const WaltzConfig& c, int level, bool dyadic) {
+    constexpr int bx = 2 * cache_width;
+    const int by = omp_get_max_threads() == 1 ? 64 : 32;
+    const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
+    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+    const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
+    const int sx = (nx + bx - 1) / bx;
+    const int sy = (ny + by - 1) / by;
+    const int sz = (nz + bz - 1) / bz;
+    const int tiles = sx * sy * sz;
+    const int tasks = dyadic ? min(omp_get_max_threads(), tiles) : tiles;
+
+    constexpr size_t rows = strip_rows * (bx + x_padding<T>);
+    const size_t scratch_size = rows + (dyadic ? (bx * strip_rows + 64 / sizeof(T)) * (bz + 8)
+                                              : bx + 64 / sizeof(T));
+#pragma omp parallel if (tasks > 1)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+#pragma omp for schedule(static)
+        for (int k = 0; k < tasks; ++k) {
+            if (!dyadic) {
+                const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy);
+                dwt_xy_tile<T, false>(input, data, low, buf, c, level, x, y, z,
+                                      min(bx, nx - x), min(by, ny - y), 1);
+                continue;
             }
-            for (int j = 1; j < pairs; ++j) {
-                // Only Y and Z fuse the endpoint scale into the following sum.
-                T sum;
-                if (FoldEndpoints && j == 1)
-                    sum = std::fma(first_odd, -CDF97::scale<T>, o[1]);
-                else if (FoldEndpoints && j == pairs - 1)
-                    sum = std::fma(last_odd, -CDF97::scale<T>, o[pairs - 2]);
+            int first = int(int64_t(k) * tiles / tasks);
+            const int end = int(int64_t(k + 1) * tiles / tasks);
+            while (first < end) {
+                const int col = first / sz, stop = min(end, (col + 1) * sz);
+                const int x = col % sx * bx, y = col / sx * by, z = first % sz * bz;
+                dwt_xy_tile<T, true>(input, data, low, buf, c, level, x, y, z,
+                                     min(bx, nx - x), min(by, ny - y), min((stop - first) * bz, nz - z));
+                first = stop;
+            }
+        }
+    }
+}
+
+template <class T>
+void idwt_xy(const T* data, T* dst, const T* low, const uint8_t* active, int brick_depth,
+             const WaltzConfig& c, int level, bool dyadic) {
+    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
+    const bool single = omp_get_max_threads() == 1;
+    const int bx = single ? 2 * cache_width : cache_width;
+    const int by = single ? 64 : 32;
+    const int bz = dyadic ? (single ? Z : 16) : 1;
+    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+    const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
+    const int sx = (nx + bx - 1) / bx;
+    const int sy = (ny + by - 1) / by;
+    const int sz = (nz + bz - 1) / bz;
+    const int tiles = sx * sy * sz;
+
+    size_t scratch_size;
+    if (dyadic && bz == Z)
+        scratch_size = size_t(12 * bx + 8 * x_padding<T> + 2 * W) * Z + 8 * bx;
+    else if (!dyadic && nz == 1)
+        scratch_size = 14 * bx + x_padding<T> + W;
+    else
+        scratch_size = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
+
+#pragma omp parallel if (tiles > 1)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+#pragma omp for schedule(static)
+        for (int k = 0; k < tiles; ++k) {
+            const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy) * bz;
+            const int w = min(bx, nx - x), h = min(by, ny - y), depth = min(bz, nz - z);
+            // Only the finest level can use the coefficient activity flags.
+            if (dyadic) {
+                if (level == 0)
+                    idwt_xy_tile<T, true, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
                 else
-                    sum = o[j - 1] + o[j];
-                e[j] = std::fma(-CDF97::delta<T>, sum, e[j]);
-            }
-            for (int j = 1; j < pairs - 1; ++j)
-                o[j] = std::fma(-CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
-            for (int j = 2; j < pairs - 1; ++j)
-                e[j] = std::fma(-CDF97::beta<T>, o[j - 1] + o[j], e[j]);
-            for (int j = 2; j < pairs - 2; ++j)
-                o[j] = std::fma(-CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
-        } else {
-            for (int j = 0; j < pairs - 1; ++j)
-                o[j] = std::fma(CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
-            for (int j = 1; j < pairs - 1; ++j)
-                e[j] = std::fma(CDF97::beta<T>, o[j - 1] + o[j], e[j]);
-            for (int j = 1; j < pairs - 2; ++j)
-                o[j] = std::fma(CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
-            for (int j = 2; j < pairs - 2; ++j)
-                e[j] = std::fma(CDF97::delta<T>, o[j - 1] + o[j], e[j]);
-            for (int j = 2; j < pairs - 2; ++j) {
-                e[j] *= CDF97::scale<T>;
-                o[j] *= -CDF97::inv_scale<T>;
+                    idwt_xy_tile<T, true, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
+            } else {
+                if (level == 0)
+                    idwt_xy_tile<T, false, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
+                else
+                    idwt_xy_tile<T, false, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
             }
         }
-        for (int j = 2; j < pairs - 2; ++j) {
-            const int p = start + 2 * j - 4;
-            if (p < n) data[(Inverse ? p : band(p, n)) * stride] = e[j];
-            if (p + 1 < n) data[(Inverse ? p + 1 : band(p + 1, n)) * stride] = o[j];
-        }
     }
 }
-
-template<class T>
-void dwt_xy(T* data, T* scratch, const WaltzConfig& c, int level, int nz) {
-    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-    for (int z = 0; z < nz; ++z) {
-        T* plane = data + size_t(z) * c.dimx * c.dimy;
-        for (int x = 0; x < nx; ++x)
-            lifting_line<T, false, 8>(plane + x, scratch, ny, c.dimx);
-        for (int y = 0; y < ny; ++y)
-            lifting_line<T, false, 56>(plane + size_t(y) * c.dimx, scratch, nx, 1);
-    }
-}
-
-template<class T>
-void idwt_xy(T* data, T* scratch, const WaltzConfig& c, int level, int nz) {
-    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-    for (int z = 0; z < nz; ++z) {
-        T* plane = data + size_t(z) * c.dimx * c.dimy;
-        for (int y = 0; y < ny; ++y)
-            lifting_line<T, true, 56, false>(plane + size_t(y) * c.dimx, scratch, nx, 1);
-        for (int x = 0; x < nx; ++x)
-            lifting_line<T, true, 8>(plane + x, scratch, ny, c.dimx);
-    }
-}
-
-template<class T, bool Inverse, bool Dyadic>
-void transform_z(T* data, T* scratch, const WaltzConfig& c, int level) {
-    constexpr int depth = std::is_same_v<T, float> ? 16 : 8;
-    constexpr int tile = Dyadic && !Inverse ? depth / 2 : depth;
-    const int nx = level_size(c.dimx, Dyadic ? level : 0);
-    const int ny = level_size(c.dimy, Dyadic ? level : 0);
-    const int nz = level_size(c.dimz, level);
-    for (int y = 0; y < ny; ++y)
-        for (int x = 0; x < nx; ++x)
-            lifting_line<T, Inverse, tile>(data + size_t(y) * c.dimx + x, scratch, nz, size_t(c.dimx) * c.dimy);
-}
-#endif
 } // namespace
 
 template <class T>
-void dwt2d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int levels) {
-#ifdef __AVX2__
+void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels) {
     if (!levels) {
         std::memcpy(data, input, c.num * sizeof(T));
         return;
     }
-    constexpr int bx = 2 * cache_width;
-    const int by = omp_get_max_threads() == 1 ? 64 : 32;
-    constexpr size_t scratch_size = bx + 64 / sizeof(T) + strip_rows<T> * (bx + 2 * lanes<T>);
     for (int level = 0; level < levels; ++level) {
-        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-        const int sx = (nx + bx - 1) / bx, sy = (ny + by - 1) / by;
-        const int tiles = sx * sy;
         T* low = level + 1 < levels ? bands + ((level & 1) ? half(c.dimx) : 0) : nullptr;
-#pragma omp parallel if (tiles > 1)
-        {
-            T* buf = static_cast<T*>(worker_memory(scratch_size * sizeof(T)));
-#pragma omp for schedule(static)
-            for (int k = 0; k < tiles; ++k) {
-                const int x = k % sx * bx, y = k / sx * by;
-                dwt_xy<T, false>(input, data, low, buf, c, level, x, y, 0,
-                                    min(bx, nx - x), min(by, ny - y), 1);
-            }
-        }
+        dwt_xy(input, data, low, c, level, false);
         input = low;
     }
-#else
-    std::memcpy(data, input, c.num * sizeof(T));
-    for (int level = 0; level < levels; ++level)
-        dwt_xy(data, scratch, c, level, 1);
-#endif
 }
 
 template <class T>
 void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lx, int lz, bool dyadic) {
-#ifdef __AVX2__
-    const bool single = omp_get_max_threads() == 1;
-    const int width = single ? 2 * cache_width : cache_width;
-    // Only Plane needs a separate Z pass. With no XY levels, Z writes the final coefficients.
+    // Plane finishes Z first. Dyadic fuses Z into each XY level.
     if (!dyadic && lz) {
         T* dst = lx ? scratch : data;
-        transform_z<T, false>(input, dst, c, lz, width);
+        dwt_z<T, false>(input, dst, c, lz);
         input = dst;
     }
     if (!lx) {
         if (!lz) std::memcpy(data, input, c.num * sizeof(T));
         return;
     }
-
-    constexpr int W = lanes<T>, H = strip_rows<T>;
-    const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
-    constexpr int bx = 2 * cache_width;
-    const int by = single ? 64 : 32;
-    const size_t scratch_size =
-        (dyadic ? size_t(bx * H + 64 / sizeof(T)) * (bz + 8) : size_t(bx) + 64 / sizeof(T)) + H * (bx + 2 * W);
-
     for (int level = 0; level < lx; ++level) {
-        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-        const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-        const int sx = (nx + bx - 1) / bx;
-        const int sy = (ny + by - 1) / by;
-        const int sz = (nz + bz - 1) / bz;
-        const int tiles = sx * sy * sz;
-        const int tasks = dyadic ? min(omp_get_max_threads(), tiles) : tiles;
-
-        // Alternate low bands in the unused PWE buffer. Details and the last
-        // low band go directly to their final positions in data.
+        // Alternate low bands in the unused PWE buffer until the final level.
         T* low = level + 1 < lx ? bands + ((level & 1) ? half(c.dimx) : 0) : nullptr;
-#pragma omp parallel if (tasks > 1)
-        {
-            T* buf = static_cast<T*>(worker_memory(scratch_size * sizeof(T)));
-#pragma omp for schedule(static)
-            for (int k = 0; k < tasks; ++k) {
-                if (!dyadic) {
-                    const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy);
-                    dwt_xy<T, false>(input, data, low, buf, c, level, x, y, z, min(bx, nx - x),
-                                        min(by, ny - y), 1);
-                    continue;
-                }
-                // Consecutive Z steps in the same XY column share the rolling halo.
-                int first = int(int64_t(k) * tiles / tasks);
-                const int end = int(int64_t(k + 1) * tiles / tasks);
-                while (first < end) {
-                    const int col = first / sz, stop = min(end, (col + 1) * sz);
-                    const int x = col % sx * bx, y = col / sx * by, z = first % sz * bz;
-                    dwt_xy<T, true>(input, data, low, buf, c, level, x, y, z, min(bx, nx - x),
-                                       min(by, ny - y), min((stop - first) * bz, nz - z));
-                    first = stop;
-                }
-            }
-        }
+        dwt_xy(input, data, low, c, level, dyadic);
         input = low;
     }
-#else
-    std::memcpy(data, input, c.num * sizeof(T));
-    if (!dyadic)
-        for (int level = 0; level < lz; ++level)
-            transform_z<T, false, false>(data, scratch, c, level);
-    for (int level = 0; level < lx; ++level) {
-        const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-        dwt_xy(data, scratch, c, level, nz);
-        if (dyadic) transform_z<T, false, true>(data, scratch, c, level);
-    }
-#endif
 }
 
 template <class T> T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe) {
-#ifdef __AVX2__
     // Each inverse axis grows the infinity norm by less than 32. Reserve
     // 31 bits for magnitude plus two bits for rounding and the final repair.
     const T largest = std::numeric_limits<T>::max();
@@ -1092,136 +1050,51 @@ template <class T> T* direct_output(T* out, T q, int lx, int lz, const T* errors
     for (uint32_t i = 0; i < num_pwe; ++i)
         if (!(std::fabs(errors[i]) <= largest / 2)) return nullptr;
     return out;
-#else
-    return nullptr; // Scalar lifting transforms the coefficient array in place.
-#endif
 }
 
 template <class T>
 T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfig& c, int levels, T* output) {
-#ifdef __AVX2__
     if (!output) output = scratch;
     if (!levels) {
         std::memcpy(output, data, c.num * sizeof(T));
         return output;
     }
-    const bool single = omp_get_max_threads() == 1;
-    const int bx = single ? 2 * cache_width : cache_width;
-    const int by = single ? 64 : 32;
-    const size_t scratch_size = 14 * bx + 3 * lanes<T>;
     const T* low = nullptr;
     for (int level = levels - 1; level >= 0; --level) {
-        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-        const int sx = (nx + bx - 1) / bx, sy = (ny + by - 1) / by;
-        const int tiles = sx * sy;
         T* dst = level ? bands + (((level - 1) & 1) ? half(c.dimx) : 0) : output;
-#pragma omp parallel if (tiles > 1)
-        {
-            T* buf = static_cast<T*>(worker_memory(scratch_size * sizeof(T)));
-#pragma omp for schedule(static)
-            for (int k = 0; k < tiles; ++k) {
-                const int x = k % sx * bx, y = k / sx * by;
-                const int w = min(bx, nx - x), h = min(by, ny - y);
-                if (level == 0)
-                    idwt_xy<T, false, true>(data, active, 1, dst, low, buf, c, level, x, y, 0, w, h, 1);
-                else
-                    idwt_xy<T, false, false>(data, active, 1, dst, low, buf, c, level, x, y, 0, w, h, 1);
-            }
-        }
+        idwt_xy(data, dst, low, active, 1, c, level, false);
         low = dst;
     }
     return output;
-#else
-    for (int level = levels - 1; level >= 0; --level)
-        idwt_xy(data, scratch, c, level, 1);
-    return data;
-#endif
 }
 
 template <class T>
 T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
           const WaltzConfig& c, int lx, int lz, bool dyadic, T* output) {
-#ifdef __AVX2__
-    // Plane synthesis with both passes uses scratch for the intermediate XY result.
-    if (!output) output = (!dyadic && lz && lx) ? data : scratch;
-    const bool single = omp_get_max_threads() == 1;
-    const int width = single ? 2 * cache_width : cache_width;
-    if (!lx) {
-        if (!dyadic && lz)
-            transform_z<T, true>(data, output, c, lz, width);
-        else
-            std::memcpy(output, data, c.num * sizeof(T));
+    // Plane needs a separate XY result until the final Z pass.
+    const bool separate_z = !dyadic && lz;
+    if (!output) output = (separate_z && lx) ? data : scratch;
+    if (!lx && !lz) {
+        std::memcpy(output, data, c.num * sizeof(T));
         return output;
     }
-    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
-    const int by = single ? 64 : 32;
-    // Plane processes one XY slice. Parallel FP64 groups two 8-slice Z windows.
-    int bz = 1;
-    if (dyadic) bz = single ? Z : 16;
     const T* low = nullptr;
-
     for (int level = lx - 1; level >= 0; --level) {
-        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-        const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-        const int sx = (nx + width - 1) / width;
-        const int sy = (ny + by - 1) / by;
-        const int sz = (nz + bz - 1) / bz;
-        const int tiles = sx * sy * sz;
-        T* dst = !dyadic && lz ? scratch : output;
+        T* dst = separate_z ? scratch : output;
         if (level) dst = bands + (((level - 1) & 1) ? half(c.dimx) : 0);
-
-        size_t scratch_size;
-        if (dyadic && bz == Z)
-            scratch_size = size_t(12 * width + 18 * W) * Z + 8 * width;
-        else if (!dyadic && nz == 1)
-            scratch_size = 14 * width + 3 * W;
-        else
-            scratch_size = size_t(width + 64) * (by + 8) * (bz + 10) + 64;
-
-#pragma omp parallel if (tiles > 1)
-        {
-            T* buf = static_cast<T*>(worker_memory(scratch_size * sizeof(T)));
-#pragma omp for schedule(static)
-            for (int k = 0; k < tiles; ++k) {
-                const int x = k % sx * width, y = k / sx % sy * by, z = k / (sx * sy) * bz;
-                const int w = min(width, nx - x), h = min(by, ny - y), depth = min(bz, nz - z);
-                // Only the finest level can use the coefficient activity flags.
-                if (dyadic) {
-                    if (level == 0)
-                        idwt_xy<T, true, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                    else
-                        idwt_xy<T, true, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                } else {
-                    if (level == 0)
-                        idwt_xy<T, false, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                    else
-                        idwt_xy<T, false, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                }
-            }
-        }
+        idwt_xy(data, dst, low, active, brick_depth, c, level, dyadic);
         low = dst;
     }
-    if (!dyadic && lz) transform_z<T, true>(scratch, output, c, lz, width);
+    if (separate_z) dwt_z<T, true>(lx ? scratch : data, output, c, lz);
     return output;
-#else
-    for (int level = lx - 1; level >= 0; --level) {
-        const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-        if (dyadic) transform_z<T, true, true>(data, scratch, c, level);
-        idwt_xy(data, scratch, c, level, nz);
-    }
-    if (!dyadic)
-        for (int level = lz - 1; level >= 0; --level)
-            transform_z<T, true, false>(data, scratch, c, level);
-    return data;
-#endif
 }
 
-template void dwt2d(const float*, float*, float*, float*, const WaltzConfig&, int);
+template void dwt2d(const float*, float*, float*, const WaltzConfig&, int);
 template void dwt3d(const float*, float*, float*, float*, const WaltzConfig&, int, int, bool);
 template float* direct_output(float*, float, int, int, const float*, uint32_t);
 template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*);
 template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*);
-template void dwt2d(const double*, double*, double*, double*, const WaltzConfig&, int);
+template void dwt2d(const double*, double*, double*, const WaltzConfig&, int);
 template void dwt3d(const double*, double*, double*, double*, const WaltzConfig&, int, int, bool);
 template double* direct_output(double*, double, int, int, const double*, uint32_t);
 template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*);

@@ -584,8 +584,9 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t bz, T q, cons
     }
 }
 #else
-template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uint32_t bz, F fn) {
+template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uint32_t bz, uint8_t* live, F fn) {
     size_t base = 0, plane = size_t(c.dimx) * c.dimy;
+    size_t brick = 0;
     for (uint32_t z0 = 0; z0 < c.dimz; z0 += bz)
         for (uint32_t y0 = 0; y0 < c.dimy; y0 += 16)
             for (uint32_t x0 = 0; x0 < c.dimx; x0 += 16) {
@@ -593,11 +594,13 @@ template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uin
                          nz = std::min(bz, c.dimz - z0);
                 unsigned s = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != bz) << 2);
                 const uint16_t *r = rank + s * 8192;
+                bool any = false;
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
                         for (uint32_t x = 0; x < nx; ++x)
-                            fn((z0 + z) * plane + size_t(y0 + y) * c.dimx + x0 + x,
-                               base + r[(z * ny + y) * nx + x]);
+                            any |= fn((z0 + z) * plane + size_t(y0 + y) * c.dimx + x0 + x,
+                                      base + r[(z * ny + y) * nx + x]);
+                live[brick++] = any;
                 base += size_t(nx) * ny * nz;
             }
 }
@@ -605,11 +608,11 @@ template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uin
 template<class T>
 uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t bz, T q, T inv_q,
                          const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
-                         uint32_t* qval, uint32_t*, uint8_t*) {
+                         uint32_t* qval, uint32_t*, uint8_t* live) {
     const uint32_t n = uint32_t(c.num);
     uint32_t num_quant_outliers = 0;
     std::memset(signs, 0, ((size_t(n) + 31) / 32) * 4);
-    traverse(rank, c, bz, [&](size_t at, size_t packed) {
+    traverse(rank, c, bz, live, [&](size_t at, size_t packed) {
         int32_t code;
         if (!quantize_one(data[at], q, inv_q, code))
             throw std::runtime_error("coefficient exceeds quantization range");
@@ -620,16 +623,18 @@ uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t bz, T q, T 
             qidx[num_quant_outliers] = uint32_t(at);
             qval[num_quant_outliers++] = magnitude;
         }
+        return magnitude != 0;
     });
     return num_quant_outliers;
 }
 
 template<class T>
 void dequantize_morton(T* output, const WaltzConfig& c, uint32_t bz, T q, const uint16_t* ranks,
-                       const uint16_t* mag, const uint32_t* sign, uint8_t*) {
-    traverse(ranks, c, bz, [&](size_t at, size_t packed) {
+                       const uint16_t* mag, const uint32_t* sign, uint8_t* live) {
+    traverse(ranks, c, bz, live, [&](size_t at, size_t packed) {
         const T value = T(mag[packed]) * q;
         output[at] = (sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
+        return mag[packed] != 0;
     });
 }
 #endif

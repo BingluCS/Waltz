@@ -1,6 +1,5 @@
 #include "codec.hpp"
 #include "waltz.h"
-#include "api.hpp"
 #include "format/Layout.hpp"
 #include "format/Archive.hpp"
 #include <algorithm>
@@ -11,11 +10,6 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
-
-void* waltz_cpu_detail::worker_memory(size_t bytes) {
-    static thread_local WALTZ::AlignedBuffer memory;
-    return memory.get<uint8_t>(bytes);
-}
 
 namespace {
 using namespace waltz_cpu_detail;
@@ -59,21 +53,15 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
               uint8_t*& seen, uint16_t*& rank, uint8_t*& live) {
     const uint64_t n = c.num;
     const uint64_t field_bytes = n * sizeof(T);
-    const uint64_t scratch_bytes = uint64_t(workspace_elements(c)) * sizeof(T);
     const uint64_t data_span = align_bytes(field_bytes, 64);
-    const uint64_t scratch_span = align_bytes(scratch_bytes, 64);
     const uint64_t mag_span = align_bytes(n * sizeof(uint16_t), 64);
     const uint64_t sign_span = align_bytes((n + 31) / 32 * sizeof(uint32_t), 64);
     const uint64_t index_span = align_bytes(n * sizeof(uint32_t), 64);
     constexpr size_t rank_bytes = 8 * 8192 * sizeof(uint16_t);
     // The sparse IDWT reads these flags after index validation has used seen.
-#ifdef __AVX2__
     const uint64_t bricks = ((uint64_t(c.dimx) + 15) / 16) * ((c.dimy + 15) / 16) *
                             ((c.dimz + bz - 1) / bz);
-#else
-    constexpr uint64_t bricks = 0;
-#endif
-    const uint64_t total = rank_bytes + 2 * data_span + scratch_span + mag_span + sign_span +
+    const uint64_t total = rank_bytes + 3 * data_span + mag_span + sign_span +
                            3 * index_span + align_bytes(n, 64) + bricks;
     if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) rank_bz = 0;
@@ -90,7 +78,7 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
     data = reinterpret_cast<T*>(p);
     p += data_span;
     scratch = reinterpret_cast<T*>(p);
-    p += scratch_span;
+    p += data_span;
     errors = reinterpret_cast<T*>(p);
     p += data_span;
     mag = reinterpret_cast<uint16_t*>(p);
@@ -103,7 +91,7 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
     p += index_span;
     pidx = reinterpret_cast<uint32_t*>(p);
     seen = p + index_span;
-    live = bricks ? seen + align_bytes(n, 64) : nullptr;
+    live = seen + align_bytes(n, 64);
 }
 
 void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
@@ -199,6 +187,8 @@ void compress_gather(uint8_t* out, size_t cap, WaltzHeader hdr, const uint32_t* 
 template <class T>
 size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) {
     const uint32_t n = uint32_t(c.num);
+    const uint64_t plane = uint64_t(c.dimx) * c.dimy;
+    if (plane > n || plane * c.dimz != c.num) fail("field size disagrees with dimensions");
     if (cap < BlobSize) fail("archive capacity too small");
     const bool relative = c.errorBoundMode == WALTZ_REL;
     if (!relative && c.errorBoundMode != WALTZ_ABS) fail("invalid error bound mode");
@@ -248,7 +238,7 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
 
     // Quantization also reconstructs the coefficients used by the verification IDWT.
     if (c.ndims == 2)
-        dwt2d(input, data, scratch, errors, c, hdr.levels_xy);
+        dwt2d(input, data, errors, c, hdr.levels_xy);
     else
         dwt3d(input, data, scratch, errors, c, hdr.levels_xy, hdr.levels_z, dyadic);
     hdr.num_quant_outliers = quantize_morton(data, scratch, c, hdr.reorder_bz, q, inv_q,

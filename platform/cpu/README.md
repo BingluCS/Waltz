@@ -65,7 +65,7 @@ the same sequence of operations.
 | Source | Responsibility |
 | --- | --- |
 | [codec.cpp](src/codec.cpp) | Public CPU calls, buffer reuse, archive assembly and parsing, and pointwise error checks and repairs. |
-| [transform.cpp](src/transform.cpp) | CDF 9/7 forward and inverse transforms, including scalar lifting, AVX2 and AVX-512 cache blocking, streaming, and sparse reconstruction. |
+| [transform.cpp](src/transform.cpp) | Scalar, AVX2 and AVX-512 share CDF 9/7 tile scheduling, streaming through Z, and sparse reconstruction. |
 | [quantize.cpp](src/quantize.cpp) | Range and constant checks, quantization, Morton ordering, and inverse ordering with dequantization. |
 | [lossless.cpp](src/lossless.cpp) | WZP lossless coding and decoding of coefficient magnitudes and signs. |
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "Config.h"
+#include "api.hpp"
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
@@ -36,6 +37,8 @@ using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, d
 template<class T>
 using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
                                 std::conditional_t<std::is_same_v<T, float>, __m256, __m256d>>;
+#else
+template<class T> using SimdVec = T;
 #endif
 
 // SIMD kernels reject incompatible settings without changing them.
@@ -47,8 +50,8 @@ inline bool environment_ok() noexcept {
     return true;
 }
 
-// Transform and parallel WZP run consecutively, so each worker reuses the same memory.
-void* worker_memory(size_t bytes);
+// Transform and WZP run consecutively and reuse each thread's scratch space.
+inline thread_local WALTZ::AlignedBuffer worker_scratch;
 
 template<class T>
 bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept;
@@ -73,7 +76,7 @@ template<class T> double value_range(const T *input, size_t n);
 template<class T> bool all_equal(const T *input, size_t n, T value);
 
 template<class T>
-void dwt2d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int levels);
+void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels);
 template<class T>
 void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lx, int lz, bool dyadic);
 template<class T>
@@ -84,8 +87,7 @@ template<class T>
 void dequantize_morton(T* data, const WaltzConfig& c, uint32_t bz, T q, const uint16_t* rank,
                        const uint16_t* mag, const uint32_t* signs, uint8_t* live);
 
-// A null destination keeps synthesis in the workspace. The caller always
-// consumes the returned pointer, including for in-place scalar lifting.
+// A null destination keeps synthesis in the workspace.
 template<class T>
 T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe);
 template<class T>
@@ -97,19 +99,6 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
 template<class T>
 uint32_t collect_pwe(const T* input, const T* reconstructed, uint32_t n, double bound,
                      uint32_t* pidx, T* errors, uint8_t* seen);
-
-// Scratch covers the whole volume or the longest scalar lifting line.
-inline std::size_t workspace_elements(const WaltzConfig& cfg) {
-    if (!cfg.dimx || !cfg.dimy || !cfg.dimz)
-        throw std::invalid_argument("Waltz CPU: dimensions must be positive");
-    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
-    if (std::size_t(cfg.dimx) > maximum / cfg.dimy || std::size_t(cfg.dimx) * cfg.dimy > maximum / cfg.dimz)
-        throw std::overflow_error("Waltz CPU: transform shape overflow");
-    const std::size_t volume = std::size_t(cfg.dimx) * cfg.dimy * cfg.dimz;
-    const std::size_t longest = std::max({cfg.dimx, cfg.dimy, cfg.dimz});
-    if (longest > maximum / 32) throw std::overflow_error("Waltz CPU: line scratch overflow");
-    return std::max(volume, longest * 32);
-}
 
 // WZP uses one sign bit per nonzero magnitude. The input sign bitmap
 // contains ceil(n / 32) words, including a possible partial last word.

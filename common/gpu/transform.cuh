@@ -19,16 +19,16 @@ namespace WALTZ::allhalo {
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template <class T, bool Regular>
-void dwt2d(const T* input, T* a, T* b, dim3 full, int levels, gpu::Stream stream);
+void dwt2d(const T* input, T* data, T* scratch, dim3 full, int levels, gpu::Stream stream);
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* a, T* b, T* coefficients, dim3 full, int lxy, int lz, bool dyadic, gpu::Stream stream);
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lx, int lz, bool dyadic, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt2d(T* coefficients, T* a, T* b, dim3 full, int levels, Final final, gpu::Stream stream);
+void idwt2d(T* coefficients, T* data, T* scratch, dim3 full, int levels, Final final, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* a, T* b, dim3 full, int lxy, int lz, bool dyadic, Final final, gpu::Stream stream);
+void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, bool dyadic, Final final, gpu::Stream stream);
 
 template <class T> struct Read {
     const T* base;

@@ -134,31 +134,24 @@ template<class T> __global__ void sort_warp(const uint32_t* keys, const T* value
     }
 }
 
-// Sort only the atomic side records, directly into their final archive spans.
-// WZP already writes in logical order by group lookback.
-template<class T, class Workspace> WALTZ::gpu::Error write_pairs(
-    const uint32_t* keys, const T* vals, uint32_t count, uint32_t element_count, unsigned char* key_dst,
-    unsigned char* val_dst, Workspace& workspace, WALTZ::gpu::Stream stream) {
-    auto* out_keys = reinterpret_cast<uint32_t*>(key_dst);
-    auto* out_vals = reinterpret_cast<T*>(val_dst);
-    // Indices lie in [0, element_count). The caller only sorts two or more records.
-    const int end_bit = element_count > 1 ? 32 - __builtin_clz(element_count - 1U) : 1;
+// The two lists are sorted sequentially and share the same scratch span.
+constexpr unsigned tile_capacity = 1024;
+template<class T> WALTZ::gpu::Error write_pairs(
+    const uint32_t* keys, const T* vals, uint32_t count, int end_bit, uint8_t* key_dst,
+    uint8_t* val_dst, void* scratch, size_t bytes, WALTZ::gpu::Stream stream) {
+    uint32_t* out_keys = reinterpret_cast<uint32_t*>(key_dst);
+    T* out_vals = reinterpret_cast<T*>(val_dst);
     using gpu::lanes;
     if (count <= lanes) {
         sort_warp<<<1, lanes, 0, stream>>>(keys, vals, count, out_keys, out_vals);
         return WALTZ_GPU(GetLastError)();
     }
-    if (count <= 1024) {
+    if (count <= tile_capacity) {
         sort_tile<<<1, 128, 0, stream>>>(keys, vals, count, out_keys, out_vals, sizeof(T), end_bit);
         return WALTZ_GPU(GetLastError)();
     }
-    size_t bytes = 0;
-    auto run = [&](void* scratch) {
-        return radix::DeviceRadixSort::SortPairs(scratch, bytes, keys, out_keys,
-                                               vals, out_vals, count, 0, end_bit, stream);
-    };
-    auto e = run(nullptr);
-    return e == WALTZ_GPU(Success) ? run(workspace.reserve(bytes)) : e;
+    return radix::DeviceRadixSort::SortPairs(scratch, bytes, keys, out_keys, vals, out_vals,
+                                              count, 0, end_bit, stream);
 }
 // Decompression: apply the exact, original-precision PWE error.
 template <typename T>

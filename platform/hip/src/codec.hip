@@ -5,27 +5,25 @@ namespace WALTZ {
 // HIP keeps the dependent inverse levels on the caller queue. The auxiliary
 // queue encodes WZP and places its payload length beside the repair counts.
 template<class Verify>
-static size_t encode_and_verify(const uint16_t* magnitudes, const uint32_t* signs, uint32_t count,
-                                unsigned char* payload, size_t capacity, unsigned* counters,
-                                Verify verify, gpu::Stream stream, gpu::Timer* timers,
-                                double& wzp_ms, double& idwt_ms) {
-    const auto& overlap = compression_overlap;
-    lossless::encode_into(magnitudes, signs, count, overlap.stream, counters + 3,
-                          payload, capacity, stream, overlap.begin);
-    gpu::check(hipEventRecord(overlap.done, overlap.stream));
-    if (Waltz_report_enabled) timers[2].start(stream);
-    verify(stream);
-    if (Waltz_report_enabled) timers[2].record_stop(stream);
+static void encode_and_verify(const uint16_t* mag, const uint32_t* signs, uint32_t n,
+                              uint8_t* archive, uint8_t* work, unsigned* counters,
+                              Verify verify, gpu::Stream stream, gpu::Timer* timers) {
+    const gpu::Stream auxiliary = storage.stream;
+    gpu::Timer& wzp = timers[2];
+    gpu::Timer& idwt = timers[3];
+    gpu::check(hipEventRecord(timers[4].beg, stream));
+    gpu::check(hipStreamWaitEvent(auxiliary, timers[4].beg, 0));
+    // Keep both encoder queue markers even without reporting. DTK uses them
+    // to submit short overlapping encodes promptly.
+    wzp.start(auxiliary);
+    lossless::wzp_encode(mag, signs, n, archive, work, counters + 3, auxiliary);
+    wzp.record_stop(auxiliary);
+    gpu::check(hipEventRecord(timers[4].end, auxiliary));
 
-    gpu::check(hipStreamWaitEvent(stream, overlap.done, 0));
-    gpu::check(hipMemcpyAsync(g_host_outlier_counts, counters, 4 * sizeof(unsigned),
-                              hipMemcpyDeviceToHost, stream));
-    gpu::check(hipStreamSynchronize(stream));
-    if (Waltz_report_enabled) {
-        wzp_ms = lossless::wzp_elapsed();
-        idwt_ms = static_cast<float>(timers[2].elapsed_ready());
-    }
-    return lossless::wzp_encoded_size(g_host_outlier_counts[3]);
+    if (Waltz_report_enabled) idwt.start(stream);
+    verify(stream);
+    if (Waltz_report_enabled) idwt.record_stop(stream);
+    gpu::check(hipStreamWaitEvent(stream, timers[4].end, 0));
 }
 
 } // namespace WALTZ

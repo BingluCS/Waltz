@@ -8,7 +8,7 @@
 namespace {
 using waltz_test::Device;
 
-void run(waltz_test::Encoder& encoder, unsigned n, unsigned pattern) {
+void run(unsigned n, unsigned pattern) {
     using namespace WALTZ::lossless;
     std::vector<uint16_t> mag(n);
     std::vector<uint32_t> signs((n+31)/32);
@@ -28,14 +28,21 @@ void run(waltz_test::Encoder& encoder, unsigned n, unsigned pattern) {
         signs[i>>5]|=neg<<(i&31);
     }
     std::vector<uint8_t> expected(waltz_cpu_detail::wzp_max_bytes(n));
-    const size_t size=waltz_cpu_detail::wzp_encode(mag.data(),signs.data(),n,expected.data(),expected.size());
+    uint8_t* work = new uint8_t[waltz_cpu_detail::wzp_work_bytes(n)];
+    const size_t size = waltz_cpu_detail::wzp_encode(mag.data(), signs.data(), n, expected.data(), expected.size(), work);
+    delete[] work;
     expected.resize(size);
     Device<uint16_t> in(n);
     Device<uint32_t> bits(signs.size());
     Device<uint8_t> out(wzp_maxsize(n)), archive(size);
     in.load(mag);
     bits.load(signs);
-    if (encoder.encode(in.p, bits.p, n, nullptr, out.p, wzp_maxsize(n)) != size)
+    Device<uint8_t> scratch(wzp_work_bytes(n));
+    Device<uint32_t> bytes(1);
+    wzp_encode(in.p, bits.p, n, out.p, scratch.p, bytes.p, nullptr);
+    uint32_t written;
+    waltz_test::check(WALTZ_GPU(Memcpy)(&written, bytes.p, sizeof(written), WALTZ_GPU(MemcpyDeviceToHost)));
+    if (written != size)
         throw std::runtime_error("archive length");
     std::vector<uint8_t> wire(size);
     out.read(wire);
@@ -49,10 +56,9 @@ void run(waltz_test::Encoder& encoder, unsigned n, unsigned pattern) {
 int main() {
     unsigned n=0, pattern=0;
     try {
-        waltz_test::Encoder encoder;
         for (unsigned size : {1u,31u,32u,8191u,8192u,8193u,16u*8192+31u,19u*8192+7u}) {
             n=size;
-            for (pattern=0;pattern<5;++pattern) run(encoder,n,pattern);
+            for (pattern=0;pattern<5;++pattern) run(n,pattern);
         }
         std::puts("40/40 CPU and GPU WZP interoperability cases passed");
         return 0;

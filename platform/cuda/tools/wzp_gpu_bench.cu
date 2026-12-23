@@ -49,20 +49,29 @@ int main(int argc, char** argv) {
     waltz_test::FusedLine line(n);
     double encode_ms = 0, decode_ms = 0;
     uint32_t nnz = 0;
-    WALTZ::lossless::encode_into(device_input, device_sign, n, stream, nullptr, 0);
-    const size_t compressed = WALTZ::lossless::finish_encode(&encode_ms);
+    waltz_test::Device<uint8_t> work(WALTZ::lossless::wzp_work_bytes(n));
+    waltz_test::Device<uint32_t> result(1);
+    WALTZ::gpu::Timer timer;
+    waltz_test::Device<uint8_t> payload(WALTZ::lossless::wzp_maxsize(n));
+    timer.start(stream);
+    WALTZ::lossless::wzp_encode(device_input, device_sign, n, payload.p, work.p, result.p, stream);
+    timer.record_stop(stream);
+    uint32_t compressed = 0;
+    check(cudaMemcpyAsync(&compressed, result.p, sizeof(compressed), cudaMemcpyDeviceToHost, stream), "encoded size");
+    check(cudaStreamSynchronize(stream), "encode");
+    encode_ms = timer.elapsed_ready();
     if (const char* dump = std::getenv("WZP_DUMP")) {
         std::vector<unsigned char> archive(compressed);
         check(cudaMemcpy(archive.data(),
-                         WALTZ::lossless::wzp_buffer,
+                         payload.p,
                          archive.size(),
                          cudaMemcpyDeviceToHost),
               "archive copy");
         std::ofstream out(dump, std::ios::binary);
         out.write(reinterpret_cast<const char*>(archive.data()), archive.size());
     }
-    const bool same = line.verify(WALTZ::lossless::wzp_buffer, input, sign, stream, &decode_ms, &nnz);
-    std::printf("input=%zu compressed=%zu ratio=%.6f encode=%.6fms %.3fGB/s "
+    const bool same = line.verify(payload.p, input, sign, stream, &decode_ms, &nnz);
+    std::printf("input=%zu compressed=%u ratio=%.6f encode=%.6fms %.3fGB/s "
                 "fused_decode=%.6fms %.3fGB/s verify=%s nnz=%u\n",
                 bytes,
                 compressed,

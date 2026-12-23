@@ -31,6 +31,8 @@ double Waltz_cpu_value_range(const void* input, size_t n, waltz_type type);
 const char* Waltz_cpu_last_error(void);
 
 /* GPU buffers reside on the device. Pass a native stream or NULL for the default stream.
+ * GPU decompression requires a trusted payload. Only the header and section
+ * sizes are checked. For external data, use WALTZ::validate_archive<T> on the host.
  * compressed_buffer_capacity covers the worst case. A smaller archive buffer must
  * fit both the header plus the maximum WZP payload and the actual final archive. */
 size_t Waltz_cuda_compressed_buffer_capacity(const WaltzConfig* config);

@@ -836,7 +836,7 @@ void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const
 // Plane transform. Keep the nested low coefficients for a short run of X
 // in the worker's private cache, stream the detail bands once.
 template <class T, bool Inverse>
-void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels) {
+void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, T* work) {
     using V = SimdVec<T>;
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8, W = lanes<T>;
     // Flatten independent XY columns so only the final vector needs a tail.
@@ -844,13 +844,14 @@ void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels) {
     const int threads = omp_get_max_threads();
     const int bx = min<size_t>(plane, threads == 1 ? 2 * cache_width : cache_width);
     const size_t chunks = (plane + bx - 1) / bx;
+    const size_t cap = size_t(half(cfg.dimz)) * bx;
+    const size_t stride = WALTZ::align_bytes(2 * cap * sizeof(T), 64) / sizeof(T);
     int n[6] = {int(cfg.dimz)};
     for (int i = 0; i < levels; i++)
         n[i + 1] = half(n[i]);
 #pragma omp parallel if (chunks > 1) num_threads(min(threads, int(chunks)))
     {
-        const size_t cap = size_t(n[1]) * bx;
-        T* buf = worker_scratch.get<T>(2 * cap);
+        T* buf = work + omp_get_thread_num() * stride;
 #pragma omp for schedule(static)
         for (size_t row = 0; row < chunks; ++row) {
             const size_t base = row * bx;
@@ -918,7 +919,48 @@ void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels) {
 } // namespace
 
 template <class T>
-void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels) {
+uint64_t transform_work_bytes(const WaltzConfig& c, bool dyadic, size_t& stride) {
+    const int threads = omp_get_max_threads();
+    const int bx = threads == 1 ? 2 * cache_width : cache_width;
+    const int by = threads == 1 ? 64 : 32;
+    uint64_t bytes = 0;
+    stride = 0;
+
+    if (WALTZ::wavelet_levels(min(c.dimx, c.dimy))) {
+        // Forward and inverse share the same per-thread storage.
+        constexpr int width = 2 * cache_width;
+        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+        const int bz = dyadic ? Z / 2 : 1;
+        const int depth = dyadic ? (threads == 1 ? Z : 16) : 1;
+        constexpr size_t rows = strip_rows * (width + x_padding<T>);
+        const size_t forward = rows + (dyadic ? (width * strip_rows + 64 / sizeof(T)) * (bz + 8)
+                                               : width + 64 / sizeof(T));
+        size_t inverse;
+        if (dyadic && depth == Z)
+            inverse = size_t(12 * bx + 8 * x_padding<T> + 2 * lanes<T>) * Z + 8 * bx;
+        else if (c.dimz == 1)
+            inverse = 14 * bx + x_padding<T> + lanes<T>;
+        else
+            inverse = size_t(bx + 64) * (by + 8) * (depth + 10) + 64;
+
+        stride = WALTZ::align_bytes(std::max(forward, inverse) * sizeof(T), 64) / sizeof(T);
+        const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1) * ((c.dimz - 1) / bz + 1);
+        bytes = uint64_t(min(threads, tiles)) * stride * sizeof(T);
+    }
+
+    // A separate Plane Z pass works on columns, with two alternating low bands.
+    if (!dyadic && WALTZ::wavelet_levels(c.dimz)) {
+        const uint64_t plane = uint64_t(c.dimx) * c.dimy;
+        const uint64_t width = min<uint64_t>(plane, bx);
+        const uint64_t workers = min<uint64_t>(threads, (plane - 1) / width + 1);
+        const uint64_t z_bytes = WALTZ::align_bytes(2 * width * half(c.dimz) * sizeof(T), 64);
+        bytes = std::max(bytes, workers * z_bytes);
+    }
+    return bytes;
+}
+
+template <class T>
+void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels, T* work, size_t stride) {
     if (!levels) {
         std::memcpy(data, input, c.num * sizeof(T));
         return;
@@ -928,11 +970,10 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels) 
     const int by = threads == 1 ? 64 : 32;
     const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1);
     [[maybe_unused]] const int workers = min(threads, tiles);
-    constexpr size_t scratch_size = strip_rows * (bx + x_padding<T>) + bx + 64 / sizeof(T);
 
 #pragma omp parallel if (workers > 1) num_threads(workers) firstprivate(input)
     {
-        T* buf = worker_scratch.get<T>(scratch_size);
+        T* buf = work + omp_get_thread_num() * stride;
         for (int level = 0; level < levels; ++level) {
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
             T* low = nullptr;
@@ -948,11 +989,12 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels) 
 }
 
 template <class T>
-void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lx, int lz, bool dyadic) {
+void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lx, int lz, bool dyadic,
+           T* work, size_t stride) {
     // Plane finishes Z first. Dyadic fuses Z into each XY level.
     if (!dyadic && lz) {
         T* dst = lx ? scratch : data;
-        dwt_z<T, false>(input, dst, c, lz);
+        dwt_z<T, false>(input, dst, c, lz, work);
         input = dst;
     }
     if (!lx) {
@@ -965,13 +1007,10 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
     const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
     const int max_tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1) * ((c.dimz - 1) / bz + 1);
     const int workers = min(threads, max_tiles);
-    constexpr size_t rows = strip_rows * (bx + x_padding<T>);
-    const size_t scratch_size = rows + (dyadic ? (bx * strip_rows + 64 / sizeof(T)) * (bz + 8)
-                                              : bx + 64 / sizeof(T));
 
 #pragma omp parallel if (workers > 1) num_threads(workers) firstprivate(input)
     {
-        T* buf = worker_scratch.get<T>(scratch_size);
+        T* buf = work + omp_get_thread_num() * stride;
         for (int level = 0; level < lx; ++level) {
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
             const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
@@ -1006,7 +1045,8 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
 }
 
 template <class T>
-T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfig& c, int levels, T* output) {
+T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfig& c, int levels,
+          T* work, size_t stride, T* output) {
     if (!output) output = scratch;
     if (!levels) {
         std::memcpy(output, data, c.num * sizeof(T));
@@ -1017,11 +1057,10 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfi
     const int by = threads == 1 ? 64 : 32;
     const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1);
     [[maybe_unused]] const int workers = min(threads, tiles);
-    const size_t scratch_size = 14 * bx + x_padding<T> + lanes<T>;
 
 #pragma omp parallel if (workers > 1) num_threads(workers)
     {
-        T* buf = worker_scratch.get<T>(scratch_size);
+        T* buf = work + omp_get_thread_num() * stride;
         const T* low = nullptr;
         for (int level = levels - 1; level >= 0; --level) {
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
@@ -1042,16 +1081,16 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfi
 
 template <class T>
 T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
-          const WaltzConfig& c, int lx, int lz, bool dyadic, T* output) {
+          const WaltzConfig& c, int lx, int lz, bool dyadic, T* work, size_t stride, T* output) {
     // Plane needs a separate XY result until the final Z pass.
     const bool separate_z = !dyadic && lz;
     if (!output) output = (separate_z && lx) ? data : scratch;
     if (!lx) {
-        if (lz) dwt_z<T, true>(data, output, c, lz);
+        if (lz) dwt_z<T, true>(data, output, c, lz, work);
         else std::memcpy(output, data, c.num * sizeof(T));
         return output;
     }
-    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
+    constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     const int threads = omp_get_max_threads();
     const int bx = threads == 1 ? 2 * cache_width : cache_width;
     const int by = threads == 1 ? 64 : 32;
@@ -1060,17 +1099,10 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
     [[maybe_unused]] const int workers = min(threads, tiles);
     const auto sparse = dyadic ? idwt_xy<T, true, true> : idwt_xy<T, false, true>;
     const auto dense = dyadic ? idwt_xy<T, true, false> : idwt_xy<T, false, false>;
-    size_t scratch_size;
-    if (dyadic && bz == Z)
-        scratch_size = size_t(12 * bx + 8 * x_padding<T> + 2 * W) * Z + 8 * bx;
-    else if (!dyadic && c.dimz == 1)
-        scratch_size = 14 * bx + x_padding<T> + W;
-    else
-        scratch_size = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
 
 #pragma omp parallel if (workers > 1) num_threads(workers)
     {
-        T* buf = worker_scratch.get<T>(scratch_size);
+        T* buf = work + omp_get_thread_num() * stride;
         const T* low = nullptr;
         for (int level = lx - 1; level >= 0; --level) {
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
@@ -1089,17 +1121,19 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
             low = dst;
         }
     }
-    if (separate_z) dwt_z<T, true>(scratch, output, c, lz);
+    if (separate_z) dwt_z<T, true>(scratch, output, c, lz, work);
     return output;
 }
 
-template void dwt2d(const float*, float*, float*, const WaltzConfig&, int);
-template void dwt3d(const float*, float*, float*, float*, const WaltzConfig&, int, int, bool);
-template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*);
-template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*);
-template void dwt2d(const double*, double*, double*, const WaltzConfig&, int);
-template void dwt3d(const double*, double*, double*, double*, const WaltzConfig&, int, int, bool);
-template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*);
-template double* idwt3d(double*, double*, double*, const uint8_t*, int, const WaltzConfig&, int, int, bool, double*);
+template uint64_t transform_work_bytes<float>(const WaltzConfig&, bool, size_t&);
+template void dwt2d(const float*, float*, float*, const WaltzConfig&, int, float*, size_t);
+template void dwt3d(const float*, float*, float*, float*, const WaltzConfig&, int, int, bool, float*, size_t);
+template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*, size_t, float*);
+template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*, size_t, float*);
+template uint64_t transform_work_bytes<double>(const WaltzConfig&, bool, size_t&);
+template void dwt2d(const double*, double*, double*, const WaltzConfig&, int, double*, size_t);
+template void dwt3d(const double*, double*, double*, double*, const WaltzConfig&, int, int, bool, double*, size_t);
+template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*, size_t, double*);
+template double* idwt3d(double*, double*, double*, const uint8_t*, int, const WaltzConfig&, int, int, bool, double*, size_t, double*);
 
 } // namespace waltz_cpu_detail

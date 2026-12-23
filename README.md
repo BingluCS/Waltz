@@ -224,7 +224,7 @@ CUDA_VISIBLE_DEVICES=0 WALTZ_WARMUP=1 WALTZ_REPORT_CE2E=1 \
   Unset this variable to disable reporting.
 - The timers exclude REL range calculation, file I/O, caller buffer
   allocation, external transfers and reconstruction quality checks.
-  GPU decoding validates archives before upload, outside the timer.
+  GPU decoding uses the header already in host memory.
   GPU events bracket the API call on the caller stream. The interval includes
   waits for auxiliary streams and can include idle gaps during host work.
   CPU decoding includes the library's archive checks.
@@ -349,8 +349,12 @@ space compression returns zero. Discard partial output before retrying.
 Supply the original shape, sample type, exact compressed length and actual
 output capacity in bytes. The reader ignores the encoder tolerance. Use
 `Waltz_cuda_archive_size_limit(&cfg)` or the corresponding CPU or HIP function
-to bound file size before allocating. GPU decoders copy the archive to host
-memory for structural validation. The GPU CLIs validate once before upload.
+to bound file size before allocating. The CUDA and HIP APIs read back only
+the 32-byte header. The GPU CLIs use the header already in host memory.
+Both check the header and section sizes and require trusted payloads.
+Corrupt offsets or indices can cause incorrect output or invalid device
+memory accesses without a reliable error. C++ callers can explicitly check a
+host archive with `WALTZ::validate_archive<T>(data, bytes, nx, ny, nz)`.
 The format has no checksum.
 
 ## Licensing

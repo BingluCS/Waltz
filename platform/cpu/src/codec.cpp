@@ -1,4 +1,5 @@
 #include "codec.hpp"
+#include "api.hpp"
 #include "waltz.h"
 #include "format/Layout.hpp"
 #include "format/Archive.hpp"
@@ -48,9 +49,11 @@ thread_local uint32_t rank_x = 0, rank_y = 0, rank_z = 0, rank_bz = 0;
 // One aligned allocation per calling thread, shared by FP32 and FP64.
 // Its first 128 KiB hold Morton ranks for regular and clipped bricks.
 template<class T>
-void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& errors, uint16_t*& mag,
+void allocate(const WaltzConfig& c, const WaltzHeader& hdr, T*& work, size_t& stride,
+              T*& data, T*& scratch, T*& errors, uint16_t*& mag,
               uint32_t*& signs, uint32_t*& qidx, uint32_t*& qval, uint32_t*& pidx,
               uint8_t*& seen, uint16_t*& rank, uint8_t*& live) {
+    const uint32_t bz = hdr.reorder_bz;
     const uint64_t n = c.num;
     const uint64_t field_bytes = n * sizeof(T);
     const uint64_t data_span = align_bytes(field_bytes, 64);
@@ -61,8 +64,11 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
     // The sparse IDWT reads these flags after index validation has used seen.
     const uint64_t bricks = ((uint64_t(c.dimx) + 15) / 16) * ((c.dimy + 15) / 16) *
                             ((c.dimz + bz - 1) / bz);
-    const uint64_t total = rank_bytes + 3 * data_span + mag_span + sign_span +
-                           3 * index_span + align_bytes(n, 64) + bricks;
+    // WZP reuses data and scratch after the last transform and outlier sort.
+    const uint64_t work_bytes = transform_work_bytes<T>(c, hdr.dyadic(), stride);
+    const uint64_t shared = std::max(2 * data_span, align_bytes(wzp_work_bytes(n), 64));
+    const uint64_t total = rank_bytes + shared + data_span + mag_span + sign_span +
+                           3 * index_span + align_bytes(n, 64) + align_bytes(bricks, 64) + work_bytes;
     if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) rank_bz = 0;
     uint8_t* p = storage.get<uint8_t>(total);
@@ -76,9 +82,8 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
     }
     p += rank_bytes;
     data = reinterpret_cast<T*>(p);
-    p += data_span;
-    scratch = reinterpret_cast<T*>(p);
-    p += data_span;
+    scratch = reinterpret_cast<T*>(p + data_span);
+    p += shared;
     errors = reinterpret_cast<T*>(p);
     p += data_span;
     mag = reinterpret_cast<uint16_t*>(p);
@@ -92,6 +97,7 @@ void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& erro
     pidx = reinterpret_cast<uint32_t*>(p);
     seen = p + index_span;
     live = seen + align_bytes(n, 64);
+    work = reinterpret_cast<T*>(live + align_bytes(bricks, 64));
 }
 
 void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
@@ -225,11 +231,12 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     const bool dyadic = hdr.levels_xy == hdr.levels_z;
     hdr.flags = WaltzHeader::Magic | uint8_t(dyadic) | (std::is_same_v<T, double> ? 4u : 0u);
     hdr.reorder_bz = uint8_t(morton_depth(c, dyadic, hdr.levels_z));
-    T *data, *scratch, *errors;
+    T *work, *data, *scratch, *errors;
+    size_t stride;
     uint16_t *mag, *rank;
     uint32_t *signs, *qidx, *qval, *pidx;
     uint8_t *seen, *live;
-    allocate(c, hdr.reorder_bz, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
+    allocate(c, hdr, work, stride, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
     hdr.q = 1.5 * bound;
     const T q = T(hdr.q);
     const T inv_q = T(1.0 / hdr.q);
@@ -238,17 +245,17 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
 
     // Quantization also reconstructs the coefficients used by the verification IDWT.
     if (c.ndims == 2)
-        dwt2d(input, data, errors, c, hdr.levels_xy);
+        dwt2d(input, data, errors, c, hdr.levels_xy, work, stride);
     else
-        dwt3d(input, data, scratch, errors, c, hdr.levels_xy, hdr.levels_z, dyadic);
+        dwt3d(input, data, scratch, errors, c, hdr.levels_xy, hdr.levels_z, dyadic, work, stride);
     hdr.num_quant_outliers = quantize_morton(data, scratch, c, hdr.reorder_bz, q, inv_q,
                                              rank, mag, signs, qidx, qval, pidx, live);
     const T* reconstructed = c.ndims == 2
-        ? idwt2d(data, scratch, errors, live, c, hdr.levels_xy)
-        : idwt3d(data, scratch, errors, live, hdr.reorder_bz, c, hdr.levels_xy, hdr.levels_z, dyadic);
+        ? idwt2d(data, scratch, errors, live, c, hdr.levels_xy, work, stride)
+        : idwt3d(data, scratch, errors, live, hdr.reorder_bz, c, hdr.levels_xy, hdr.levels_z, dyadic, work, stride);
     hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, pidx, errors, seen);
     order_quant_outliers(qidx, qval, n, hdr.num_quant_outliers, seen, scratch);
-    hdr.wzp_bytes = wzp_encode(mag, signs, n, out + BlobSize, cap - BlobSize);
+    hdr.wzp_bytes = wzp_encode(mag, signs, n, out + BlobSize, cap - BlobSize, reinterpret_cast<uint8_t*>(data));
 
     size_t archive_bytes;
     compress_gather(out, cap, hdr, pidx, errors, qidx, qval, archive_bytes);
@@ -311,11 +318,12 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
 
     const uint8_t *wzp_data, *pwe_index, *pwe_error, *quant_index, *quant_value;
     decompress_scatter(in, size, hdr, wzp_data, pwe_index, pwe_error, quant_index, quant_value);
-    T *data, *scratch, *errors;
+    T *work, *data, *scratch, *errors;
+    size_t stride;
     uint16_t *mag, *rank;
     uint32_t *signs, *qidx, *qval, *pidx;
     uint8_t *seen, *live;
-    allocate(c, hdr.reorder_bz, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
+    allocate(c, hdr, work, stride, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
     wzp_decode(wzp_data, hdr.wzp_bytes, n, mag, signs);
     dequantize_morton(data, c, bz, q, rank, mag, signs, live);
 
@@ -348,8 +356,8 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
     // The two quantization outlier arrays can now serve as IDWT low-band storage.
     T *bands = reinterpret_cast<T *>(qidx);
     T* reconstructed = c.ndims == 2
-        ? idwt2d(data, scratch, bands, live, c, lx, dst)
-        : idwt3d(data, scratch, bands, live, bz, c, lx, lz, dyadic, dst);
+        ? idwt2d(data, scratch, bands, live, c, lx, work, stride, dst)
+        : idwt3d(data, scratch, bands, live, bz, c, lx, lz, dyadic, work, stride, dst);
     apply_pwe(reconstructed, pidx, errors, hdr.num_pwe);
     if (reconstructed != out) {
         if (!all_finite(reconstructed, n)) fail("nonfinite reconstruction");

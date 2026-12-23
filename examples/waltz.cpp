@@ -227,8 +227,6 @@ void decompress(const WaltzConfig& cfg, const char* archive, const char* output,
     }
     std::printf("  Compression Ratio = %.5f\n", double(bytes) / size);
 #else
-    // Validate the host archive once before upload and use the trusted device entry point.
-    WALTZ::validate_archive<T>(comp_data, size, cfg.dimx, cfg.dimy, cfg.dimz);
     T* d_decomp_data = nullptr;
     char* d_comp_data = nullptr;
     WALTZ::gpu::Stream stream;

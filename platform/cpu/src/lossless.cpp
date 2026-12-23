@@ -8,7 +8,7 @@
 
 // Little-endian implementation of the sparse bitplane magnitude/sign
 // bitstream (8192 magnitudes/chunk, 16 chunks/group, LE16 occupancy mask and active LE24 records).
-// Parallel encoding and exact-capacity calls can allocate temporary storage.
+// The caller supplies temporary storage for parallel groups and short output buffers.
 // Invalid arguments, insufficient capacity, and malformed archives throw
 // std::runtime_error. Input/output buffers must not overlap. Output buffers
 // may have been modified when an exception is thrown. The current GPU
@@ -454,52 +454,60 @@ bool decode(const B *in, U n, H *mag, U *sg) {
     return !invalid;
 }
 
-// Each worker emits complete groups. A deterministic byte prefix fixes placement
-// before the final parallel copy, independently of thread count.
-size_t encode(const H *x, const U *s, U n, B *out) {
-    constexpr size_t stride = 131072 * 2 + 16384 + 64;
-    U ng = (size_t(n) + 131071) / 131072;
-    if (omp_get_max_threads() == 1 || ng < 2) return encode_groups(x, s, n, out);
-    B* work = worker_scratch.get<B>(ng * (stride + sizeof(U)));
-    U* sizes = reinterpret_cast<U*>(work + ng * stride);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (U g = 0; g < ng; g++) {
-        U a = g * 131072;
-        sizes[g] = encode_groups(x + a, s + a / 32, std::min(n - a, 131072U), work + stride * g) - 4;
-    }
-    size_t pos = 0;
-    for (U g = 0; g < ng; g++) {
-        if (sizes[g] && pos >= UINT32_MAX) throw std::runtime_error("WZP offset overflow");
-        wr<U>(out + 4 * g, sizes[g] ? U(pos) : ~0U);
-        pos += sizes[g];
-    }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (U g = 0; g < ng; g++)
-        if (sizes[g]) memcpy(out + 4 * ng + rd<U>(out + 4 * g), work + stride * g + 4, sizes[g]);
-    return 4 * ng + pos;
-}
-
+// One group holds 16 chunks of 8192 magnitudes, their sign bits and directory.
+constexpr size_t group_stride = 131072 * 2 + 16384 + 64;
 } // namespace
 
 size_t wzp_max_bytes(uint32_t n) {
     if (n > UINT32_MAX / 2) throw std::runtime_error("WZP element count overflow");
     return WALTZ::lossless::wzp_maxsize(n);
 }
-size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out, size_t cap) {
+
+uint64_t wzp_work_bytes(uint32_t n) {
+    const uint64_t groups = (uint64_t(n) + 131071) / 131072;
+    if (omp_get_max_threads() == 1 || groups < 2) return wzp_max_bytes(n);
+    return groups * (group_stride + sizeof(uint32_t));
+}
+
+size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out, size_t cap,
+                  uint8_t* work) {
     if (!n) return 0;
     if (!x || !s || !out || !cap) throw std::runtime_error("invalid WZP buffers");
     const size_t limit = wzp_max_bytes(n);
-    WALTZ::AlignedBuffer tmp;
-    uint8_t* dst = cap < limit ? tmp.get<uint8_t>(limit) : out;
-    const size_t len = encode(x, s, n, dst);
-    if (len > cap || len > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
-    if (dst != out) memcpy(out, dst, len);
-    return len;
+    const U ng = (size_t(n) + 131071) / 131072;
+    if (omp_get_max_threads() == 1 || ng < 2) {
+        B* dst = cap < limit ? work : out;
+        const size_t len = encode_groups(x, s, n, dst);
+        if (len > cap || len > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
+        if (dst != out) memcpy(out, dst, len);
+        return len;
+    }
+
+    // Each worker emits complete groups. Compute their final offsets before copying.
+    if (cap < 4 * ng) throw std::runtime_error("insufficient WZP capacity");
+    U* sizes = reinterpret_cast<U*>(work + ng * group_stride);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (U g = 0; g < ng; g++) {
+        U a = g * 131072;
+        sizes[g] = encode_groups(x + a, s + a / 32, std::min(n - a, 131072U), work + group_stride * g) - 4;
+    }
+    uint64_t pos = 0;
+    for (U g = 0; g < ng; g++) {
+        wr<U>(out + 4 * g, sizes[g] ? U(pos) : ~0U);
+        pos += sizes[g];
+        if (pos > std::min<size_t>(cap, UINT32_MAX) - 4 * ng)
+            throw std::runtime_error("insufficient WZP capacity");
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (U g = 0; g < ng; g++)
+        if (sizes[g]) memcpy(out + 4 * ng + rd<U>(out + 4 * g), work + group_stride * g + 4, sizes[g]);
+    return 4 * ng + pos;
 }
+
 void wzp_decode(const uint8_t *in, size_t bytes, uint32_t n, uint16_t *x, uint32_t *s) {
     if (!n && !bytes) return;
     if (!n || !in || !x || !s || bytes > wzp_max_bytes(n) || !WALTZ::planes::valid_directory(in, bytes, n))

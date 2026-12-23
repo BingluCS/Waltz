@@ -469,7 +469,7 @@ template <bool I, class E> __global__ void tile(Read<float> src, dim3 n, E dst) 
 } // namespace xy2d
 
 template <bool Inverse, class T, class Emit>
-inline void launch_xy(Read<T> source, dim3 n, Emit emit, cudaStream_t stream) {
+inline void dwt_xy(Read<T> source, dim3 n, Emit emit, cudaStream_t stream) {
     const unsigned columns = (n.x + 55) / 56, rows = (n.y + 7) / 8;
     if constexpr (std::is_same_v<T, float>) {
         if (n.z == 1 && source.full.z == 1 && rows <= 65535 && size_t(source.full.x) * source.full.y <= 0xffffffffu &&
@@ -630,8 +630,7 @@ __global__ void plane_pyramid(const T* __restrict__ input, dim3 n, int levels, E
     }
 }
 
-template <class T, class Emit> inline void launch_finest(const T* src, dim3 n, Emit emit, cudaStream_t stream) {
-    // Same new halo arithmetic, specialized for contiguous finest-level input.
+template <class T, class Emit> inline void idwt_halo(const T* src, dim3 n, Emit emit, cudaStream_t stream) {
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     static thread_local int configured = -1;
     int device = -1;
@@ -656,7 +655,7 @@ template <class T, class Emit> inline void launch_finest(const T* src, dim3 n, E
     halo3d::inverse<Z, T, Emit><<<grid, 256, 65536, stream>>>(src, n.x, n.y, n.z, emit);
 }
 
-template <class T, class Emit> inline void launch_inverse_xyz(Read<T> src, dim3 n, Emit emit, cudaStream_t stream) {
+template <class T, class Emit> inline void idwt_xyz(Read<T> src, dim3 n, Emit emit, cudaStream_t stream) {
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     static thread_local int configured = -1;
     int device = -1;
@@ -866,8 +865,8 @@ __global__ void __launch_bounds__(896, 1) cascade(Read<T> src, dim3 n, int level
     }
 }
 
-template <bool I, class T, class E>
-inline bool try_cascade(Read<T> src, dim3 n, int levels, E emit, cudaStream_t stream, bool dry = false) {
+template <class T, class E>
+static bool can_fuse_z(dim3 n, int levels) {
     if (!std::is_same_v<T, float> || !on_chip_pyramid<T>(levels) || n.y > 8 * 65535u || n.x < 2 || n.y < 2) return false;
     // The uncapped depth test above implies 32 < Z <= 128 for float,
     // so mirror needs at most two folds even on the last strip.
@@ -880,11 +879,11 @@ inline bool try_cascade(Read<T> src, dim3 n, int levels, E emit, cudaStream_t st
         if (cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) return false;
         cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
         cudaFuncAttributes a{};
-        cudaFuncGetAttributes(&a, cascade<I, T, E>);
+        cudaFuncGetAttributes(&a, cascade<true, T, E>);
         cap = shared - int(a.sharedSizeBytes);
         if (a.maxThreadsPerBlock < 2 * 56 * 8) cap = 0;
         if (cap > 0) {
-            auto status = cudaFuncSetAttribute(cascade<I, T, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
+            auto status = cudaFuncSetAttribute(cascade<true, T, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, cap);
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         }
         configured = device;
@@ -900,8 +899,6 @@ inline bool try_cascade(Read<T> src, dim3 n, int levels, E emit, cudaStream_t st
     if (units <= 0 || blocks < size_t(units)) return false;
     const size_t scheduled = ((blocks + units - 1) / units) * units;
     if (size_t(n.x) * n.y * (traffic + 2 * useful) < scheduled * useful * traffic) return false;
-    if (dry) return true;
-    cascade<I><<<dim3((n.x + 55) / 56, (n.y + 7) / 8), 896, bytes, stream>>>(src, n, levels, emit);
     return true;
 }
 
@@ -980,15 +977,146 @@ template <class T, class Emit> __global__ void sparse_xy(Read<T> src, dim3 n, Em
     }
 }
 
-template <class T, class Emit, class Stream> inline void start_sparse_xy(Read<T> src, dim3 n, Emit dst, Stream st) {
+template <class T, class Emit, class Stream> inline void idwt_sparse_xy(Read<T> src, dim3 n, Emit dst, Stream st) {
     const int w = n.z == 1 ? 2 : 4;
     dim3 g(n.z == 1 ? (n.x + 56 * w - 1) / (56 * w) : (n.x + 55) / 56, (n.y + 7) / 8, (n.z + w - 1) / w);
     sparse_xy<T><<<g, 32 * w, 0, st>>>(src, n, dst, WALTZ::sparse::input);
 }
 
+// Plane Z leaves every detail band in data and alternates the low-band destination.
+template <class T>
+static void dwt_z(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lz, gpu::Stream stream) {
+    if (on_chip_pyramid<T>(lz)) {
+        plane_pyramid<false><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
+            input, full, lz, Store<T>{data});
+        return;
+    }
+
+    dim3 active = full;
+    for (int level = 0; level < lz; ++level) {
+        if (std::is_same_v<T, float> && level + 1 < lz && active.z <= 128 && active.z >= 4) {
+            T* lo2 = (level & 1) ? scratch : coefficients;
+            pairz<false, 64, T><<<(active.x * active.y + 63) / 64, 64, 0, stream>>>(
+                input, input, data, active, ZSplit<T>{data, lo2, int((active.z + 3) / 4), level + 2 == lz});
+            active = shrink(shrink(active, 1), 1);
+            input = lo2;
+            ++level;
+            continue;
+        }
+        T* next = (level & 1) ? coefficients : scratch;
+        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+        zline<Z, T, false, ZSplit<T>, 32>
+            <<<dim3((active.x * active.y + 255) / 256, (active.z + 31) / 32), 256, 0, stream>>>(
+                Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
+                ZSplit<T>{data, next, int((active.z + 1) / 2), level + 1 == lz});
+        input = next;
+        active = shrink(active, 1);
+    }
+}
+
+template <class T, class Final>
+static void idwt_z(T* zbase, T* aux, T* scratch, dim3 full, int lz, Final final, gpu::Stream stream) {
+    if (on_chip_pyramid<T>(lz)) {
+        plane_pyramid<true><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
+            zbase, full, lz, final);
+        return;
+    }
+
+    dim3 sizes[CDF97_MAX_LEVELS];
+    dim3 active = full;
+    for (int level = 0; level < lz; ++level) {
+        sizes[level] = active;
+        active = shrink(active, 1);
+    }
+    const T* previous = nullptr;
+    for (int level = lz - 1; level >= 0; --level) {
+        if (std::is_same_v<T, float> && level >= 1 && sizes[level].z <= 64 && sizes[level - 1].z >= 4) {
+            T* out = (level & 1) ? scratch : aux;
+            const T* low = previous ? previous : zbase;
+            if (level == 1)
+                pairz<true, 64, T>
+                    <<<(full.x * full.y + 63) / 64, 64, 0, stream>>>(zbase, low, zbase, sizes[level - 1], final);
+            else
+                pairz<true, 64, T><<<(full.x * full.y + 63) / 64, 64, 0, stream>>>(zbase, low, zbase,
+                                                                                   sizes[level - 1], Store<T>{out});
+            previous = out;
+            --level;
+            continue;
+        }
+        const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
+        T* dst = (level & 1) ? aux : scratch;
+        const dim3 n = sizes[level];
+        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+        const dim3 grid((n.x * n.y + 255) / 256, (n.z + 31) / 32);
+        if (level == 0)
+            zline<Z, T, true, Final, 32><<<grid, 256, 0, stream>>>(read, n, final);
+        else
+            zline<Z, T, true, Store<T>, 32><<<grid, 256, 0, stream>>>(read, n, Store<T>{dst});
+        previous = dst;
+    }
+}
+
+template <CoefficientLayout Layout, class T, class Final>
+static void idwt_finest(T* fine, int lx, dim3 full, Final final, gpu::Stream stream) {
+    if constexpr (Layout == CoefficientLayout::Decode) {
+        const WALTZ::sparse::Map proof = WALTZ::sparse::input;
+        if (proof.live && lx > 1) {
+            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            constexpr int step = std::is_same_v<T, float> ? 2 : 1;
+            constexpr int bytes = 65536;
+            static thread_local int configured = -1;
+            int id;
+            cudaGetDevice(&id);
+            if (configured != id) {
+                const cudaError_t e = cudaFuncSetAttribute(halo3d::skip_i<Z, T, Final>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+                if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+                configured = id;
+            }
+            halo3d::skip_i<Z>
+                <<<dim3((full.x + 55) / 56, (full.y + step * 8 - 1) / (step * 8), (full.z + Z - 1) / Z), 512, bytes,
+                   stream>>>(fine, full.x, full.y, full.z, final, step, proof);
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        // Avoid crowding out concurrent lossless work on complete XY
+        // bricks. The decoder has no concurrent encoder in this stage.
+        constexpr bool repair = Layout == CoefficientLayout::Compression;
+        const bool slide = !repair || ((full.x | full.y) & 15u);
+        if (slide && full.x >= 64 && full.y >= 64 && full.z >= 64 && full.y <= 65535 * 8 &&
+            full.z <= 65535 * 8) {
+            constexpr int Z = 16, bytes = 65536;
+            static thread_local int prev_gpu = -1;
+            int gpu;
+            cudaGetDevice(&gpu);
+            if (prev_gpu != gpu) {
+                const cudaError_t status = cudaFuncSetAttribute(halo3d::slide_i<Z, T, Final>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+                if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+                prev_gpu = gpu;
+            }
+            halo3d::slide_i<Z>
+                <<<dim3((full.x + 55) / 56, (full.y + 15) / 16, (full.z + Z - 1) / Z), 512, bytes, stream>>>(
+                    fine, full.x, full.y, full.z, final, 2);
+            return;
+        }
+    }
+    if constexpr (Layout == CoefficientLayout::Compression) {
+        if (full.x >= 64 && full.y >= 64 && full.z >= 64 && full.y <= 65535 * 8 && full.z <= 65535 * 8) {
+            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            constexpr int R = 8;
+            halo3d::bridge<Z, R><<<dim3((full.x + 55) / 56, (full.y + 8 * R - 1) / (8 * R), (full.z + Z - 1) / Z),
+                                   32 * Z, 0, stream>>>(fine, full.x, full.y, full.z, final);
+            return;
+        }
+    }
+    idwt_halo(fine, full, final, stream);
+}
+
 // Native 2D uses only XY levels. The last level still emits quantized coefficients.
 template <class T, bool Regular>
-void dwt2d(const T* input, T* a, T* b, dim3 full, int levels, gpu::Stream stream) {
+void dwt2d(const T* input, T* data, T* scratch, dim3 full, int levels, gpu::Stream stream) {
     if (!levels) {
         identity<T, true><<<(size_t(full.x) * full.y + 255) / 256, 256, 0, stream>>>(
             Read<T>{input, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
@@ -996,16 +1124,16 @@ void dwt2d(const T* input, T* a, T* b, dim3 full, int levels, gpu::Stream stream
     }
     dim3 active = full;
     for (int level = 0; level < levels; ++level) {
-        T* next = (level & 1) ? a : b;
-        launch_xy<false>(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-                         Quant<T, Regular>{next, full, active, false, level + 1 == levels}, stream);
+        T* next = (level & 1) ? data : scratch;
+        dwt_xy<false>(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
+                      Quant<T, Regular>{next, full, active, false, level + 1 == levels}, stream);
         input = next;
         active = shrink(active, 2);
     }
 }
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt2d(T* coefficients, T* a, T* b, dim3 full, int levels, Final final, gpu::Stream stream) {
+void idwt2d(T* coefficients, T* data, T* scratch, dim3 full, int levels, Final final, gpu::Stream stream) {
     if (!levels) {
         identity<T, false><<<(size_t(full.x) * full.y + 255) / 256, 256, 0, stream>>>(
             Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
@@ -1018,100 +1146,85 @@ void idwt2d(T* coefficients, T* a, T* b, dim3 full, int levels, Final final, gpu
 
     Read<T> read{coefficients, nullptr, full, dim3(0, 0, 0)};
     for (int level = levels - 1; level > 0; --level) {
-        T* dst = (level & 1) ? a : b;
-        launch_xy<true>(read, sizes[level], Store<T>{dst}, stream);
+        T* dst = (level & 1) ? data : scratch;
+        dwt_xy<true>(read, sizes[level], Store<T>{dst}, stream);
         read.low = dst;
         read.low_dims = sizes[level];
     }
     if (Layout == CoefficientLayout::Decode && WALTZ::sparse::input.live)
-        start_sparse_xy(read, full, final, stream);
+        idwt_sparse_xy(read, full, final, stream);
     else
-        launch_xy<true>(read, full, final, stream);
+        dwt_xy<true>(read, full, final, stream);
 }
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* a, T* b, T* coefficients, dim3 full, int lxy, int lz, bool dyadic, gpu::Stream stream) {
-    // Dyadic transforms XYZ together. Plane finishes Z before the XY pyramid.
-    const T* current = input;
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lx, int lz, bool dyadic, gpu::Stream stream) {
+    // Plane finishes Z first. Dyadic applies Z inside each XYZ level.
+    if (!dyadic && lz) {
+        dwt_z(input, data, scratch, coefficients, full, lz, stream);
+        input = data;
+    }
+    if (!lx) {
+        identity<T, true><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
+            Read<T>{input, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
+        return;
+    }
+
     if (dyadic) {
         dim3 active = full;
-        for (int l = 0; l < lxy; ++l) {
-            T* next = (l & 1) ? b : a;
+        for (int level = 0; level < lx; ++level) {
+            T* next = (level & 1) ? scratch : data;
             constexpr int Z = std::is_same_v<T, float> ? 8 : 4;
             const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
-            const auto emit = Quant<T, Regular>{next, full, active, true, l + 1 == lxy};
-            if (l == 0 && lxy > 1) {
+            const Quant<T, Regular> emit{next, full, active, true, level + 1 == lx};
+            if (level == 0 && lx > 1) {
                 // Fine detail coefficients and the working low band occupy disjoint octants.
-                const auto fine = Quant<T, Regular, true>{a, full, active, true, false};
+                const Quant<T, Regular, true> fine{data, full, active, true, false};
                 // Keep the original coalesced, regular FP32 path. Reuse
                 // eight XY planes on partial bricks and on double precision.
                 if ((!Regular || std::is_same_v<T, double>) && active.x >= 64 && active.y >= 16 && active.z >= Z &&
                     active.z <= 65535u * Z && grid.y <= 65535)
                     halo3d::slide_f<Z>
                         <<<dim3(grid.x, grid.y, (grid.z + 3) / 4), 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
-                            current, active.x, active.y, active.z, fine, 4);
+                            input, active.x, active.y, active.z, fine, 4);
                 else
-                    halo3d::forward<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(current, active.x, active.y,
+                    halo3d::forward<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(input, active.x, active.y,
                                                                                             active.z, fine);
-            } else if (l == 0)
+            } else if (level == 0)
                 halo3d::forward<Z>
-                    <<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(current, active.x, active.y, active.z, emit);
+                    <<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(input, active.x, active.y, active.z, emit);
             else
                 forward_xyz<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
-                    Read<T>{current, nullptr, full, dim3(0, 0, 0)}, active, emit);
-            current = next;
+                    Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active, emit);
+            input = next;
             active = shrink(active, 3);
         }
-    } else {
-        // Keep Z subbands in a. Alternate low-band buffers so a CTA
-        // never overwrites a neighboring tile's halo.
-        dim3 active = full;
-        if (on_chip_pyramid<T>(lz)) {
-            plane_pyramid<false><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
-                input, full, lz, Store<T>{a});
-        } else
-            for (int l = 0; l < lz; ++l) {
-                if (std::is_same_v<T, float> && l + 1 < lz && active.z <= 128 && active.z >= 4) {
-                    T* lo2 = (l & 1) ? b : coefficients;
-                    pairz<false, 64, T><<<(active.x * active.y + 63) / 64, 64, 0, stream>>>(
-                        current, current, a, active, ZSplit<T>{a, lo2, int((active.z + 3) / 4), l + 2 == lz});
-                    active = shrink(shrink(active, 1), 1);
-                    current = lo2;
-                    ++l;
-                    continue;
-                }
-                T* next = (l & 1) ? coefficients : b;
-                constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-                zline<Z, T, false, ZSplit<T>, 32>
-                    <<<dim3((active.x * active.y + 255) / 256, (active.z + 31) / 32), 256, 0, stream>>>(
-                        Read<T>{current, nullptr, full, dim3(0, 0, 0)}, active,
-                        ZSplit<T>{a, next, int((active.z + 1) / 2), l + 1 == lz});
-                current = next;
-                active = shrink(active, 1);
-            }
-        current = lz ? a : input;
-        active = full;
-        for (int l = 0; l < lxy; ++l) {
-            T* next = (l & 1) ? a : b;
-            launch_xy<false>(Read<T>{current, nullptr, full, dim3(0, 0, 0)}, active,
-                             Quant<T, Regular>{next, full, active, false, l + 1 == lxy}, stream);
-            current = next;
-            active = shrink(active, 2);
-        }
+        return;
     }
-    if (lxy == 0) {
-        identity<T, true><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
-            Read<T>{current, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
+
+    dim3 active = full;
+    for (int level = 0; level < lx; ++level) {
+        T* next = (level & 1) ? data : scratch;
+        dwt_xy<false>(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
+                      Quant<T, Regular>{next, full, active, false, level + 1 == lx}, stream);
+        input = next;
+        active = shrink(active, 2);
     }
 }
 
 // The last level writes the output or checks it against the input for PWE.
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* a, T* b, dim3 full, int lxy, int lz, bool dyadic, Final final, gpu::Stream stream) {
+void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, bool dyadic, Final final, gpu::Stream stream) {
+    if (!lx && !lz) {
+        identity<T, false><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
+            Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
+        return;
+    }
+
     dim3 sizes[CDF97_MAX_LEVELS];
     dim3 active = full;
-    for (int l = 0; l < lxy; ++l) {
-        sizes[l] = active;
+    for (int level = 0; level < lx; ++level) {
+        sizes[level] = active;
         active = shrink(active, dyadic ? 3 : 2);
     }
     const T* previous = nullptr;
@@ -1119,147 +1232,57 @@ void idwt3d(T* coefficients, T* a, T* b, dim3 full, int lxy, int lz, bool dyadic
         // Quantization and fused WZP decode place the fine details and the
         // coarser coefficients in separate existing workspaces. The penultimate
         // level can now write its full result directly to the fine low octant.
-        T* fine = (Layout == CoefficientLayout::Compression && lxy > 1) ? a : coefficients;
-        const T* coarse = Layout == CoefficientLayout::Compression ? coefficients : a;
+        T* fine = (Layout == CoefficientLayout::Compression && lx > 1) ? data : coefficients;
+        const T* coarse = Layout == CoefficientLayout::Compression ? coefficients : data;
         if constexpr (Layout == CoefficientLayout::Contiguous) {
             // A standalone transform may receive a single conventional coefficient
             // array. Stage its coarse octant before any synthesis writes to it.
-            if (lxy > 1) {
+            if (lx > 1) {
                 const dim3 low = sizes[1];
                 const size_t row_bytes = size_t(full.x) * sizeof(T);
                 cudaMemcpy3DParms copy{};
                 copy.srcPtr = make_cudaPitchedPtr(coefficients, row_bytes, row_bytes, full.y);
-                copy.dstPtr = make_cudaPitchedPtr(a, row_bytes, row_bytes, full.y);
+                copy.dstPtr = make_cudaPitchedPtr(data, row_bytes, row_bytes, full.y);
                 copy.extent = make_cudaExtent(size_t(low.x) * sizeof(T), low.y, low.z);
                 copy.kind = cudaMemcpyDeviceToDevice;
                 const cudaError_t status = cudaMemcpy3DAsync(&copy, stream);
                 if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
             }
         }
-        for (int l = lxy - 1; l >= 1; --l) {
-            const Read<T> read{coarse, previous, full, l + 1 < lxy ? sizes[l + 1] : dim3(0, 0, 0)};
-            T* dst = (l & 1) ? fine : b;
-            launch_inverse_xyz(read, sizes[l], Store<T>{dst}, stream);
+        for (int level = lx - 1; level >= 1; --level) {
+            const Read<T> read{coarse, previous, full, level + 1 < lx ? sizes[level + 1] : dim3(0, 0, 0)};
+            T* dst = (level & 1) ? fine : scratch;
+            idwt_xyz(read, sizes[level], Store<T>{dst}, stream);
             previous = dst;
         }
-        auto proof = WALTZ::sparse::input;
-        bool sparse = proof.live != nullptr;
-        if constexpr (Layout == CoefficientLayout::Decode)
-            if (sparse && lxy > 1) {
-                constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-                const int step =
-                    (std::is_same_v<T, float> && (Layout != CoefficientLayout::Compression || ((full.x | full.y) & 15u))) ? 2 : 1;
-                constexpr int bytes = 65536;
-                static thread_local int configured = -1;
-                int id;
-                cudaGetDevice(&id);
-                if (configured != id) {
-                    auto e = cudaFuncSetAttribute(halo3d::skip_i<Z, T, Final>,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-                    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
-                    configured = id;
-                }
-                halo3d::skip_i<Z>
-                    <<<dim3((full.x + 55) / 56, (full.y + step * 8 - 1) / (step * 8), (full.z + Z - 1) / Z), 512, bytes,
-                       stream>>>(fine, full.x, full.y, full.z, final, step, proof);
-                return;
-            }
-        if constexpr (std::is_same_v<T, float>) {
-            // Avoid crowding out concurrent lossless work on complete XY
-            // bricks. The decoder has no concurrent encoder in this stage.
-            constexpr bool repair = Layout == CoefficientLayout::Compression;
-            const bool slide = !repair || ((full.x | full.y) & 15u);
-            if (slide && lxy && full.x >= 64 && full.y >= 64 && full.z >= 64 && full.y <= 65535 * 8 &&
-                full.z <= 65535 * 8) {
-                constexpr int Z = 16, bytes = 65536;
-                static thread_local int prev_gpu = -1;
-                int gpu;
-                cudaGetDevice(&gpu);
-                if (prev_gpu != gpu) {
-                    auto status = cudaFuncSetAttribute(halo3d::slide_i<Z, T, Final>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-                    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-                    prev_gpu = gpu;
-                }
-                halo3d::slide_i<Z>
-                    <<<dim3((full.x + 55) / 56, (full.y + 15) / 16, (full.z + Z - 1) / Z), 512, bytes, stream>>>(
-                        fine, full.x, full.y, full.z, final, 2);
-                return;
-            }
-        }
-        // Preserve both existing sparse and sliding kernels. Replace only
-        // the original non-sliding, finest-level verification pass.
-        if constexpr (Layout == CoefficientLayout::Compression) {
-            if (lxy && full.x >= 64 && full.y >= 64 && full.z >= 64 && full.y <= 65535 * 8 && full.z <= 65535 * 8) {
-                constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-                constexpr int R = 8;
-                halo3d::bridge<Z, R><<<dim3((full.x + 55) / 56, (full.y + 8 * R - 1) / (8 * R), (full.z + Z - 1) / Z),
-                                       32 * Z, 0, stream>>>(fine, full.x, full.y, full.z, final);
-                return;
-            }
-        }
-        if (lxy) launch_finest(fine, full, final, stream);
-    } else {
-        bool invertAll = lxy && try_cascade<true>(Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, lz, final,
-                                                  stream, true);
-        for (int l = lxy - 1; l >= 0; --l) {
-            const auto read = Read<T>{coefficients, previous, full, l + 1 < lxy ? sizes[l + 1] : dim3(0, 0, 0)};
-            // When Z follows, keep its immutable full-volume input in a.
-            T* dst = (lz && !invertAll) ? ((l & 1) ? b : a) : ((l & 1) ? a : b);
-            const dim3 n = sizes[l];
-            if (invertAll && l == 0 && try_cascade<true>(read, n, lz, final, stream)) return;
-            if (Layout == CoefficientLayout::Decode && l == 0 && WALTZ::sparse::input.live) {
-                if (!lz)
-                    start_sparse_xy(read, n, final, stream);
-                else
-                    start_sparse_xy(read, n, Store<T>{dst}, stream);
-            } else if (l == 0 && !lz)
-                launch_xy<true>(read, n, final, stream);
-            else
-                launch_xy<true>(read, n, Store<T>{dst}, stream);
-            previous = dst;
-        }
-        T* zbase = lxy ? a : coefficients;
-        T* aux = lxy ? coefficients : a;
-        active = full;
-        for (int l = 0; l < lz; ++l) {
-            sizes[l] = active;
-            active = shrink(active, 1);
-        }
-        previous = nullptr;
-        if (on_chip_pyramid<T>(lz)) {
-            plane_pyramid<true><<<(full.x * full.y + 31) / 32, 64, pyramid_elements(full.z) * sizeof(T), stream>>>(
-                zbase, full, lz, final);
-        } else
-            for (int l = lz - 1; l >= 0; --l) {
-                if (std::is_same_v<T, float> && l >= 1 && sizes[l].z <= 64 && sizes[l - 1].z >= 4) {
-                    T* out = (l & 1) ? b : aux;
-                    const T* low = previous ? previous : zbase;
-                    if (l == 1)
-                        pairz<true, 64, T>
-                            <<<(full.x * full.y + 63) / 64, 64, 0, stream>>>(zbase, low, zbase, sizes[l - 1], final);
-                    else
-                        pairz<true, 64, T><<<(full.x * full.y + 63) / 64, 64, 0, stream>>>(zbase, low, zbase,
-                                                                                           sizes[l - 1], Store<T>{out});
-                    previous = out;
-                    --l;
-                    continue;
-                }
-                const auto read = Read<T>{zbase, previous, full, l + 1 < lz ? sizes[l + 1] : dim3(0, 0, 0)};
-                T* dst = (l & 1) ? aux : b;
-                const dim3 n = sizes[l];
-                constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-                const dim3 grid((n.x * n.y + 255) / 256, (n.z + 31) / 32);
-                if (l == 0)
-                    zline<Z, T, true, Final, 32><<<grid, 256, 0, stream>>>(read, n, final);
-                else
-                    zline<Z, T, true, Store<T>, 32><<<grid, 256, 0, stream>>>(read, n, Store<T>{dst});
-                previous = dst;
-            }
+        idwt_finest<Layout>(fine, lx, full, final, stream);
+        return;
     }
-    if (lxy == 0 && lz == 0)
-        identity<T, false><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
-            Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
+
+    const bool fuse_z = lx && can_fuse_z<T, Final>(full, lz);
+    for (int level = lx - 1; level >= 0; --level) {
+        const Read<T> read{coefficients, previous, full, level + 1 < lx ? sizes[level + 1] : dim3(0, 0, 0)};
+        // When Z follows, keep its immutable full-volume input in data.
+        T* dst = (lz && !fuse_z) ? ((level & 1) ? scratch : data) : ((level & 1) ? data : scratch);
+        const dim3 n = sizes[level];
+        if (level == 0 && fuse_z) {
+            const dim3 grid((n.x + 55) / 56, (n.y + 7) / 8);
+            cascade<true><<<grid, 2 * 56 * 8, 56 * 8 * n.z * sizeof(T), stream>>>(read, n, lz, final);
+            return;
+        }
+        if (Layout == CoefficientLayout::Decode && level == 0 && WALTZ::sparse::input.live) {
+            if (!lz)
+                idwt_sparse_xy(read, n, final, stream);
+            else
+                idwt_sparse_xy(read, n, Store<T>{dst}, stream);
+        } else if (level == 0 && !lz)
+            dwt_xy<true>(read, n, final, stream);
+        else
+            dwt_xy<true>(read, n, Store<T>{dst}, stream);
+        previous = dst;
+    }
+    if (lz)
+        idwt_z(lx ? data : coefficients, lx ? coefficients : data, scratch, full, lz, final, stream);
 }
 
 template void dwt2d<float, true>(const float*, float*, float*, dim3, int, gpu::Stream);

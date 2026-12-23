@@ -5,8 +5,7 @@
 #include <cstdint>
 #include <cstring>
 
-// Bounded host-side parser for files and CPU input. The device codec can then
-// access the compact directory without speculative reads across section ends.
+// Host-side parser for CPU decoding and explicit archive validation.
 namespace WALTZ::planes {
 template <typename T> inline T read(const uint8_t *p) {
     T v;
@@ -80,18 +79,22 @@ inline bool count_signs(const uint8_t *p, size_t bytes, uint32_t count, unsigned
             if (!mask || (!ones && end - lit < __builtin_popcount(mask))) return false;
             for (; mask; mask &= mask - 1) nz[__builtin_ctz(mask)] |= ones ? 255 : *lit++;
         }
-        for (unsigned i = 0; i < 8; ++i) {
-            auto v = read<uint32_t>(nz + 4 * i);
-            unsigned first = tile * 256 + i * 32;
-            if (v && (first >= count || (count - first < 32 && (v >> (count - first))))) return false;
-            signs += __builtin_popcount(v);
+        // Only the last, partial tile can have bits outside the field.
+        const unsigned remaining = count - tile * 256;
+        if (remaining < 256) {
+            const unsigned tail = remaining / 8;
+            if (nz[tail] >> (remaining % 8)) return false;
+            for (unsigned i = tail + 1; i < sizeof(nz); ++i)
+                if (nz[i]) return false;
         }
+        for (unsigned i = 0; i < sizeof(nz); i += sizeof(uint64_t))
+            signs += __builtin_popcountll(read<uint64_t>(nz + i));
     }
     return lit == end;
 }
 
-// CPU decode validates plane literals and sign usage during expansion. File
-// readers and device callers also need a full check before launching work.
+// CPU decode checks literals and signs during expansion. The standalone
+// host validator checks them here.
 template <bool CheckPayload>
 inline bool check(const uint8_t *in, size_t bytes, uint32_t n) {
     if (!n) return bytes == 0;

@@ -20,19 +20,9 @@ static bool ordered_wire(const std::vector<uint8_t>& wire, uint32_t n) {
     return true;
 }
 
-static void check_workspace(uint32_t n, const uint8_t* previous, uint32_t capacity) {
-    if (WALTZ::lossless::wzp_capacity < n || (capacity >= n && previous != WALTZ::lossless::wzp_buffer))
-        throw std::runtime_error("workspace capacity/reuse mismatch");
-    const void* slices[] = {WALTZ::lossless::wzp_slots, WALTZ::lossless::wzp_sign_slots, WALTZ::lossless::wzp_buffer,
-                            WALTZ::lossless::wzp_group_done, WALTZ::lossless::wzp_group_carry};
-    for (const auto* p : slices)
-        if (!p || (reinterpret_cast<uintptr_t>(p) & 255u))
-            throw std::runtime_error("unaligned WZP slab slice");
-}
-
 enum Pattern { Zero, Sparse, Dense, EmptyGroups, ZeroTail };
 
-static void run(waltz_test::Encoder& encoder, WALTZ::gpu::Stream stream, uint32_t n,
+static void run(WALTZ::gpu::Stream stream, uint32_t n,
                 Pattern pattern, unsigned offset, unsigned repeats) {
     std::vector<uint16_t> input(n);
     std::vector<uint32_t> signs((n + 31) / 32);
@@ -56,18 +46,18 @@ static void run(waltz_test::Encoder& encoder, WALTZ::gpu::Stream stream, uint32_
     const size_t capacity = WALTZ::lossless::wzp_maxsize(n);
     Device<uint16_t> src(n + offset);
     Device<uint32_t> bits(signs.size());
-    Device<uint8_t> external(capacity);
+    Device<uint8_t> external(capacity), work(WALTZ::lossless::wzp_work_bytes(n));
+    Device<uint32_t> result(1);
     waltz_test::FusedLine line(n);
     src.load(input, offset);
     bits.load(signs);
     std::vector<uint8_t> reference;
     for (unsigned rep = 0; rep < repeats; ++rep) {
-        const auto* previous = WALTZ::lossless::wzp_buffer;
-        const auto previous_capacity = WALTZ::lossless::wzp_capacity;
-        auto* archive = rep % 2 && pattern != ZeroTail ? external.p : nullptr;
-        const size_t bytes = encoder.encode(src.p + offset, bits.p, n, stream, archive, capacity);
-        check_workspace(n, previous, previous_capacity);
-        if (!archive) archive = WALTZ::lossless::wzp_buffer;
+        uint8_t* archive = external.p;
+        WALTZ::lossless::wzp_encode(src.p + offset, bits.p, n, archive, work.p, result.p, stream);
+        uint32_t bytes;
+        check(WALTZ_GPU(MemcpyAsync)(&bytes, result.p, sizeof(bytes), WALTZ_GPU(MemcpyDeviceToHost), stream));
+        check(WALTZ_GPU(StreamSynchronize)(stream));
         if (bytes > capacity) throw std::runtime_error("WZP size exceeds capacity");
         std::vector<uint8_t> wire(bytes);
         check(WALTZ_GPU(Memcpy)(wire.data(), archive, bytes, WALTZ_GPU(MemcpyDeviceToHost)));
@@ -84,10 +74,9 @@ static void run(waltz_test::Encoder& encoder, WALTZ::gpu::Stream stream, uint32_
 int main(int argc, char**) try {
     WALTZ::gpu::Stream stream;
     check(WALTZ_GPU(StreamCreateWithFlags)(&stream, WALTZ_GPU(StreamNonBlocking)));
-    waltz_test::Encoder encoder;
-    // Grow, reuse unchanged capacity, shrink, then grow again.
+    // Reuse each scratch allocation for three encodes, including partial last chunks.
     for (uint32_t n : {33U, 8193U, 8193U, 257U, 262147U, 65U})
-        run(encoder, stream, n, ZeroTail, 0, 3);
+        run(stream, n, ZeroTail, 0, 3);
 
     const unsigned repeats = argc > 1 ? 3 : 9; // Short sanitizer run.
     constexpr uint32_t stress = 65U * 16U * 8192U + 1U;
@@ -97,7 +86,7 @@ int main(int argc, char**) try {
         for (auto pattern : {Zero, Sparse, Dense, EmptyGroups}) {
             if (n == stress && pattern != EmptyGroups) continue;
             for (unsigned offset : {0U, 1U}) {
-                run(encoder, stream, n, pattern, offset, repeats);
+                run(stream, n, pattern, offset, repeats);
                 ++cases;
             }
         }

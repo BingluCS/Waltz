@@ -1,5 +1,6 @@
 // Check fused inverse reorder/dequant against an independent CPU octree traversal.
-#include "fused_line.hpp"
+#include "lossless.cuh"
+#include "gpu_test.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,7 @@ using waltz_test::Device;
 template <typename T>
 static unsigned run(bool small) {
     using namespace WALTZ::lossless;
-    waltz_test::Encoder encoder;
+    Device<uint32_t> bytes(1);
     unsigned cases = 0;
     for (dim3 dims : {dim3(1, 1, 1), dim3(7, 9, 3), dim3(33, 17, 5),
                       dim3(65, 49, 37), dim3(128, 128, 32), dim3(129, 113, 67)}) {
@@ -46,6 +47,7 @@ static unsigned run(bool small) {
             Device<uint16_t> input(n);
             Device<uint32_t> signs(sign_words), table(8U * 256U * bz);
             Device<T> output(n + 1U);
+            Device<uint8_t> archive(wzp_maxsize(n)), work(wzp_work_bytes(n));
             build_morton_table<true><<<dim3(bz, 8), 256>>>(
                 table.p, bz, dims);
             check(WALTZ_GPU(GetLastError)());
@@ -68,14 +70,13 @@ static unsigned run(bool small) {
                 }
                 input.load(values);
                 signs.load(bits);
-                encoder.encode(input.p, signs.p, n);
+                wzp_encode(input.p, signs.p, n, archive.p, work.p, bytes.p, nullptr);
                 // Exercise the regular-bz2 zero-store path with both allocation
                 // bases and naturally T-aligned subviews (not 16-byte aligned).
                 for (unsigned shift = 0; shift < (bz == 2U ? 2U : 1U); ++shift) {
                     T* const destination = output.p + shift;
                     check(WALTZ_GPU(Memset)(destination, 0xff, n * sizeof(T)));
-                    wzp_decode_reordered<T>(WALTZ::lossless::wzp_buffer, n, destination,
-                                            table.p, q, dims, bz, nullptr);
+                    wzp_decode<T>(archive.p, n, destination, table.p, q, dims, bz, nullptr, nullptr);
                     output.read(actual, shift);
                     for (uint32_t i = 0; i < n; ++i) {
                         if (actual[i] != expected[i]) {

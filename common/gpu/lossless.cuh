@@ -8,58 +8,14 @@
 
 namespace WALTZ::lossless {
 
-// Cached device storage and events shared by serialized WZP calls.
-#if WALTZ_HIP
-inline uint32_t wzp_workers = 0;
-#else
-inline uint32_t* wzp_host_payload = nullptr;
-#endif
-inline int wzp_device = -1;
-inline uint32_t wzp_capacity = 0;
-inline unsigned char* wzp_slots = nullptr;
-inline unsigned char* wzp_sign_slots = nullptr;
-inline unsigned char* wzp_buffer = nullptr;
-inline uint32_t* wzp_group_done = nullptr;
-inline unsigned long long* wzp_group_carry = nullptr;
-inline size_t wzp_buffer_bytes = 0;
-inline WALTZ::gpu::Event wzp_begin = nullptr;
-inline WALTZ::gpu::Event wzp_end = nullptr;
-inline size_t wzp_payload_offset = 0;
+// Each encoder writes its final group directory and payload into the caller's archive.
+// The four-byte result includes both. The decoder needs no encoder storage.
+void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* archive,
+                uint8_t* work, uint32_t* bytes, gpu::Stream stream);
 
-inline double wzp_elapsed() {
-    float ms;
-    gpu::check(WALTZ_GPU(EventElapsedTime)(&ms, wzp_begin, wzp_end));
-    return ms;
-}
-
-// Waltz Zero-aware Parallel magnitude codec.  The archive is chunk independent:
-// groups of 16 have a LE32 offset or UINT32_MAX for an empty group. Each active
-// group starts with a LE16 mask and one LE24 record per set bit.
-// Nonzero chunks use the fast bit-plane sparse
-// hierarchy.  All metadata and payload remain device resident.
-// Encode into a caller-owned, 8-byte aligned archive payload or use
-// the internal slab when archive is null.
-#if WALTZ_HIP
-// HIP joins the payload length with the caller's other device counters.
-// When ready is provided, the producer signals after preparing the input.
-void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n, gpu::Stream stream, uint32_t* payload_bytes,
-                 unsigned char* archive, size_t capacity, gpu::Stream producer = nullptr, gpu::Event ready = nullptr);
-size_t wzp_encoded_size(uint32_t payload_bytes);
-#else
-void encode_into(const uint16_t* input, const uint32_t* signs, uint32_t n, gpu::Stream stream, unsigned char* archive,
-                 size_t capacity);
-// Finish host readback before another operation reuses the events.
-size_t finish_encode(double* ms = nullptr);
-#endif
-
-// Decode magnitudes and signs directly into dequantized coefficients.
-// A non-null ms waits for completion. Otherwise the caller orders consumers.
-// offset_table is rank -> row-major offset: slot 0 for regular bricks, slots
-// 1..7 for short X/Y/Z combinations, each with stride 256*block_z entries.
-// Edge-capable calls require the matching edge slots to have been built.
-template <class T>
-void wzp_decode_reordered(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q, dim3 dims,
-                          uint32_t bz, double* ms, gpu::Stream stream = 0);
+template<class T>
+void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
+                dim3 dims, uint32_t bz, T* coarse, gpu::Stream stream);
 
 // Select the original coefficient workspace for the low octant. Keeping the
 // remaining details in the fine buffer permits out-of-place coarse synthesis.
@@ -68,10 +24,6 @@ template <class T> __device__ __forceinline__ T* dyadic_coefficient(T* fine, T* 
     const bool low = pos - row * n.x < n.x - n.x / 2 && row - z * n.y < n.y - n.y / 2 && z < n.z - n.z / 2;
     return (low ? coarse : fine) + pos;
 }
-// workspace contains two adjacent n-element arrays, for fine and coarse bands.
-template <class T>
-void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace, const uint32_t* offsets, T q, dim3 dims,
-                       uint32_t bz, gpu::Stream stream);
 
 // Slot 0 is regular. Bits 0, 1 and 2 select clipped X, Y and Z extents.
 // The table stride is always the size of a complete brick.
@@ -95,7 +47,6 @@ static __global__ void build_morton_table(std::conditional_t<Inverse, uint32_t, 
         table[i] = rank;
 }
 
-namespace {
 using byte = unsigned char;
 constexpr int CS = 16 * 1024;
 constexpr int TPB = 512;
@@ -105,6 +56,15 @@ constexpr uint32_t SIGN_SLOT_BYTES = ELEMS_PER_CHUNK / 8;
 constexpr uint32_t TEMP_BYTES = 3u * 1024u;
 constexpr uint32_t STORAGE_BYTES = 2u * CS + TEMP_BYTES;
 
+// Magnitudes, signs, 3-byte chunk records, group completions, prefix sums and a work ticket.
+inline size_t wzp_work_bytes(uint32_t n) {
+    const size_t chunks = (size_t(n) + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
+    const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+    return chunks * (CS + SIGN_SLOT_BYTES) + align_bytes(chunks * 3, 256) +
+           align_bytes(groups * sizeof(uint32_t), 256) + (groups + 1) * sizeof(unsigned long long);
+}
+
+namespace {
 __device__ __forceinline__ uint32_t load_meta24(const byte* meta, uint32_t chunk) {
     meta += static_cast<size_t>(chunk) * 3u;
     return static_cast<uint32_t>(meta[0]) | (static_cast<uint32_t>(meta[1]) << 8u) |

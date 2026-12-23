@@ -11,86 +11,80 @@
 
 namespace WALTZ {
 
-// Reuse only temporary storage, never coefficients or results. Calls already
-// synchronize before returning; the next call overwrites all required contents.
-class CompressionWorkspace {
-    const unsigned timer_count;
-    char* data = nullptr;
-    size_t capacity = 0;
+// Each calling thread owns one allocation on its current device. The public
+// API joins both streams before the next call can reuse any of this space.
+class DeviceBuffer {
     int device = -1;
+    char* data = nullptr;
+    dim3 dims{0, 0, 0};
+    unsigned bz = 0;
 
     void release() {
-        if (data == nullptr)
-            return;
-        int previous = 0;
-        if (WALTZ_GPU(GetDevice)(&previous) == WALTZ_GPU(Success)) {
-            (void)WALTZ_GPU(SetDevice)(device);
-            delete[] timers;
-            (void)WALTZ_GPU(Free)(data);
-            (void)WALTZ_GPU(SetDevice)(previous);
-        }
-        timers = nullptr;
+        int previous;
+        if (device < 0 || WALTZ_GPU(GetDevice)(&previous) != WALTZ_GPU(Success)) return;
+        (void)WALTZ_GPU(SetDevice)(device);
+        if (stream) (void)WALTZ_GPU(StreamDestroy)(stream);
+        delete[] timers;
+#if WALTZ_HIP
+        if (counts) (void)hipHostFree(counts);
+#else
+        if (counts) (void)cudaFreeHost(counts);
+#endif
+        if (data) (void)WALTZ_GPU(Free)(data);
+        if (overflow) (void)WALTZ_GPU(Free)(overflow);
+        (void)WALTZ_GPU(SetDevice)(previous);
         data = nullptr;
-        capacity = 0;
+        overflow = nullptr;
+        capacity = overflow_bytes = 0;
+        timers = nullptr;
+        stream = nullptr;
+        counts = nullptr;
+        device = -1;
     }
 
   public:
+    size_t capacity = 0;
     gpu::Timer* timers = nullptr;
-    // Dimensions of the rank or offset table stored at the start of this buffer.
-    dim3 dims{0, 0, 0};
-    uint32_t bz = 0;
+    gpu::Stream stream = nullptr;
+    unsigned* counts = nullptr;
+    uint8_t* overflow = nullptr;
+    size_t overflow_bytes = 0;
+    bool has_rank = false, has_offsets = false;
 
-    explicit CompressionWorkspace(unsigned count = 0) : timer_count(count) {}
-    CompressionWorkspace(const CompressionWorkspace&) = delete;
-    CompressionWorkspace& operator=(const CompressionWorkspace&) = delete;
-    ~CompressionWorkspace() { release(); }
+    DeviceBuffer() = default;
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    ~DeviceBuffer() { release(); }
 
-    char* reserve(size_t bytes) {
-        int current = 0;
+    // Large arrays start at the allocation base. Morton tables occupy the tail,
+    // so switching between compression and decompression preserves both tables.
+    char* reserve(size_t bytes, dim3 shape = dim3(0, 0, 0), unsigned depth = 0) {
+        int current;
         gpu::check(WALTZ_GPU(GetDevice)(&current));
-        if (device != current || capacity < bytes) {
+        if (current != device) {
             release();
-            bz = 0;
             device = current;
+        }
+        if (bytes > capacity) {
+            if (data) gpu::check(WALTZ_GPU(Free)(data));
+            data = nullptr;
+            capacity = 0;
+            bz = 0;
+            bytes = align_bytes(bytes, 256);
             gpu::check(WALTZ_GPU(Malloc)(reinterpret_cast<void**>(&data), bytes));
             capacity = bytes;
         }
-        if (timer_count && !timers) timers = new gpu::Timer[timer_count];
+        if (depth && (depth != bz || shape.x != dims.x || shape.y != dims.y || shape.z != dims.z)) {
+            has_rank = has_offsets = false;
+            dims = shape;
+            bz = depth;
+        }
+        if (depth && !timers) timers = new gpu::Timer[5];
         return data;
     }
 };
 
-static thread_local CompressionWorkspace compression_workspace(WALTZ_HIP ? 3 : 2);
-
-// The API joins this stream before returning. Reusing its handles does not
-// cache reconstruction or coefficients, and avoids per-call create/destroy.
-struct CompressionOverlap {
-    gpu::Stream stream=nullptr;
-    gpu::Event begin=nullptr, done=nullptr;
-    int device=-1;
-    void release() {
-        if(device<0) return;
-        int previous=0;
-        if(WALTZ_GPU(GetDevice)(&previous)==WALTZ_GPU(Success)) {
-            (void)WALTZ_GPU(SetDevice)(device);
-            if(begin) (void)WALTZ_GPU(EventDestroy)(begin);
-            if(done) (void)WALTZ_GPU(EventDestroy)(done);
-            if(stream) (void)WALTZ_GPU(StreamDestroy)(stream);
-            (void)WALTZ_GPU(SetDevice)(previous);
-        }
-        stream=nullptr;begin=nullptr;done=nullptr;device=-1;
-    }
-    ~CompressionOverlap(){release();}
-    void ensure() {
-        int current=-1;gpu::check(WALTZ_GPU(GetDevice)(&current));
-        if(current==device && stream && begin && done) return;
-        release();device=current;
-        gpu::check(WALTZ_GPU(StreamCreateWithFlags)(&stream,WALTZ_GPU(StreamNonBlocking)));
-        gpu::check(WALTZ_GPU(EventCreate)(&begin));
-        gpu::check(WALTZ_GPU(EventCreate)(&done));
-    }
-};
-static thread_local CompressionOverlap compression_overlap;
+static thread_local DeviceBuffer storage;
 
 } // namespace WALTZ
 
@@ -184,11 +178,11 @@ template <typename T>
 static void compress_gather(void* output, size_t capacity, uint32_t element_count,
                             const WaltzHeader& hdr, const uint32_t* pwe_index,
                             const T* pwe_error, const uint32_t* quant_index,
-                            const int32_t* quant_value, gpu::Stream stream,
+                            const int32_t* quant_value, uint8_t* work, size_t work_bytes,
+                            gpu::Stream stream,
                             float& pack_ms, size_t& archive_bytes) {
     const uint32_t pwe_count = hdr.num_pwe;
     const uint32_t qout_count = hdr.num_quant_outliers;
-    static thread_local CompressionWorkspace sort_scratch, packed_scratch, quant_scratch;
     const size_t value_bytes = size_t(pwe_count) * sizeof(T);
     const size_t index_span = align_bytes(size_t(pwe_count) * sizeof(uint32_t), alignof(T));
     const size_t native_bytes = index_span + value_bytes;
@@ -198,30 +192,57 @@ static void compress_gather(void* output, size_t capacity, uint32_t element_coun
     const bool preflight = native_bytes > capacity - fixed_bytes || value_bytes > UINT32_MAX;
     const bool try_packing = native_bytes > 24;
     if (preflight && !try_packing) throw std::runtime_error("GPU archive capacity too small");
-    const unsigned ng=packed_pwe::groups(pwe_count);
-    unsigned packed_bytes=0;
-    uint8_t* slots=nullptr;
-    unsigned* offsets=nullptr;
-    if(pwe_count>1) {
-        const size_t sizes_at = native_bytes + size_t(ng) * packed_pwe::slot_bytes<T>;
-        const size_t scratch_bytes = try_packing ? sizes_at + (2 * size_t(ng) + 1) * 4 : native_bytes;
-        auto* work = reinterpret_cast<uint8_t*>(packed_scratch.reserve(scratch_bytes));
-        auto* keys = reinterpret_cast<unsigned*>(work);
-        auto* vals = reinterpret_cast<T*>(work + index_span);
-        gpu::check(native_repairs::write_pairs(pwe_index,pwe_error,pwe_count,element_count,
-            work,work+index_span,sort_scratch,stream));
-        pwe_index = keys;
-        pwe_error = vals;
+    const unsigned ng = packed_pwe::groups(pwe_count);
+    const size_t sizes_at = native_bytes + size_t(ng) * packed_pwe::slot_bytes<T>;
+    const size_t packed_span = try_packing ? sizes_at + (2 * size_t(ng) + 1) * sizeof(unsigned) : native_bytes;
+    const size_t quant_at = pwe_count > 1 ? align_bytes(packed_span, 256) : 0;
+    const size_t required = quant_at + (qout_count > 1 ? 2 * quant_bytes : 0);
+
+    // Both queues have finished. Reuse the wavelet and WZP space for sorted records.
+    // An exceptionally dense repair list can be larger than the transform itself.
+    const int end_bit = element_count > 1 ? 32 - __builtin_clz(element_count - 1U) : 1;
+    size_t sort_bytes = 0;
+    if (pwe_count > native_repairs::tile_capacity)
+        gpu::check(native_repairs::radix::DeviceRadixSort::SortPairs(
+            nullptr, sort_bytes, pwe_index, static_cast<uint32_t*>(nullptr),
+            pwe_error, static_cast<T*>(nullptr), pwe_count, 0, end_bit, stream));
+    if (qout_count > native_repairs::tile_capacity) {
+        size_t bytes = 0;
+        gpu::check(native_repairs::radix::DeviceRadixSort::SortPairs(
+            nullptr, bytes, quant_index, static_cast<uint32_t*>(nullptr),
+            quant_value, static_cast<int32_t*>(nullptr), qout_count, 0, end_bit, stream));
+        sort_bytes = std::max(sort_bytes, bytes);
+    }
+    const size_t sort_at = align_bytes(required, 256);
+    if (sort_at + sort_bytes > work_bytes) {
+        if (sort_at + sort_bytes > storage.overflow_bytes) {
+            if (storage.overflow) gpu::check(WALTZ_GPU(Free)(storage.overflow));
+            storage.overflow = nullptr;
+            storage.overflow_bytes = 0;
+            gpu::check(WALTZ_GPU(Malloc)(&storage.overflow, sort_at + sort_bytes));
+            storage.overflow_bytes = sort_at + sort_bytes;
+        }
+        work = storage.overflow;
+    }
+    gpu::Timer& pack_timer = storage.timers[4];
+    unsigned packed_bytes = 0;
+    uint8_t* slots = nullptr;
+    unsigned* offsets = nullptr;
+    if (pwe_count > 1) {
+        gpu::check(native_repairs::write_pairs(pwe_index, pwe_error, pwe_count, end_bit,
+            work, work + index_span, work + sort_at, sort_bytes, stream));
+        pwe_index = reinterpret_cast<unsigned*>(work);
+        pwe_error = reinterpret_cast<T*>(work + index_span);
         if (try_packing) {
             slots = work + native_bytes;
-            auto* sizes = reinterpret_cast<unsigned*>(work + sizes_at);
+            unsigned* sizes = reinterpret_cast<unsigned*>(work + sizes_at);
             offsets = sizes + ng;
             if (!WALTZ_HIP || Waltz_report_enabled)
-                gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.begin, stream));
-            packed_pwe::encode_groups<T><<<ng,128,0,stream>>>(keys, vals, pwe_count, slots, sizes);
+                pack_timer.start(stream);
+            packed_pwe::encode_groups<T><<<ng,128,0,stream>>>(pwe_index, pwe_error, pwe_count, slots, sizes);
             packed_pwe::directory<<<1,256,0,stream>>>(sizes, offsets, ng);
             if (!WALTZ_HIP || Waltz_report_enabled)
-                gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.done, stream));
+                pack_timer.record_stop(stream);
         }
     }
     // Only tight buffers and oversized native sections need an early size read.
@@ -235,9 +256,9 @@ static void compress_gather(void* output, size_t capacity, uint32_t element_coun
             throw std::runtime_error("GPU archive capacity too small");
     }
     if (qout_count > 1) {
-        auto* q = reinterpret_cast<uint8_t*>(quant_scratch.reserve(2 * quant_bytes));
-        gpu::check(native_repairs::write_pairs(quant_index, quant_value, qout_count, element_count,
-            q, q + quant_bytes, sort_scratch, stream));
+        uint8_t* q = work + quant_at;
+        gpu::check(native_repairs::write_pairs(quant_index, quant_value, qout_count, end_bit,
+            q, q + quant_bytes, work + sort_at, sort_bytes, stream));
         quant_index = reinterpret_cast<const unsigned*>(q);
         quant_value = reinterpret_cast<const int*>(q + quant_bytes);
     }
@@ -245,10 +266,12 @@ static void compress_gather(void* output, size_t capacity, uint32_t element_coun
         static_cast<unsigned char*>(output), hdr, ng, slots, offsets, pwe_index, pwe_error,
         quant_index, quant_value);
     gpu::check(WALTZ_GPU(GetLastError)());
-    if(offsets && !preflight)gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes,offsets+ng,4,WALTZ_GPU(MemcpyDeviceToHost),stream));
+    if (offsets && !preflight)
+        gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes, offsets + ng, sizeof(unsigned),
+                                          WALTZ_GPU(MemcpyDeviceToHost), stream));
     gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
     if (offsets && (!WALTZ_HIP || Waltz_report_enabled))
-        gpu::check(WALTZ_GPU(EventElapsedTime)(&pack_ms, compression_overlap.begin, compression_overlap.done));
+        pack_ms = float(pack_timer.elapsed_ready());
     archive_bytes = fixed_bytes + (packed_bytes ? std::min(align_bytes(packed_bytes), native_bytes) : native_bytes);
 }
 

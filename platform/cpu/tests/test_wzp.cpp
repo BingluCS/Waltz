@@ -14,6 +14,7 @@ namespace {
 
 using waltz_cpu_detail::wzp_decode;
 using waltz_cpu_detail::wzp_encode;
+using waltz_cpu_detail::wzp_work_bytes;
 using waltz_cpu_detail::wzp_max_bytes;
 
 void require(bool condition, const char* message) {
@@ -51,9 +52,11 @@ std::uint32_t random_word(std::uint32_t& state) {
 std::vector<std::uint8_t> encode(const std::vector<std::uint16_t>& mag,
                                const std::vector<std::uint32_t>& signs) {
     std::vector<std::uint8_t> archive(wzp_max_bytes(static_cast<std::uint32_t>(mag.size())), 0xa5);
+    std::uint8_t* work = new std::uint8_t[wzp_work_bytes(mag.size())];
     const std::size_t bytes = wzp_encode(mag.data(), signs.data(),
                                        static_cast<std::uint32_t>(mag.size()),
-                                       archive.data(), archive.size());
+                                       archive.data(), archive.size(), work);
+    delete[] work;
     archive.resize(bytes);
     return archive;
 }
@@ -143,10 +146,23 @@ void round_trips() {
             if (n > 16u * 8192u)
                 check_decode(reverse_groups(archive, n), mag, signs);
             if (n != 0) {
-                std::vector<std::uint8_t> exact(archive.size());
-                require(wzp_encode(mag.data(), signs.data(), n, exact.data(), exact.size()) == exact.size(),
+                const size_t bytes = archive.size();
+                std::vector<std::uint8_t> exact(bytes + 2, 0x5a);
+                std::uint8_t* work = new std::uint8_t[wzp_work_bytes(n)];
+                require(wzp_encode(mag.data(), signs.data(), n, exact.data() + 1, bytes, work) == bytes,
                         "exact-capacity output rejected");
-                require(exact == archive, "exact-capacity output differs");
+                require(std::equal(archive.begin(), archive.end(), exact.begin() + 1) &&
+                        exact.front() == 0x5a && exact.back() == 0x5a, "exact-capacity output differs");
+                exact[bytes] = 0x5a;
+                bool rejected = false;
+                try {
+                    wzp_encode(mag.data(), signs.data(), n, exact.data() + 1, bytes - 1, work);
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                delete[] work;
+                require(rejected && exact.front() == 0x5a && exact[bytes] == 0x5a,
+                        "undersized output accepted or overwritten");
             }
             ++cases;
         }
@@ -156,6 +172,20 @@ void round_trips() {
 }
 
 void malformed_tests() {
+    // One active tile, one literal bit plane. The first bit beyond the field
+    // must be rejected, even when it shares a byte with the last valid bit.
+    for (unsigned count = 1; count <= 256; ++count) {
+        uint8_t plane[6 + 32] = {1, 0, 0, 0, 0, 1};
+        unsigned signs = 0;
+        plane[6 + (count - 1) / 8] = 1u << ((count - 1) % 8);
+        require(WALTZ::planes::count_signs(plane, sizeof(plane), count, signs) && signs == 1,
+                "last valid coefficient rejected");
+        if (count == 256) continue;
+        plane[6 + count / 8] |= 1u << (count % 8);
+        require(!WALTZ::planes::count_signs(plane, sizeof(plane), count, signs),
+                "coefficient outside the last tile accepted");
+    }
+
     std::vector<std::uint16_t> mag(8192, 1);
     std::vector<std::uint32_t> sign(256, 0x55555555);
     const auto valid = encode(mag, sign);
@@ -195,16 +225,6 @@ void malformed_tests() {
     bad = small;
     put24(bad.data() + 6, 0x3fffu);
     malformed(bad, 1);
-    std::vector<std::uint8_t> short_output(small.size() + 1u, 0x5a);
-    bool capacity_threw = false;
-    try {
-        (void)wzp_encode(mag.data(), sign.data(), 1, short_output.data() + 1u, small.size() - 1u);
-    } catch (const std::runtime_error&) {
-        capacity_threw = true;
-    }
-    require(capacity_threw, "undersized output capacity accepted");
-    require(short_output.front() == 0x5a && short_output.back() == 0x5a,
-            "undersized encode overwrote a guard byte");
     mag.assign(33u * 8192u, 7);
     sign.assign((mag.size() + 31u) / 32u, 0);
     bad = encode(mag, sign);
@@ -217,7 +237,7 @@ void malformed_tests() {
     try { (void)wzp_max_bytes(std::numeric_limits<std::uint32_t>::max()); }
     catch (const std::runtime_error&) { threw = true; }
     require(threw, "GPU-incompatible element count accepted");
-    require(wzp_encode(nullptr, nullptr, 0, nullptr, 0) == 0, "empty encode failed");
+    require(wzp_encode(nullptr, nullptr, 0, nullptr, 0, nullptr) == 0, "empty encode failed");
     wzp_decode(nullptr, 0, 0, nullptr, nullptr);
     malformed(std::vector<std::uint8_t>(1, 0), 0);
     std::printf("WZP: malformed archive and padding tests passed\n");
@@ -264,6 +284,7 @@ void benchmark() {
     std::vector<std::uint16_t> mag(n), output(n);
     std::vector<std::uint32_t> sign(n / 32u), output_sign(n / 32u);
     std::vector<std::uint8_t> archive(wzp_max_bytes(n));
+    std::uint8_t* work = new std::uint8_t[wzp_work_bytes(n)];
     const char* names[] = {"zero", "ones", "random16", "low3", "sparse1pct"};
     std::uint32_t state = 0x294ae5fbu;
     std::printf("WZP benchmark: %u magnitudes, raw-byte GB/s, best of 3 x %u calls\n", n, repeats);
@@ -275,12 +296,12 @@ void benchmark() {
             mag[i] = pattern == 0 ? 0 : pattern == 1 ? 1 : pattern == 2 ? std::uint16_t(r) :
                      pattern == 3 ? std::uint16_t(r & 7u) : r % 100u == 0 ? std::uint16_t(r) : 0;
         }
-        const std::size_t bytes = wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size());
+        const std::size_t bytes = wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size(), work);
         double best_encode = 1e30, best_decode = 1e30;
         for (unsigned run = 0; run != 3; ++run) {
             const auto start = std::chrono::steady_clock::now();
             for (unsigned repeat = 0; repeat != repeats; ++repeat)
-                (void)wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size());
+                (void)wzp_encode(mag.data(), sign.data(), n, archive.data(), archive.size(), work);
             const auto encoded = std::chrono::steady_clock::now();
             for (unsigned repeat = 0; repeat != repeats; ++repeat)
                 wzp_decode(archive.data(), bytes, n, output.data(), output_sign.data());
@@ -292,6 +313,7 @@ void benchmark() {
         std::printf("  %-10s bytes=%zu encode=%.3f decode=%.3f\n",
                     names[pattern], bytes, raw_gigabytes / best_encode, raw_gigabytes / best_decode);
     }
+    delete[] work;
 }
 
 } // namespace

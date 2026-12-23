@@ -13,18 +13,11 @@
 #endif
 
 #include "lossless.cuh"
-#include "Statistics.hpp"
 
 namespace WALTZ::lossless {
 namespace {
 
 constexpr uint32_t ITEMS_PER_THREAD = (ELEMS_PER_CHUNK + TPB - 1u) / TPB;
-
-__device__ unsigned long long chunk_counter;
-
-__global__ void reset_counter_kernel() {
-    chunk_counter = 0;
-}
 
 // Decoupled lookback, at WZP group granularity. A single atomic
 // descriptor publishes both tag and value (including zero-length groups).
@@ -56,7 +49,7 @@ void encode_kernel(const byte* __restrict__ input,
     uint32_t input_bytes, const uint32_t* __restrict__ sign_bitmap, byte* __restrict__ slots,
     byte* __restrict__ sign_slots, byte* __restrict__ meta,
     byte* __restrict__ cmpdata, unsigned int* __restrict__ group_done,
-    unsigned long long* __restrict__ group_carry, uint32_t* payload_bytes) {
+    unsigned long long* __restrict__ group_carry, unsigned long long* ticket, uint32_t* archive_bytes) {
     const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0U);
     __shared__ __align__(16) long long storage[(CS + TEMP_BYTES) / sizeof(long long)];
     constexpr int counter_slot = (CS + TEMP_BYTES) / sizeof(long long) - 2 - WS;
@@ -67,7 +60,7 @@ void encode_kernel(const byte* __restrict__ input,
     __shared__ bool pack_ready;
     while (true) {
         if (threadIdx.x == 0)
-            storage[counter_slot] = static_cast<long long>(atomicAdd(&chunk_counter, 1ull));
+            storage[counter_slot] = static_cast<long long>(atomicAdd(ticket, 1ull));
         __syncthreads();
         const uint32_t chunk = static_cast<uint32_t>(storage[counter_slot]);
         if (chunk >= chunks) {
@@ -230,7 +223,7 @@ void encode_kernel(const byte* __restrict__ input,
                     group_offset = group_lookback(group_carry, group, inclusive + header);
                     group_offsets[group] = mask ? group_offset : UINT32_MAX;
                     if (first + group_count == chunks) {
-                        *payload_bytes = group_offset + inclusive + header;
+                        *archive_bytes = uint32_t(payload - cmpdata) + group_offset + inclusive + header;
                     }
                 }
             }
@@ -271,12 +264,6 @@ void encode_kernel(const byte* __restrict__ input,
                 }
             }
             __syncthreads();
-            // All publishers for this group have finished. Reuse the counter
-            // on the next encode without another per-call memset/launch.
-            if (threadIdx.x == 0) {
-
-                __atomic_store_n(group_done+group,0U,__ATOMIC_RELAXED);
-            }
         }
     }
 }
@@ -651,204 +638,60 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
     }
 }
 
-void release() {
-    if (wzp_device >= 0) {
-        int previous = 0;
-        gpu::check(hipGetDevice(&previous));
-        gpu::check(hipSetDevice(wzp_device));
-        // slots owns the allocation. The four other device pointers are views.
-        gpu::check(hipFree(wzp_slots));
-        if (wzp_begin)
-            gpu::check(hipEventDestroy(wzp_begin));
-        if (wzp_end)
-            gpu::check(hipEventDestroy(wzp_end));
-        gpu::check(hipSetDevice(previous));
-    }
-    wzp_device = -1;
-    wzp_capacity = 0;
-    wzp_slots = wzp_sign_slots = wzp_buffer = nullptr;
-    wzp_buffer_bytes = 0;
-    wzp_group_done = nullptr;
-    wzp_group_carry = nullptr;
-    wzp_begin = wzp_end = nullptr;
-    wzp_payload_offset = 0;
-}
-
-void reserve(uint32_t n, hipStream_t stream) {
-    int device = -1;
-    const auto device_status = hipGetDevice(&device);
-    if (device_status != hipSuccess) throw std::runtime_error(hipGetErrorString(device_status));
-    if (!n || (wzp_device == device && wzp_capacity >= n)) return;
-    release();
-    wzp_device = device;
-    const size_t chunks = 1 + (size_t(n) - 1) / ELEMS_PER_CHUNK;
-    const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
-    const auto aligned = [](size_t bytes) { return (bytes + 255U) & ~size_t(255U); };
-    const size_t signs_at = chunks * CS;
-    const size_t blob_at = signs_at + chunks * SIGN_SLOT_BYTES;
-    const size_t blob_bytes = wzp_maxsize(n);
-    const size_t done_at = blob_at + aligned(blob_bytes) + aligned(chunks*3);
-    const size_t carry_at = done_at + aligned(groups * sizeof(uint32_t));
-    const size_t total = carry_at + groups * sizeof(unsigned long long);
-    auto check = [](hipError_t status) {
-        if (status != hipSuccess) {
-            release();
-            throw std::runtime_error(hipGetErrorString(status));
-        }
-    };
-    int compute_units = 0;
-    check(hipDeviceGetAttribute(&compute_units, hipDeviceAttributeMultiprocessorCount, device));
-    wzp_workers = 2u * static_cast<unsigned>(compute_units);
-    check(hipMalloc(&wzp_slots, total));
-    wzp_sign_slots = wzp_slots + signs_at;
-    wzp_buffer = wzp_slots + blob_at;
-    wzp_buffer_bytes = blob_bytes;
-    wzp_group_done = reinterpret_cast<uint32_t*>(wzp_slots + done_at);
-    wzp_group_carry = reinterpret_cast<unsigned long long*>(wzp_slots + carry_at);
-    check(hipEventCreate(&wzp_begin));
-    check(hipEventCreate(&wzp_end));
-    check(hipMemsetAsync(wzp_group_done, 0, groups * sizeof(uint32_t), stream));
-    reset_counter_kernel<<<1, 1, 0, stream>>>();
-    check(hipGetLastError());
-    check(hipStreamSynchronize(stream));
-    wzp_capacity = n;
-}
-
-template <LowRouting Route = LowRouting::Linear, typename DirectT>
-void decode_reordered_impl(const void* cmpdata,
-                           uint32_t n,
-                           DirectT* output,
-                           const uint32_t* offset_table,
-                           DirectT q,
-                           dim3 dims,
-                           uint32_t block_z,
-                           double* ms,
-                           hipStream_t stream,DirectT* coarse=nullptr) {
-    reserve(n, stream);
-    const uint32_t output_bytes = n * sizeof(uint16_t);
-    const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
-    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
-    const bool measure = ms || Waltz_report_enabled;
-    if (measure) gpu::check(hipEventRecord(wzp_begin, stream));
-    const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
-                             dims.z % 2U == 0U;
-    const bool full_layout = dims.x % 16U == 0U && dims.y % 16U == 0U &&
-                             dims.z % block_z == 0U;
-    const bool natural_store = full_layout && block_z == 16U;
-    if (Route==LowRouting::Linear && dims.z==1 && block_z==1 && !(dims.y&15u) && dims.x<=UINT32_MAX/16) {
-        decode_kernel<true, DirectT><<<chunks,TPB,0,stream>>>(static_cast<const byte*>(cmpdata),
-            chunks,groups,output_bytes,output,offset_table,q,dims.x,dims.y,1,1);
-    } else if (aligned_bz2)
-        decode_kernel<false, DirectT><<<chunks, TPB, 0, stream>>>(static_cast<const byte*>(cmpdata),
-                                                           chunks,
-                                                           groups,
-                                                           output_bytes,
-                                                           output,
-                                                           offset_table,
-                                                           q,
-                                                           dims.x,
-                                                           dims.y,
-                                                           dims.z,
-                                                           block_z,coarse,Route,2);
-    else {
-        bool launched = false;
-        if constexpr (std::is_same_v<DirectT, float>) {
-            if (natural_store) {
-                decode_kernel<false, DirectT><<<chunks, TPB, 0, stream>>>(
-                    static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
-                    output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,3);
-                launched = true;
-            }
-        }
-        if (!launched)
-            decode_kernel<false, DirectT><<<chunks, TPB, 0, stream>>>(
-                static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
-                output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,1);
-    }
-    if (measure) gpu::check(hipEventRecord(wzp_end, stream));
-    if (ms) {
-        gpu::check(hipEventSynchronize(wzp_end));
-        *ms = wzp_elapsed();
-    }
-    gpu::check(hipGetLastError());
-}
-
 } // namespace
 
-void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
-                 hipStream_t stream, uint32_t* payload_bytes, byte* archive, size_t capacity,
-                 hipStream_t producer, hipEvent_t ready){
-    const size_t bound=wzp_maxsize(n);
-    if (!payload_bytes || !n || bound>UINT32_MAX || (archive && ((uintptr_t(archive)&7) || bound>capacity)))
-        throw std::invalid_argument("invalid WZP archive capacity or alignment");
-    reserve(n, stream);
-    // Scratch and temporary records stay inside the codec-owned slab.
-    if(archive){
-        const auto b=uintptr_t(archive), start=uintptr_t(wzp_slots);
-        const size_t groups_max=(size_t(wzp_capacity)+131071)/131072;
-        const auto end=uintptr_t(wzp_group_carry)+groups_max*8;
-        if(b<end && start<uintptr_t(archive)+capacity)
-            throw std::invalid_argument("WZP target aliases scratch");
+void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* archive,
+                uint8_t* work, uint32_t* bytes, gpu::Stream stream) {
+    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
+    const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+    uint8_t* sign_slots = work + size_t(chunks) * CS;
+    uint8_t* metadata = sign_slots + size_t(chunks) * SIGN_SLOT_BYTES;
+    uint8_t* counters = metadata + align_bytes(chunks * 3, 256);
+    uint32_t* done = reinterpret_cast<uint32_t*>(counters);
+    unsigned long long* carry = reinterpret_cast<unsigned long long*>(
+        counters + align_bytes(groups * sizeof(uint32_t), 256));
+    unsigned long long* ticket = carry + groups;
+    static thread_local int cached_device = -1, units = 0;
+    int device;
+    gpu::check(hipGetDevice(&device));
+    if (cached_device != device) {
+        gpu::check(hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device));
+        cached_device = device;
     }
-    const uint32_t input_bytes = n * sizeof(uint16_t);
-    const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0);
-    const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
-    const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
-    wzp_payload_offset = metadata_offset;
-    const byte* const raw = reinterpret_cast<const byte*>(input);
-    byte* const metadata = wzp_buffer + ((wzp_buffer_bytes+255u)&~size_t(255));
-    // Reset and clear on the producer queue before handing off the input.
-    const hipStream_t prep = ready ? producer : stream;
-    reset_counter_kernel<<<1, 1, 0, prep>>>();
-    gpu::check(hipGetLastError());
-    gpu::check(hipMemsetAsync(wzp_group_carry, 0, size_t(groups) * sizeof(unsigned long long), prep));
-    if (ready) {
-        gpu::check(hipEventRecord(ready, producer));
-        gpu::check(hipStreamWaitEvent(stream, ready, 0));
-    }
-    // Keep the encoder queue markers even with reporting disabled.
-    // Removing this pair delays short overlapped encodes on DTK.
-    gpu::check(hipEventRecord(wzp_begin, stream));
-    const unsigned workers = WALTZ_DCU_TUNED
-        ? std::min<unsigned>(chunks, wzp_workers) : 512;
-    encode_kernel<<<workers, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
-        wzp_slots, wzp_sign_slots, metadata, archive?archive:wzp_buffer,
-        wzp_group_done, wzp_group_carry, payload_bytes);
-
-    gpu::check(hipEventRecord(wzp_end, stream));
+    const unsigned workers = WALTZ_DCU_TUNED ? std::min(chunks, 2u * units) : 512;
+    gpu::check(hipMemsetAsync(counters, 0, wzp_work_bytes(n) - (counters - work), stream));
+    encode_kernel<<<workers, TPB, 0, stream>>>(reinterpret_cast<const byte*>(mag), n * sizeof(uint16_t),
+        signs, work, sign_slots, metadata, archive, done, carry, ticket, bytes);
     gpu::check(hipGetLastError());
 }
 
-size_t wzp_encoded_size(uint32_t payload_bytes) {
-    return wzp_payload_offset + size_t(payload_bytes);
+// Route the low octant per brick only when no brick straddles its boundary.
+template<class T>
+void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
+                dim3 dims, uint32_t bz, T* coarse, gpu::Stream stream) {
+    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
+    const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+    const byte* input = static_cast<const byte*>(archive);
+    const uint32_t bytes = n * sizeof(uint16_t);
+    if (!coarse && dims.z == 1 && bz == 1 && !(dims.y & 15u) && dims.x <= UINT32_MAX / 16) {
+        decode_kernel<true, T><<<chunks, TPB, 0, stream>>>(
+            input, chunks, groups, bytes, output, offsets, q, dims.x, dims.y, 1, 1);
+        gpu::check(hipGetLastError());
+        return;
+    }
+    const bool whole = dims.x % 32 == 0 && dims.y % 32 == 0 && dims.z % (2 * bz) == 0;
+    const LowRouting route = !coarse ? LowRouting::Linear
+                             : whole ? LowRouting::PerBrick : LowRouting::PerElement;
+    const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % bz == 0;
+    const unsigned layout = full && bz == 2 ? 2 : (full && bz == 16 && std::is_same_v<T, float> ? 3 : 1);
+    decode_kernel<false, T><<<chunks, TPB, 0, stream>>>(
+        input, chunks, groups, bytes, output, offsets, q, dims.x, dims.y, dims.z, bz, coarse, route, layout);
+    gpu::check(hipGetLastError());
 }
 
-template<class T>
-void wzp_decode_reordered(const void* archive, uint32_t n, T* output,
-                          const uint32_t* offsets, T q, dim3 dims, uint32_t bz,
-                          double* ms, gpu::Stream stream) {
-    decode_reordered_impl(archive, n, output, offsets, q, dims, bz, ms, stream);
-}
-template void wzp_decode_reordered<float>(const void*, uint32_t, float*, const uint32_t*,
-                                          float, dim3, uint32_t, double*, gpu::Stream);
-template void wzp_decode_reordered<double>(const void*, uint32_t, double*, const uint32_t*,
-                                           double, dim3, uint32_t, double*, gpu::Stream);
-
-template<class T>
-void wzp_decode_dyadic(const void* archive, uint32_t n, T* workspace,
-                       const uint32_t* offsets, T q, dim3 dims, uint32_t bz, hipStream_t stream) {
-    // Route once per brick when no brick straddles a face of the low octant.
-    const bool whole_bricks = dims.x % 32U == 0 && dims.y % 32U == 0 && dims.z % (2U * bz) == 0;
-    if (whole_bricks)
-        decode_reordered_impl<LowRouting::PerBrick>(archive, n, workspace, offsets, q, dims, bz,
-            nullptr, stream, workspace + n);
-    else
-        decode_reordered_impl<LowRouting::PerElement>(archive, n, workspace, offsets, q, dims, bz,
-            nullptr, stream, workspace + n);
-}
-template void wzp_decode_dyadic<float>(const void*, uint32_t, float*, const uint32_t*, float,
-                                      dim3, uint32_t, hipStream_t);
-template void wzp_decode_dyadic<double>(const void*, uint32_t, double*, const uint32_t*, double,
-                                       dim3, uint32_t, hipStream_t);
+template void wzp_decode<float>(const void*, uint32_t, float*, const uint32_t*, float,
+                                dim3, uint32_t, float*, gpu::Stream);
+template void wzp_decode<double>(const void*, uint32_t, double*, const uint32_t*, double,
+                                 dim3, uint32_t, double*, gpu::Stream);
 
 } // namespace WALTZ::lossless

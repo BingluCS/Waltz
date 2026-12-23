@@ -23,7 +23,7 @@ using Stream = WALTZ_GPU(Stream_t);
 using Event = WALTZ_GPU(Event_t);
 using Error = WALTZ_GPU(Error_t);
 
-// The CLI can reuse the host archive it validated before upload.
+// The CLI already has the header in host memory.
 template<class T>
 size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
                   T* d_decomp_data, Stream stream, const void* host_archive = nullptr);

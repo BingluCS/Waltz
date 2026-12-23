@@ -358,23 +358,22 @@ using H = uint16_t;
 // Workers own whole XY brick rows. A clipped brick can share its
 // first or last sign word with a neighbor. Only those words need an OR.
 template<class T>
-U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
-    const U bz = b.brick_depth;
+uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t bz, T q, T inv_q,
+                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
+                         uint32_t* qval, uint32_t* counts, uint8_t* live) {
     const U n = U(cfg.num);
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     U bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
-    uint8_t *live = b.active_bricks;
 
     int bad = 0;
-    auto codes = reinterpret_cast<int32_t *>(b.scratch);
+    auto codes = reinterpret_cast<int32_t *>(scratch);
     // Each brick row owns a disjoint range of qidx and qval. PWE starts later.
     const U rows = bricks / bx;
-    U* counts = b.pidx;
 #pragma omp parallel reduction(| : bad)
     {
 #pragma omp for schedule(static)
         for (size_t i = 0; i < (size_t(n) + 31) / 32; i += 8192)
-            memset(b.sign + i, 0, 4 * std::min<size_t>(8192, (size_t(n) + 31) / 32 - i));
+            memset(signs + i, 0, 4 * std::min<size_t>(8192, (size_t(n) + 31) / 32 - i));
 #pragma omp for schedule(static)
         for (U row = 0; row < rows; row++) {
             U y0 = row % by * 16, z0 = row / by * bz;
@@ -385,15 +384,15 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
             for (U z = 0; z < dep; z++) {
                 size_t a = plane * (z0 + z) + size_t(cfg.dimx) * y0;
                 U len = cfg.dimx * h;
-                bad |= !quantize(b.data + a, len, q, inv_q, codes + a);
+                bad |= !quantize(data + a, len, q, inv_q, codes + a);
             }
             if (bad) continue; // The quantizer may have stopped before filling codes.
             for (U x0 = 0; x0 < cfg.dimx; x0 += 16) {
                 U dx = std::min(16U, cfg.dimx - x0), dy = std::min(16U, cfg.dimy - y0), dz = std::min(bz, cfg.dimz - z0);
                 size_t base = plane * z0 + size_t(y0) * cfg.dimx * dz + size_t(x0) * dy * dz;
                 U slot = (dx != 16) + 2 * (dy != 16) + 4 * (dz != bz), len = dx * dy * dz, shift = base & 31;
-                const H *ranks = b.rank + 8192 * slot;
-                H *dst = b.mag + base;
+                const H *ranks = rank + 8192 * slot;
+                H *dst = mag + base;
                 memset(dst, 0, len * 2);
                 U any = 0;
                 U sign[129];
@@ -459,13 +458,13 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
                             dst[a] = std::min(65535U, m);
                             sign[(a + shift) >> 5] |= U(t < 0) << ((a + shift) & 31);
                             if (m > 65535) {
-                                b.qidx[start + count] = U(at + j);
-                                b.qval[start + count++] = m;
+                                qidx[start + count] = U(at + j);
+                                qval[start + count++] = m;
                             }
                         }
                     }
                 live[row * bx + x0 / 16] = any != 0;
-                U *sg = b.sign + (base >> 5);
+                U *sg = signs + (base >> 5);
                 for (U j = 0; j < (len + shift + 31) / 32; j++) {
                     if ((shift && j == 0) || 32 * (j + 1) > len + shift)
                         __atomic_fetch_or(sg + j, sign[j], __ATOMIC_RELAXED);
@@ -483,22 +482,18 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
         if (!count) continue;
         const U y0 = row % by * 16, z0 = row / by * bz;
         const size_t start = plane * z0 + size_t(y0) * cfg.dimx * std::min(bz, cfg.dimz - z0);
-        std::memmove(b.qidx + num_quant_outliers, b.qidx + start, count * sizeof(U));
-        std::memmove(b.qval + num_quant_outliers, b.qval + start, count * sizeof(U));
+        std::memmove(qidx + num_quant_outliers, qidx + start, count * sizeof(U));
+        std::memmove(qval + num_quant_outliers, qval + start, count * sizeof(U));
         num_quant_outliers += count;
     }
     return num_quant_outliers;
 }
 
 template<class T>
-void dequantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q) {
-    const U bz = b.brick_depth;
-    const uint16_t *ranks = b.rank, *mag = b.mag;
-    const uint32_t *sign = b.sign;
-    T *output = b.data;
+void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t bz, T q, const uint16_t* ranks,
+                       const uint16_t* mag, const uint32_t* sign, uint8_t* live) {
     size_t plane = size_t(cfg.dimx) * cfg.dimy;
     uint32_t bx = (cfg.dimx + 15) / 16, by = (cfg.dimy + 15) / 16, bricks = bx * by * ((cfg.dimz + bz - 1) / bz);
-    uint8_t *live = b.active_bricks;
 #pragma omp parallel for schedule(static)
     for (uint32_t k = 0; k < bricks; k++) {
         uint32_t x0 = k % bx * 16, y0 = k / bx % by * 16, z0 = k / (bx * by) * bz;
@@ -608,40 +603,47 @@ template <class F> void traverse(const uint16_t *rank, const WaltzConfig& c, uin
 }
 
 template<class T>
-uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, T q, T inv_q) {
+uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t bz, T q, T inv_q,
+                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
+                         uint32_t* qval, uint32_t*, uint8_t*) {
     const uint32_t n = uint32_t(c.num);
     uint32_t num_quant_outliers = 0;
-    std::memset(b.sign, 0, ((size_t(n) + 31) / 32) * 4);
-    traverse(b.rank, c, b.brick_depth, [&](size_t at, size_t packed) {
+    std::memset(signs, 0, ((size_t(n) + 31) / 32) * 4);
+    traverse(rank, c, bz, [&](size_t at, size_t packed) {
         int32_t code;
-        if (!quantize_one(b.data[at], q, inv_q, code))
+        if (!quantize_one(data[at], q, inv_q, code))
             throw std::runtime_error("coefficient exceeds quantization range");
-        const uint32_t mag = uint32_t(std::abs(code));
-        b.mag[packed] = uint16_t(std::min(mag, 65535u));
-        if (code < 0) b.sign[packed / 32] |= 1U << (packed % 32);
-        if (mag > 65535) {
-            b.qidx[num_quant_outliers] = uint32_t(at);
-            b.qval[num_quant_outliers++] = uint32_t(mag);
+        const uint32_t magnitude = uint32_t(std::abs(code));
+        mag[packed] = uint16_t(std::min(magnitude, 65535u));
+        if (code < 0) signs[packed / 32] |= 1U << (packed % 32);
+        if (magnitude > 65535) {
+            qidx[num_quant_outliers] = uint32_t(at);
+            qval[num_quant_outliers++] = magnitude;
         }
     });
     return num_quant_outliers;
 }
 
 template<class T>
-void dequantize_morton(Buffers<T> b, const WaltzConfig& c, T q) {
-    traverse(b.rank, c, b.brick_depth, [&](size_t at, size_t packed) {
-        const T value = T(b.mag[packed]) * q;
-        b.data[at] = (b.sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
+void dequantize_morton(T* output, const WaltzConfig& c, uint32_t bz, T q, const uint16_t* ranks,
+                       const uint16_t* mag, const uint32_t* sign, uint8_t*) {
+    traverse(ranks, c, bz, [&](size_t at, size_t packed) {
+        const T value = T(mag[packed]) * q;
+        output[at] = (sign[packed / 32] >> (packed % 32) & 1U) ? -value : value;
     });
 }
 #endif
 
-template uint32_t quantize_morton(Buffers<float>, const WaltzConfig&, float, float);
-template void dequantize_morton(Buffers<float>, const WaltzConfig&, float);
+template uint32_t quantize_morton(float*, float*, const WaltzConfig&, uint32_t, float, float,
+                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*);
+template void dequantize_morton(float*, const WaltzConfig&, uint32_t, float, const uint16_t*,
+                                const uint16_t*, const uint32_t*, uint8_t*);
 template bool all_equal(const float*, size_t, float);
 template double value_range(const float*, size_t);
-template uint32_t quantize_morton(Buffers<double>, const WaltzConfig&, double, double);
-template void dequantize_morton(Buffers<double>, const WaltzConfig&, double);
+template uint32_t quantize_morton(double*, double*, const WaltzConfig&, uint32_t, double, double,
+                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*);
+template void dequantize_morton(double*, const WaltzConfig&, uint32_t, double, const uint16_t*,
+                                const uint16_t*, const uint32_t*, uint8_t*);
 template bool all_equal(const double*, size_t, double);
 template double value_range(const double*, size_t);
 

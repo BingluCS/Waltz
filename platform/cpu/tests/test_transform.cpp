@@ -63,6 +63,61 @@ template<class T> void sx(T* e,T* o) {
     for(int j=0;j<32;++j)o[j]=std::fma(-C<T>::A,e[j]+e[j==31?j:j+1],o[j]);
 }
 
+// Independent per-axis oracle for both scalar and SIMD production builds.
+// Work on a snapshot of each axis so a reflected read never sees a prior write.
+template<class T, bool Inverse>
+void reference_transform(T* data, T* original, const WaltzConfig& full, int lx, int lz, bool dyadic) {
+    constexpr int depth = std::is_same_v<T, float> ? 16 : 8;
+    auto axis = [&](int a, int xy, int z, int tile) {
+        int dims[] = {int(full.dimx), int(full.dimy), int(full.dimz)};
+        for (int i = 0; i < xy; ++i) {
+            dims[0] = low(dims[0]);
+            dims[1] = low(dims[1]);
+        }
+        for (int i = 0; i < z; ++i) dims[2] = low(dims[2]);
+        const size_t stride[] = {1, full.dimx, size_t(full.dimx) * full.dimy};
+        const int n = dims[a], pairs = tile / 2 + 4;
+        std::copy_n(data, full.num, original);
+        dims[a] = 1;
+        for (int k = 0; k < dims[2]; ++k)
+            for (int j = 0; j < dims[1]; ++j)
+                for (int i = 0; i < dims[0]; ++i) {
+                    const size_t base = at(full, i, j, k);
+                    for (int start = 0; start < n; start += tile) {
+                        T even[32], odd[32];
+                        for (int t = 0; t < pairs; ++t) {
+                            const int x = start + 2*t - 4;
+                            even[t] = original[base + stride[a] * (Inverse ? coeff(x,n) : mirror(x,n))];
+                            odd[t] = original[base + stride[a] * (Inverse ? coeff(x+1,n) : mirror(x+1,n))];
+                        }
+                        if (a == 0) {
+                            if constexpr (Inverse) sx(even, odd);
+                            else ax(even, odd);
+                        } else {
+                            if constexpr (Inverse) sz(even, odd, pairs);
+                            else az(even, odd, pairs);
+                        }
+                        for (int t = 0; t < tile && start+t < n; ++t) {
+                            const int pos = Inverse ? start+t : coeff(start+t, n);
+                            const int pair = 2 + t / 2;
+                            data[base + pos * stride[a]] = (t & 1) ? odd[pair] : even[pair];
+                        }
+                    }
+                }
+    };
+    if (!dyadic && !Inverse)
+        for (int l = 0; l < lz; ++l) axis(2, 0, l, depth);
+    for (int i = 0; i < lx; ++i) {
+        const int l = Inverse ? lx - 1 - i : i, z = dyadic ? l : 0;
+        if (dyadic && Inverse) axis(2, l, l, depth);
+        axis(Inverse ? 0 : 1, l, z, Inverse ? 56 : 8);
+        axis(Inverse ? 1 : 0, l, z, Inverse ? 8 : 56);
+        if (dyadic && !Inverse) axis(2, l, l, depth / 2);
+    }
+    if (!dyadic && Inverse)
+        for (int l = lz - 1; l >= 0; --l) axis(2, 0, l, depth);
+}
+
 // Direct CPU emulation of halo3d::{forward,inverse}, preserving its 3D
 // coefficient gathers, 32-lane X shuffles, shared-memory layout, and actual
 // GPU tile sizes. This is deliberately independent of the line decomposition
@@ -169,7 +224,8 @@ template<class T> void test_type() {
     const WaltzConfig shapes[] = {
         {1,1,1}, {2,2,2}, {2,3,4}, {3,2,1}, {7,9,5}, {9,11,13}, {15,17,19},
         {16,8,8}, {8,16,9}, {17,5,33}, {57,9,17}, {65,17,19}, {11,13,257},
-        {64,64,64}, {65,67,69}, {137,139,141}, {7,7}, {113,71}, {113,71,1}, {513,65,7}
+        {64,64,64}, {65,67,69}, {137,139,141}, {7,7}, {113,71}, {113,71,1}, {513,65,7},
+        {1025,65}, {1025,33,9}
     };
     for (const WaltzConfig& s : shapes) {
         const auto original = samples<T>(s);
@@ -180,23 +236,20 @@ template<class T> void test_type() {
 
         // Exercise the production transform at every valid pyramid depth.
         // Without quantization, all bricks must be treated as potentially live.
-        Buffers<T> b{};
-        b.data = actual.data();
-        b.scratch = scratch.data();
-        b.errors = bands.data();
-        b.brick_depth = WALTZ::morton_depth(s, dyadic, z);
+        const uint32_t depth = WALTZ::morton_depth(s, dyadic, z);
         std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) *
-                                    ((s.dimz + b.brick_depth - 1) / b.brick_depth), 1);
-        b.active_bricks = active.data();
+                                    ((s.dimz + depth - 1) / depth), 1);
         for (unsigned l = 0; l <= std::max(xy, z); ++l) {
             const unsigned lx = std::min(xy, l), lz = std::min(z, l);
             auto reference = original;
-            scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, dyadic);
-            if (s.ndims == 2) dwt2d(original.data(), b, s, lx);
-            else dwt3d(original.data(), b, s, lx, lz, dyadic);
+            reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, dyadic);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx);
+            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, dyadic);
             equal(reference, actual, "production forward", s, lx, lz);
-            scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, dyadic);
-            const T* inverse = s.ndims == 2 ? idwt2d(b, s, lx, b.errors) : idwt3d(b, s, lx, lz, dyadic, b.errors);
+            reference_transform<T, true>(reference.data(), scratch.data(), s, lx, lz, dyadic);
+            const T* inverse = s.ndims == 2
+                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lx)
+                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lx, lz, dyadic);
             equal(reference, {inverse, inverse + s.num}, "production inverse", s, lx, lz);
         }
 
@@ -205,14 +258,16 @@ template<class T> void test_type() {
         for (const auto& schedule : schedules) {
             const unsigned lx = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
             auto reference = original;
-            scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, false);
-            if (s.ndims == 2) dwt2d(original.data(), b, s, lx);
-            else dwt3d(original.data(), b, s, lx, lz, false);
+            reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, false);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx);
+            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, false);
             equal(reference, actual, "production plane forward", s, lx, lz);
             reference = original;
-            std::copy(original.begin(), original.end(), b.data);
-            scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, false);
-            const T* inverse = s.ndims == 2 ? idwt2d(b, s, lx, b.errors) : idwt3d(b, s, lx, lz, false, b.errors);
+            std::copy(original.begin(), original.end(), actual.data());
+            reference_transform<T, true>(reference.data(), scratch.data(), s, lx, lz, false);
+            const T* inverse = s.ndims == 2
+                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lx)
+                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lx, lz, false);
             equal(reference, {inverse, inverse + s.num}, "production plane inverse", s, lx, lz);
         }
 
@@ -227,13 +282,13 @@ template<class T> void test_type() {
             sizes[l+1] = {low(n.dimx), low(n.dimy), low(n.dimz)};
             gpu_forward_level(forward, s, n);
             auto reference = original;
-            scalar_transform<T, false>(reference.data(), b.scratch, s, l+1, l+1, true);
+            reference_transform<T, false>(reference.data(), scratch.data(), s, l+1, l+1, true);
             equal(reference, forward, "GPU tiled forward", s, l+1, l+1);
             auto inverse = original;
             for (int j = int(l); j >= 0; --j)
                 gpu_inverse_level(inverse, s, sizes[j], std::is_same_v<T, float> ? 16 : 8);
             reference = original;
-            scalar_transform<T, true>(reference.data(), b.scratch, s, l+1, l+1, true);
+            reference_transform<T, true>(reference.data(), scratch.data(), s, l+1, l+1, true);
             equal(reference, inverse, "GPU tiled inverse", s, l+1, l+1);
         }
     }
@@ -244,25 +299,21 @@ template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
     const auto original = samples<T>(s);
     std::vector<T> data(s.num), scratch(workspace_elements(s)), bands(s.num);
     std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) * s.dimz, 1);
-    Buffers<T> b{};
-    b.data = data.data();
-    b.scratch = scratch.data();
-    b.errors = bands.data();
-    b.active_bricks = active.data();
-    b.brick_depth = 1;
-    const T* result = b.data;
+    const T* result = data.data();
     constexpr unsigned repeats=5;
     for(bool inv:{false,true}) {
         double total=0;std::uint64_t hash=1469598103934665603ULL;
         for(unsigned run=0;run<=repeats;++run) {
-            if (inv) std::memcpy(b.data, original.data(), bytes);
+            if (inv) std::memcpy(data.data(), original.data(), bytes);
             const auto begin=std::chrono::steady_clock::now();
             if (inv)
-                result = s.ndims == 2 ? idwt2d(b, s, xy, b.errors) : idwt3d(b, s, xy, z, xy == z, b.errors);
+                result = s.ndims == 2
+                    ? idwt2d(data.data(), scratch.data(), bands.data(), active.data(), s, xy)
+                    : idwt3d(data.data(), scratch.data(), bands.data(), active.data(), 1, s, xy, z, xy == z);
             else if (s.ndims == 2)
-                dwt2d(original.data(), b, s, xy);
+                dwt2d(original.data(), data.data(), scratch.data(), bands.data(), s, xy);
             else
-                dwt3d(original.data(), b, s, xy, z, xy == z);
+                dwt3d(original.data(), data.data(), scratch.data(), bands.data(), s, xy, z, xy == z);
             const auto end=std::chrono::steady_clock::now();
             if(run)total+=std::chrono::duration<double>(end-begin).count();
         }

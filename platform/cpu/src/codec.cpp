@@ -12,6 +12,11 @@
 #include <stdexcept>
 #include <type_traits>
 
+void* waltz_cpu_detail::worker_memory(size_t bytes) {
+    static thread_local WALTZ::AlignedBuffer memory;
+    return memory.get<uint8_t>(bytes);
+}
+
 namespace {
 using namespace waltz_cpu_detail;
 using namespace WALTZ;
@@ -43,31 +48,37 @@ void ranks(uint16_t *rank, const WaltzConfig& c, uint32_t bz) {
     }
 }
 
-// One aligned allocation per calling thread, shared by FP32 and FP64.
-// Its first 128 KiB hold Morton ranks for regular and clipped bricks.
 thread_local AlignedBuffer storage;
 thread_local uint32_t rank_x = 0, rank_y = 0, rank_z = 0, rank_bz = 0;
 
-template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
+// One aligned allocation per calling thread, shared by FP32 and FP64.
+// Its first 128 KiB hold Morton ranks for regular and clipped bricks.
+template<class T>
+void allocate(const WaltzConfig& c, uint32_t bz, T*& data, T*& scratch, T*& errors, uint16_t*& mag,
+              uint32_t*& signs, uint32_t*& qidx, uint32_t*& qval, uint32_t*& pidx,
+              uint8_t*& seen, uint16_t*& rank, uint8_t*& live) {
     const uint64_t n = c.num;
     const uint64_t field_bytes = n * sizeof(T);
     const uint64_t scratch_bytes = uint64_t(workspace_elements(c)) * sizeof(T);
-    const uint64_t sizes[] = {field_bytes, scratch_bytes, field_bytes, n * sizeof(uint16_t),
-                              ((n + 31) / 32) * 4, n * 4, n * 4, n * 4, n};
+    const uint64_t data_span = align_bytes(field_bytes, 64);
+    const uint64_t scratch_span = align_bytes(scratch_bytes, 64);
+    const uint64_t mag_span = align_bytes(n * sizeof(uint16_t), 64);
+    const uint64_t sign_span = align_bytes((n + 31) / 32 * sizeof(uint32_t), 64);
+    const uint64_t index_span = align_bytes(n * sizeof(uint32_t), 64);
     constexpr size_t rank_bytes = 8 * 8192 * sizeof(uint16_t);
-    // The sparse IDWT reads these flags after index validation has used b.seen.
+    // The sparse IDWT reads these flags after index validation has used seen.
 #ifdef __AVX2__
     const uint64_t bricks = ((uint64_t(c.dimx) + 15) / 16) * ((c.dimy + 15) / 16) *
                             ((c.dimz + bz - 1) / bz);
 #else
     constexpr uint64_t bricks = 0;
 #endif
-    uint64_t total = rank_bytes + align_bytes(bricks, 64);
-    for (uint64_t bytes : sizes) total += align_bytes(bytes, 64);
+    const uint64_t total = rank_bytes + 2 * data_span + scratch_span + mag_span + sign_span +
+                           3 * index_span + align_bytes(n, 64) + bricks;
     if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) rank_bz = 0;
     uint8_t* p = storage.get<uint8_t>(total);
-    uint16_t* rank = reinterpret_cast<uint16_t*>(p);
+    rank = reinterpret_cast<uint16_t*>(p);
     if (rank_bz != bz || rank_x != c.dimx || rank_y != c.dimy || rank_z != c.dimz) {
         ranks(rank, c, bz);
         rank_x = c.dimx;
@@ -76,17 +87,25 @@ template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
         rank_bz = bz;
     }
     p += rank_bytes;
-    void *starts[9];
-    for (unsigned i = 0; i < 9; ++i) {
-        starts[i] = p;
-        p += align_bytes(sizes[i], 64);
-    }
-    return {static_cast<T *>(starts[0]),        static_cast<T *>(starts[1]),
-            static_cast<T *>(starts[2]),        static_cast<uint16_t *>(starts[3]),
-            static_cast<uint32_t *>(starts[4]), static_cast<uint32_t *>(starts[5]),
-            static_cast<uint32_t *>(starts[6]), static_cast<uint32_t *>(starts[7]),
-            static_cast<uint8_t *>(starts[8]), rank, bz, bricks ? p : nullptr};
+    data = reinterpret_cast<T*>(p);
+    p += data_span;
+    scratch = reinterpret_cast<T*>(p);
+    p += scratch_span;
+    errors = reinterpret_cast<T*>(p);
+    p += data_span;
+    mag = reinterpret_cast<uint16_t*>(p);
+    p += mag_span;
+    signs = reinterpret_cast<uint32_t*>(p);
+    p += sign_span;
+    qidx = reinterpret_cast<uint32_t*>(p);
+    p += index_span;
+    qval = reinterpret_cast<uint32_t*>(p);
+    p += index_span;
+    pidx = reinterpret_cast<uint32_t*>(p);
+    seen = p + index_span;
+    live = bricks ? seen + align_bytes(n, 64) : nullptr;
 }
+
 void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
     auto sift = [&](uint32_t root, uint32_t end) {
         while (root < end / 2) {
@@ -107,26 +126,27 @@ void sort_pairs(uint32_t *index, uint32_t *value, uint32_t count) {
 }
 
 template<class T>
-void order_quant_outliers(Buffers<T> b, uint32_t n, uint32_t num_quant_outliers) {
+void order_quant_outliers(uint32_t* qidx, uint32_t* qval, uint32_t n, uint32_t num_quant_outliers,
+                          uint8_t* seen, T* scratch) {
     // Morton traversal is not native index order. Portable side channels are
     // built in row-major order below, with no comparison-sort allocation.
     if (num_quant_outliers <= n / 64) {
         // Sparse or absent side channels should not require a full-volume scan.
-        sort_pairs(b.qidx, b.qval, num_quant_outliers);
+        sort_pairs(qidx, qval, num_quant_outliers);
     } else {
-        std::memset(b.seen, 0, n);
+        std::memset(seen, 0, n);
         for (uint32_t i = 0; i < num_quant_outliers; ++i) {
-            b.seen[b.qidx[i]] = 1;
+            seen[qidx[i]] = 1;
         }
         // Preserve magnitudes by row-major slot in scratch, whose transform use has
         // ended for now. uint32 accesses use memcpy to avoid strict-aliasing UB.
         for (uint32_t i = 0; i < num_quant_outliers; ++i)
-            std::memcpy(reinterpret_cast<uint8_t *>(b.scratch) + size_t(b.qidx[i]) * 4, b.qval + i, 4);
+            std::memcpy(reinterpret_cast<uint8_t *>(scratch) + size_t(qidx[i]) * 4, qval + i, 4);
         uint32_t qi = 0;
         for (uint32_t i = 0; i < n; ++i)
-            if (b.seen[i]) {
-                b.qidx[qi] = i;
-                std::memcpy(b.qval + qi, reinterpret_cast<uint8_t *>(b.scratch) + size_t(i) * 4, 4);
+            if (seen[i]) {
+                qidx[qi] = i;
+                std::memcpy(qval + qi, reinterpret_cast<uint8_t *>(scratch) + size_t(i) * 4, 4);
                 ++qi;
             }
     }
@@ -134,8 +154,8 @@ void order_quant_outliers(Buffers<T> b, uint32_t n, uint32_t num_quant_outliers)
 
 // WZP is already in its final position immediately after the header.
 template<class T>
-void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzHeader hdr,
-                     size_t& archive_bytes) {
+void compress_gather(uint8_t* out, size_t cap, WaltzHeader hdr, const uint32_t* pidx, const T* errors,
+                     const uint32_t* qidx, const uint32_t* qval, size_t& archive_bytes) {
     const uint64_t index_bytes = uint64_t(hdr.num_pwe) * sizeof(uint32_t);
     const uint64_t index_span = align_bytes(index_bytes, sizeof(T));
     const uint64_t error_bytes = uint64_t(hdr.num_pwe) * sizeof(T);
@@ -151,7 +171,7 @@ void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzHeader 
     if (native_bytes > 24) {
         const uint64_t available = (cap - fixed_bytes) & ~uint64_t(7);
         const size_t budget = std::min<uint64_t>({native_bytes - 8, available, UINT32_MAX});
-        packed_bytes = pack_pwe(b.pidx, b.errors, hdr.num_pwe, pwe, budget);
+        packed_bytes = pack_pwe(pidx, errors, hdr.num_pwe, pwe, budget);
     }
     const bool packed = packed_bytes != 0;
     const uint64_t pwe_span = packed ? align_bytes(packed_bytes) : native_bytes;
@@ -166,13 +186,13 @@ void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzHeader 
     if (packed) {
         std::fill(pwe + packed_bytes, pwe + pwe_span, uint8_t(0));
     } else {
-        std::memcpy(pwe, b.pidx, index_bytes);
+        std::memcpy(pwe, pidx, index_bytes);
         std::fill(pwe + index_bytes, pwe + index_span, uint8_t(0));
-        std::memcpy(pwe + index_span, b.errors, error_bytes);
+        std::memcpy(pwe + index_span, errors, error_bytes);
     }
     uint8_t* quant = pwe + pwe_span;
-    std::memcpy(quant, b.qidx, quant_bytes);
-    std::memcpy(quant + quant_bytes, b.qval, quant_bytes);
+    std::memcpy(quant, qidx, quant_bytes);
+    std::memcpy(quant + quant_bytes, qval, quant_bytes);
     archive_bytes = fixed_bytes + pwe_span;
 }
 
@@ -215,7 +235,11 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     const bool dyadic = hdr.levels_xy == hdr.levels_z;
     hdr.flags = WaltzHeader::Magic | uint8_t(dyadic) | (std::is_same_v<T, double> ? 4u : 0u);
     hdr.reorder_bz = uint8_t(morton_depth(c, dyadic, hdr.levels_z));
-    Buffers<T> b = buffers<T>(c, hdr.reorder_bz);
+    T *data, *scratch, *errors;
+    uint16_t *mag, *rank;
+    uint32_t *signs, *qidx, *qval, *pidx;
+    uint8_t *seen, *live;
+    allocate(c, hdr.reorder_bz, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
     hdr.q = 1.5 * bound;
     const T q = T(hdr.q);
     const T inv_q = T(1.0 / hdr.q);
@@ -224,19 +248,20 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
 
     // Quantization also reconstructs the coefficients used by the verification IDWT.
     if (c.ndims == 2)
-        dwt2d(input, b, c, hdr.levels_xy);
+        dwt2d(input, data, scratch, errors, c, hdr.levels_xy);
     else
-        dwt3d(input, b, c, hdr.levels_xy, hdr.levels_z, dyadic);
-    hdr.num_quant_outliers = quantize_morton(b, c, q, inv_q);
+        dwt3d(input, data, scratch, errors, c, hdr.levels_xy, hdr.levels_z, dyadic);
+    hdr.num_quant_outliers = quantize_morton(data, scratch, c, hdr.reorder_bz, q, inv_q,
+                                             rank, mag, signs, qidx, qval, pidx, live);
     const T* reconstructed = c.ndims == 2
-        ? idwt2d(b, c, hdr.levels_xy, b.errors)
-        : idwt3d(b, c, hdr.levels_xy, hdr.levels_z, dyadic, b.errors);
-    hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, b);
-    order_quant_outliers(b, n, hdr.num_quant_outliers);
-    hdr.wzp_bytes = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
+        ? idwt2d(data, scratch, errors, live, c, hdr.levels_xy)
+        : idwt3d(data, scratch, errors, live, hdr.reorder_bz, c, hdr.levels_xy, hdr.levels_z, dyadic);
+    hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, pidx, errors, seen);
+    order_quant_outliers(qidx, qval, n, hdr.num_quant_outliers, seen, scratch);
+    hdr.wzp_bytes = wzp_encode(mag, signs, n, out + BlobSize, cap - BlobSize);
 
     size_t archive_bytes;
-    compress_gather(out, cap, b, hdr, archive_bytes);
+    compress_gather(out, cap, hdr, pidx, errors, qidx, qval, archive_bytes);
     return archive_bytes;
 }
 
@@ -296,34 +321,39 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
 
     const uint8_t *wzp_data, *pwe_index, *pwe_error, *quant_index, *quant_value;
     decompress_scatter(in, size, hdr, wzp_data, pwe_index, pwe_error, quant_index, quant_value);
-    Buffers<T> b = buffers<T>(c, bz);
-    wzp_decode(wzp_data, hdr.wzp_bytes, n, b.mag, b.sign);
-    dequantize_morton(b, c, q);
+    T *data, *scratch, *errors;
+    uint16_t *mag, *rank;
+    uint32_t *signs, *qidx, *qval, *pidx;
+    uint8_t *seen, *live;
+    allocate(c, hdr.reorder_bz, data, scratch, errors, mag, signs, qidx, qval, pidx, seen, rank, live);
+    wzp_decode(wzp_data, hdr.wzp_bytes, n, mag, signs);
+    dequantize_morton(data, c, bz, q, rank, mag, signs, live);
 
-    validate_indices(quant_index, hdr.num_quant_outliers, n, b.seen);
+    validate_indices(quant_index, hdr.num_quant_outliers, n, seen);
     for (uint32_t i = 0; i < hdr.num_quant_outliers; ++i) {
         const uint32_t idx = planes::read<uint32_t>(quant_index + size_t(i) * 4);
         const uint32_t mag = planes::read<uint32_t>(quant_value + size_t(i) * 4);
         if (mag <= 65535 || mag > INT32_MAX) fail("invalid quantization outlier");
         const T x = T(mag) * q;
-        b.data[idx] = b.data[idx] < T(0) ? -x : x;
+        data[idx] = data[idx] < T(0) ? -x : x;
     }
     // Validate repairs before synthesis or exposing caller output.
     if (hdr.packed()) {
-        unpack_pwe(pwe_error, hdr.pwe_bytes, hdr.num_pwe, n, b.pidx, b.errors);
+        unpack_pwe(pwe_error, hdr.pwe_bytes, hdr.num_pwe, n, pidx, errors);
     } else {
-        validate_indices(pwe_index, hdr.num_pwe, n, b.seen);
-        std::memcpy(b.pidx, pwe_index, size_t(hdr.num_pwe) * sizeof(uint32_t));
-        std::memcpy(b.errors, pwe_error, hdr.pwe_bytes);
-        if (!all_finite(b.errors, hdr.num_pwe)) fail("nonfinite correction");
+        validate_indices(pwe_index, hdr.num_pwe, n, seen);
+        std::memcpy(pidx, pwe_index, size_t(hdr.num_pwe) * sizeof(uint32_t));
+        std::memcpy(errors, pwe_error, hdr.pwe_bytes);
+        if (!all_finite(errors, hdr.num_pwe)) fail("nonfinite correction");
     }
 
     // The two quantization outlier arrays can now serve as IDWT low-band storage.
-    T *bands = reinterpret_cast<T *>(b.qidx);
-    T *dst = direct_output(out, q, lx, lz, b.errors, hdr.num_pwe);
-    T* reconstructed = c.ndims == 2 ? idwt2d(b, c, lx, bands, dst)
-                                    : idwt3d(b, c, lx, lz, dyadic, bands, dst);
-    apply_pwe(reconstructed, b.pidx, b.errors, hdr.num_pwe);
+    T *bands = reinterpret_cast<T *>(qidx);
+    T *dst = direct_output(out, q, lx, lz, errors, hdr.num_pwe);
+    T* reconstructed = c.ndims == 2
+        ? idwt2d(data, scratch, bands, live, c, lx, dst)
+        : idwt3d(data, scratch, bands, live, bz, c, lx, lz, dyadic, dst);
+    apply_pwe(reconstructed, pidx, errors, hdr.num_pwe);
     if (reconstructed != out) {
         if (!all_finite(reconstructed, n)) fail("nonfinite reconstruction");
         std::memcpy(out, reconstructed, c.bytes());
@@ -641,21 +671,22 @@ static bool scalar_pwe(const T *input, const T *reconstructed, uint32_t begin, u
 }
 
 template<class T>
-uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double bound, Buffers<T> b) {
+uint32_t collect_pwe(const T* input, const T* reconstructed, uint32_t n, double bound,
+                     uint32_t* pidx, T* residuals, uint8_t* seen) {
     uint32_t num_pwe = 0;
 #ifdef __AVX2__
     // Each chunk writes to its own slice, then the slices are compacted in input order.
     constexpr uint32_t chunk = 65536;
     const size_t chunks = (size_t(n) + chunk - 1) / chunk;
-    // b.seen is unused until outliers are ordered and spans at least one cache line.
-    uint32_t* counts = reinterpret_cast<uint32_t*>(b.seen);
+    // seen is unused until outliers are ordered and spans at least one cache line.
+    uint32_t* counts = reinterpret_cast<uint32_t*>(seen);
     int bad = 0;
 #pragma omp parallel for schedule(static) reduction(| : bad)
     for (size_t j = 0; j < chunks; ++j) {
         const uint32_t off = j * chunk;
         const uint32_t len = std::min(chunk, n - off);
-        uint32_t *indices = b.pidx + off;
-        T *errors = b.errors + off;
+        uint32_t *indices = pidx + off;
+        T *errors = residuals + off;
         uint32_t count = 0;
         if (collect_repairs(input + off, reconstructed + off, len, bound, indices, errors, &count)) {
             for (uint32_t i = 0; i < count; ++i) indices[i] += off;
@@ -668,12 +699,12 @@ uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double 
     for (size_t j = 0; j < chunks; ++j) {
         const uint32_t count = counts[j];
         if (!count) continue;
-        std::memmove(b.pidx + num_pwe, b.pidx + j * chunk, count * sizeof(uint32_t));
-        std::memmove(b.errors + num_pwe, b.errors + j * chunk, count * sizeof(T));
+        std::memmove(pidx + num_pwe, pidx + j * chunk, count * sizeof(uint32_t));
+        std::memmove(residuals + num_pwe, residuals + j * chunk, count * sizeof(T));
         num_pwe += count;
     }
 #else
-    if (!scalar_pwe(input, reconstructed, 0, n, bound, b.pidx, b.errors, num_pwe))
+    if (!scalar_pwe(input, reconstructed, 0, n, bound, pidx, residuals, num_pwe))
         throw std::runtime_error("nonfinite or unrecoverable repair");
 #endif
     return num_pwe;
@@ -692,8 +723,8 @@ bool all_finite(const T* values, uint32_t n) noexcept {
 
 template bool collect_repairs(const float*, const float*, uint32_t, double, uint32_t*, float*, uint32_t*) noexcept;
 template bool collect_repairs(const double*, const double*, uint32_t, double, uint32_t*, double*, uint32_t*) noexcept;
-template uint32_t collect_pwe(const float*, const float*, uint32_t, double, Buffers<float>);
-template uint32_t collect_pwe(const double*, const double*, uint32_t, double, Buffers<double>);
+template uint32_t collect_pwe(const float*, const float*, uint32_t, double, uint32_t*, float*, uint8_t*);
+template uint32_t collect_pwe(const double*, const double*, uint32_t, double, uint32_t*, double*, uint8_t*);
 template bool all_finite(const float*, uint32_t) noexcept;
 template bool all_finite(const double*, uint32_t) noexcept;
 

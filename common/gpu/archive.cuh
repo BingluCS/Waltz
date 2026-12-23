@@ -122,55 +122,53 @@ inline unsigned blocks(unsigned n) {
 
 namespace WALTZ {
 
-struct ArchiveSources {
-    const unsigned char *slots;
-    const unsigned *keys, *offsets, *qkeys;
-    const void* values;
-    const int* qvalues;
-    unsigned slot_bytes;
-};
-__device__ inline void zero_padding(unsigned char* dst,size_t size) {
-    if(threadIdx.x<align_bytes(size)-size)dst[size+threadIdx.x]=0;
+__device__ inline void zero_padding(unsigned char* dst, size_t size) {
+    if (threadIdx.x < align_bytes(size) - size) dst[size + threadIdx.x] = 0;
 }
+
 // Size selection, directory placement and side-stream copies share the archive
 // gather. The host reads the scalar result once, after all work is enqueued.
-static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,ArchiveSources s,
-                                       unsigned ng) {
-    const unsigned t=threadIdx.x, block=blockIdx.x;
+template <class T>
+static __global__ void gather_sections(unsigned char* dst, WaltzBlobHeader h, unsigned ng, const uint8_t* slots,
+                                       const unsigned* offsets, const uint32_t* pwe_index, const T* pwe_error,
+                                       const uint32_t* quant_index, const int32_t* quant_value) {
+    const unsigned t = threadIdx.x, block = blockIdx.x;
     if (block == 0) {
         zero_padding(dst + sizeof(h), h.mag_comp_bytes);
         if (t) return;
     }
-    const unsigned width = h.element_bytes();
+    constexpr unsigned width = sizeof(T);
     const size_t index_bytes = size_t(h.n_pwe) * sizeof(uint32_t);
     const size_t error_bytes = size_t(h.n_pwe) * width;
     const size_t index_span = align_bytes(index_bytes, width);
     const size_t native_bytes = index_span + error_bytes;
-    const unsigned candidate = s.offsets ? s.offsets[ng] : 0;
+    const unsigned candidate = offsets ? offsets[ng] : 0;
     const bool packed = candidate && align_bytes(candidate) < native_bytes;
     h.pwe_bytes = packed ? candidate : unsigned(error_bytes);
-    if(packed)h.flags|=2u;
-    if(!block) {*reinterpret_cast<WaltzBlobHeader*>(dst)=h;return;}
-    auto* repairs=dst+sizeof(h)+align_bytes(h.mag_comp_bytes);
-    const unsigned g=block-1;
-    if(g<ng) {
-        if(packed) {
-            const unsigned off=s.offsets[g], len=s.offsets[g+1]-off;
+    if (packed) h.flags |= 2u;
+    if (!block) {
+        *reinterpret_cast<WaltzBlobHeader*>(dst) = h;
+        return;
+    }
+    auto* repairs = dst + sizeof(h) + align_bytes(h.mag_comp_bytes);
+    const unsigned g = block - 1;
+    if (g < ng) {
+        if (packed) {
+            const unsigned off = offsets[g], len = offsets[g + 1] - off;
             if (!t) reinterpret_cast<unsigned*>(repairs)[g] = off;
-            auto* out=reinterpret_cast<uint32_t*>(repairs+off);
-            const auto* in=reinterpret_cast<const uint32_t*>(s.slots+size_t(g)*s.slot_bytes);
-            for(unsigned j=t;j<len/4;j+=blockDim.x)out[j]=in[j];
-            if(g+1==ng)zero_padding(repairs,candidate);
+            auto* out = reinterpret_cast<uint32_t*>(repairs + off);
+            const auto* in = reinterpret_cast<const uint32_t*>(slots + size_t(g) * packed_pwe::slot_bytes<T>);
+            for (unsigned j = t; j < len / 4; j += blockDim.x)
+                out[j] = in[j];
+            if (g + 1 == ng) zero_padding(repairs, candidate);
         } else {
-            const unsigned j=g*128+t;
+            const unsigned j = g * 128 + t;
             auto* values = repairs + index_span;
-            if(t<128 && j<h.n_pwe) {
-                reinterpret_cast<unsigned*>(repairs)[j]=s.keys[j];
-                if(width==8)reinterpret_cast<uint64_t*>(values)[j]=static_cast<const uint64_t*>(s.values)[j];
-                else reinterpret_cast<uint32_t*>(values)[j]=static_cast<const uint32_t*>(s.values)[j];
+            if (t < 128 && j < h.n_pwe) {
+                reinterpret_cast<unsigned*>(repairs)[j] = pwe_index[j];
+                reinterpret_cast<T*>(values)[j] = pwe_error[j];
             }
-            if (g + 1 == ng && t < index_span - index_bytes)
-                repairs[index_bytes + t] = 0;
+            if (g + 1 == ng && t < index_span - index_bytes) repairs[index_bytes + t] = 0;
         }
         return;
     }
@@ -178,8 +176,8 @@ static __global__ void gather_sections(unsigned char* dst,WaltzBlobHeader h,Arch
     if (j >= h.n_qo) return;
     auto* qkeys = reinterpret_cast<uint32_t*>(repairs + (packed ? align_bytes(candidate) : native_bytes));
     auto* qvalues = reinterpret_cast<int32_t*>(qkeys + h.n_qo);
-    qkeys[j] = s.qkeys[j];
-    qvalues[j] = s.qvalues[j];
+    qkeys[j] = quant_index[j];
+    qvalues[j] = quant_value[j];
 }
 
 template <typename T>
@@ -243,10 +241,9 @@ static void compress_gather(void* output, size_t capacity, uint32_t element_coun
         quant_index = reinterpret_cast<const unsigned*>(q);
         quant_value = reinterpret_cast<const int*>(q + quant_bytes);
     }
-    const ArchiveSources sources{slots,
-        pwe_index,offsets,quant_index,pwe_error,quant_value,packed_pwe::slot_bytes<T>};
-    gather_sections<<<1+ng+(qout_count+255)/256,256,0,stream>>>(
-        static_cast<unsigned char*>(output),hdr,sources,ng);
+    gather_sections<<<1 + ng + (qout_count + 255) / 256, 256, 0, stream>>>(
+        static_cast<unsigned char*>(output), hdr, ng, slots, offsets, pwe_index, pwe_error,
+        quant_index, quant_value);
     gpu::check(WALTZ_GPU(GetLastError)());
     if(offsets && !preflight)gpu::check(WALTZ_GPU(MemcpyAsync)(&packed_bytes,offsets+ng,4,WALTZ_GPU(MemcpyDeviceToHost),stream));
     gpu::check(WALTZ_GPU(StreamSynchronize)(stream));

@@ -613,38 +613,38 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
 }
 
 void release() {
-    if (WZPConfig::device >= 0) {
+    if (wzp_device >= 0) {
         int previous = 0;
         gpu::check(cudaGetDevice(&previous));
-        gpu::check(cudaSetDevice(WZPConfig::device));
+        gpu::check(cudaSetDevice(wzp_device));
         // slots owns the allocation. The four other device pointers are views.
-        gpu::check(cudaFree(WZPConfig::slots));
-        if (WZPConfig::timing_begin)
-            gpu::check(cudaEventDestroy(WZPConfig::timing_begin));
-        if (WZPConfig::timing_end)
-            gpu::check(cudaEventDestroy(WZPConfig::timing_end));
+        gpu::check(cudaFree(wzp_slots));
+        if (wzp_begin)
+            gpu::check(cudaEventDestroy(wzp_begin));
+        if (wzp_end)
+            gpu::check(cudaEventDestroy(wzp_end));
         gpu::check(cudaSetDevice(previous));
     }
-    if (WZPConfig::host_payload)
-        gpu::check(cudaFreeHost(WZPConfig::host_payload));
-    WZPConfig::device = -1;
-    WZPConfig::capacity_n = 0;
-    WZPConfig::slots = WZPConfig::sign_slots = WZPConfig::cmpdata = nullptr;
-    WZPConfig::blob_capacity = 0;
-    WZPConfig::group_done = nullptr;
-    WZPConfig::group_carry = nullptr;
-    WZPConfig::host_payload = nullptr;
-    WZPConfig::timing_begin = WZPConfig::timing_end = nullptr;
-    WZPConfig::signed_payload_offset = 0;
+    if (wzp_host_payload)
+        gpu::check(cudaFreeHost(wzp_host_payload));
+    wzp_device = -1;
+    wzp_capacity = 0;
+    wzp_slots = wzp_sign_slots = wzp_buffer = nullptr;
+    wzp_buffer_bytes = 0;
+    wzp_group_done = nullptr;
+    wzp_group_carry = nullptr;
+    wzp_host_payload = nullptr;
+    wzp_begin = wzp_end = nullptr;
+    wzp_payload_offset = 0;
 }
 
 void reserve(uint32_t n, cudaStream_t stream) {
     int device = -1;
     const auto device_status = cudaGetDevice(&device);
     if (device_status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(device_status));
-    if (!n || (WZPConfig::device == device && WZPConfig::capacity_n >= n)) return;
+    if (!n || (wzp_device == device && wzp_capacity >= n)) return;
     release();
-    WZPConfig::device = device;
+    wzp_device = device;
     const size_t chunks = 1 + (size_t(n) - 1) / ELEMS_PER_CHUNK;
     const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
     const auto aligned = [](size_t bytes) { return (bytes + 255U) & ~size_t(255U); };
@@ -660,20 +660,20 @@ void reserve(uint32_t n, cudaStream_t stream) {
             throw std::runtime_error(cudaGetErrorString(status));
         }
     };
-    check(cudaMalloc(&WZPConfig::slots, total));
-    WZPConfig::sign_slots = WZPConfig::slots + signs_at;
-    WZPConfig::cmpdata = WZPConfig::slots + blob_at;
-    WZPConfig::blob_capacity = blob_bytes;
-    WZPConfig::group_done = reinterpret_cast<uint32_t*>(WZPConfig::slots + done_at);
-    WZPConfig::group_carry = reinterpret_cast<unsigned long long*>(WZPConfig::slots + carry_at);
-    check(cudaMallocHost(&WZPConfig::host_payload, sizeof(uint32_t)));
-    check(cudaEventCreate(&WZPConfig::timing_begin));
-    check(cudaEventCreate(&WZPConfig::timing_end));
-    check(cudaMemsetAsync(WZPConfig::group_done, 0, groups * sizeof(uint32_t), stream));
+    check(cudaMalloc(&wzp_slots, total));
+    wzp_sign_slots = wzp_slots + signs_at;
+    wzp_buffer = wzp_slots + blob_at;
+    wzp_buffer_bytes = blob_bytes;
+    wzp_group_done = reinterpret_cast<uint32_t*>(wzp_slots + done_at);
+    wzp_group_carry = reinterpret_cast<unsigned long long*>(wzp_slots + carry_at);
+    check(cudaMallocHost(&wzp_host_payload, sizeof(uint32_t)));
+    check(cudaEventCreate(&wzp_begin));
+    check(cudaEventCreate(&wzp_end));
+    check(cudaMemsetAsync(wzp_group_done, 0, groups * sizeof(uint32_t), stream));
     reset_counter_kernel<<<1, 1, 0, stream>>>();
     check(cudaGetLastError());
     check(cudaStreamSynchronize(stream));
-    WZPConfig::capacity_n = n;
+    wzp_capacity = n;
 }
 
 template <LowRouting Route = LowRouting::Linear, typename DirectT>
@@ -691,7 +691,7 @@ void decode_reordered_impl(const void* cmpdata,
     const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const bool measure = ms || Waltz_report_enabled;
-    if (measure) gpu::check(cudaEventRecord(WZPConfig::timing_begin, stream));
+    if (measure) gpu::check(cudaEventRecord(wzp_begin, stream));
     const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
                              dims.z % 2U == 0U;
     const bool full_layout = dims.x % 16U == 0U && dims.y % 16U == 0U &&
@@ -724,10 +724,10 @@ void decode_reordered_impl(const void* cmpdata,
                 static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
                 output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,1,WALTZ::sparse::input);
     }
-    if (measure) gpu::check(cudaEventRecord(WZPConfig::timing_end, stream));
+    if (measure) gpu::check(cudaEventRecord(wzp_end, stream));
     if (ms) {
-        gpu::check(cudaEventSynchronize(WZPConfig::timing_end));
-        *ms = WZPConfig::elapsed();
+        gpu::check(cudaEventSynchronize(wzp_end));
+        *ms = wzp_elapsed();
     }
     gpu::check(cudaGetLastError());
 }
@@ -742,9 +742,9 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
     reserve(n, stream);
     // Scratch and temporary records stay inside the codec-owned slab.
     if(archive){
-        const auto b=uintptr_t(archive), start=uintptr_t(WZPConfig::slots);
-        const size_t groups_max=(size_t(WZPConfig::capacity_n)+131071)/131072;
-        const auto end=uintptr_t(WZPConfig::group_carry)+groups_max*8;
+        const auto b=uintptr_t(archive), start=uintptr_t(wzp_slots);
+        const size_t groups_max=(size_t(wzp_capacity)+131071)/131072;
+        const auto end=uintptr_t(wzp_group_carry)+groups_max*8;
         if(b<end && start<uintptr_t(archive)+capacity)
             throw std::invalid_argument("WZP target aliases scratch");
     }
@@ -752,25 +752,25 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
     const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
-    WZPConfig::signed_payload_offset = metadata_offset;
+    wzp_payload_offset = metadata_offset;
     const byte* const raw = reinterpret_cast<const byte*>(input);
-    byte* const metadata = WZPConfig::cmpdata + ((WZPConfig::blob_capacity+255u)&~size_t(255));
-    gpu::check(cudaEventRecord(WZPConfig::timing_begin, stream));
-    gpu::check(cudaMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), stream));
+    byte* const metadata = wzp_buffer + ((wzp_buffer_bytes+255u)&~size_t(255));
+    gpu::check(cudaEventRecord(wzp_begin, stream));
+    gpu::check(cudaMemsetAsync(wzp_group_carry, 0, size_t(groups) * sizeof(unsigned long long), stream));
     encode_kernel<<<512, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
-        WZPConfig::slots, WZPConfig::sign_slots, metadata, archive?archive:WZPConfig::cmpdata,
-        WZPConfig::group_done, WZPConfig::group_carry);
+        wzp_slots, wzp_sign_slots, metadata, archive?archive:wzp_buffer,
+        wzp_group_done, wzp_group_carry);
 
-    gpu::check(cudaMemcpyFromSymbolAsync(WZPConfig::host_payload, payload_size, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream));
-    gpu::check(cudaEventRecord(WZPConfig::timing_end, stream));
+    gpu::check(cudaMemcpyFromSymbolAsync(wzp_host_payload, payload_size, sizeof(uint32_t), 0, cudaMemcpyDeviceToHost, stream));
+    gpu::check(cudaEventRecord(wzp_end, stream));
     reset_counter_kernel<<<1, 1, 0, stream>>>();
     gpu::check(cudaGetLastError());
 }
 
 size_t finish_encode(double* ms) {
-    gpu::check(cudaEventSynchronize(WZPConfig::timing_end));
-    if (ms) *ms = WZPConfig::elapsed();
-    return WZPConfig::signed_payload_offset + static_cast<size_t>(WZPConfig::host_payload[0]);
+    gpu::check(cudaEventSynchronize(wzp_end));
+    if (ms) *ms = wzp_elapsed();
+    return wzp_payload_offset + static_cast<size_t>(wzp_host_payload[0]);
 }
 
 template<class T>

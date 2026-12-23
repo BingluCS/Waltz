@@ -652,35 +652,35 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
 }
 
 void release() {
-    if (WZPConfig::device >= 0) {
+    if (wzp_device >= 0) {
         int previous = 0;
         gpu::check(hipGetDevice(&previous));
-        gpu::check(hipSetDevice(WZPConfig::device));
+        gpu::check(hipSetDevice(wzp_device));
         // slots owns the allocation. The four other device pointers are views.
-        gpu::check(hipFree(WZPConfig::slots));
-        if (WZPConfig::timing_begin)
-            gpu::check(hipEventDestroy(WZPConfig::timing_begin));
-        if (WZPConfig::timing_end)
-            gpu::check(hipEventDestroy(WZPConfig::timing_end));
+        gpu::check(hipFree(wzp_slots));
+        if (wzp_begin)
+            gpu::check(hipEventDestroy(wzp_begin));
+        if (wzp_end)
+            gpu::check(hipEventDestroy(wzp_end));
         gpu::check(hipSetDevice(previous));
     }
-    WZPConfig::device = -1;
-    WZPConfig::capacity_n = 0;
-    WZPConfig::slots = WZPConfig::sign_slots = WZPConfig::cmpdata = nullptr;
-    WZPConfig::blob_capacity = 0;
-    WZPConfig::group_done = nullptr;
-    WZPConfig::group_carry = nullptr;
-    WZPConfig::timing_begin = WZPConfig::timing_end = nullptr;
-    WZPConfig::signed_payload_offset = 0;
+    wzp_device = -1;
+    wzp_capacity = 0;
+    wzp_slots = wzp_sign_slots = wzp_buffer = nullptr;
+    wzp_buffer_bytes = 0;
+    wzp_group_done = nullptr;
+    wzp_group_carry = nullptr;
+    wzp_begin = wzp_end = nullptr;
+    wzp_payload_offset = 0;
 }
 
 void reserve(uint32_t n, hipStream_t stream) {
     int device = -1;
     const auto device_status = hipGetDevice(&device);
     if (device_status != hipSuccess) throw std::runtime_error(hipGetErrorString(device_status));
-    if (!n || (WZPConfig::device == device && WZPConfig::capacity_n >= n)) return;
+    if (!n || (wzp_device == device && wzp_capacity >= n)) return;
     release();
-    WZPConfig::device = device;
+    wzp_device = device;
     const size_t chunks = 1 + (size_t(n) - 1) / ELEMS_PER_CHUNK;
     const size_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
     const auto aligned = [](size_t bytes) { return (bytes + 255U) & ~size_t(255U); };
@@ -698,20 +698,20 @@ void reserve(uint32_t n, hipStream_t stream) {
     };
     int compute_units = 0;
     check(hipDeviceGetAttribute(&compute_units, hipDeviceAttributeMultiprocessorCount, device));
-    WZPConfig::workers = 2u * static_cast<unsigned>(compute_units);
-    check(hipMalloc(&WZPConfig::slots, total));
-    WZPConfig::sign_slots = WZPConfig::slots + signs_at;
-    WZPConfig::cmpdata = WZPConfig::slots + blob_at;
-    WZPConfig::blob_capacity = blob_bytes;
-    WZPConfig::group_done = reinterpret_cast<uint32_t*>(WZPConfig::slots + done_at);
-    WZPConfig::group_carry = reinterpret_cast<unsigned long long*>(WZPConfig::slots + carry_at);
-    check(hipEventCreate(&WZPConfig::timing_begin));
-    check(hipEventCreate(&WZPConfig::timing_end));
-    check(hipMemsetAsync(WZPConfig::group_done, 0, groups * sizeof(uint32_t), stream));
+    wzp_workers = 2u * static_cast<unsigned>(compute_units);
+    check(hipMalloc(&wzp_slots, total));
+    wzp_sign_slots = wzp_slots + signs_at;
+    wzp_buffer = wzp_slots + blob_at;
+    wzp_buffer_bytes = blob_bytes;
+    wzp_group_done = reinterpret_cast<uint32_t*>(wzp_slots + done_at);
+    wzp_group_carry = reinterpret_cast<unsigned long long*>(wzp_slots + carry_at);
+    check(hipEventCreate(&wzp_begin));
+    check(hipEventCreate(&wzp_end));
+    check(hipMemsetAsync(wzp_group_done, 0, groups * sizeof(uint32_t), stream));
     reset_counter_kernel<<<1, 1, 0, stream>>>();
     check(hipGetLastError());
     check(hipStreamSynchronize(stream));
-    WZPConfig::capacity_n = n;
+    wzp_capacity = n;
 }
 
 template <LowRouting Route = LowRouting::Linear, typename DirectT>
@@ -729,7 +729,7 @@ void decode_reordered_impl(const void* cmpdata,
     const uint32_t chunks = output_bytes / CS + (output_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const bool measure = ms || Waltz_report_enabled;
-    if (measure) gpu::check(hipEventRecord(WZPConfig::timing_begin, stream));
+    if (measure) gpu::check(hipEventRecord(wzp_begin, stream));
     const bool aligned_bz2 = block_z == 2U && dims.x % 16U == 0U && dims.y % 16U == 0U &&
                              dims.z % 2U == 0U;
     const bool full_layout = dims.x % 16U == 0U && dims.y % 16U == 0U &&
@@ -765,10 +765,10 @@ void decode_reordered_impl(const void* cmpdata,
                 static_cast<const byte*>(cmpdata), chunks, groups, output_bytes,
                 output, offset_table, q, dims.x, dims.y, dims.z, block_z,coarse,Route,1);
     }
-    if (measure) gpu::check(hipEventRecord(WZPConfig::timing_end, stream));
+    if (measure) gpu::check(hipEventRecord(wzp_end, stream));
     if (ms) {
-        gpu::check(hipEventSynchronize(WZPConfig::timing_end));
-        *ms = WZPConfig::elapsed();
+        gpu::check(hipEventSynchronize(wzp_end));
+        *ms = wzp_elapsed();
     }
     gpu::check(hipGetLastError());
 }
@@ -784,9 +784,9 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
     reserve(n, stream);
     // Scratch and temporary records stay inside the codec-owned slab.
     if(archive){
-        const auto b=uintptr_t(archive), start=uintptr_t(WZPConfig::slots);
-        const size_t groups_max=(size_t(WZPConfig::capacity_n)+131071)/131072;
-        const auto end=uintptr_t(WZPConfig::group_carry)+groups_max*8;
+        const auto b=uintptr_t(archive), start=uintptr_t(wzp_slots);
+        const size_t groups_max=(size_t(wzp_capacity)+131071)/131072;
+        const auto end=uintptr_t(wzp_group_carry)+groups_max*8;
         if(b<end && start<uintptr_t(archive)+capacity)
             throw std::invalid_argument("WZP target aliases scratch");
     }
@@ -794,33 +794,33 @@ void encode_into(const uint16_t* input, const uint32_t* sign_bitmap, uint32_t n,
     const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0);
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1u) / GROUP_CHUNKS;
     const size_t metadata_offset = static_cast<size_t>(groups) * sizeof(uint32_t);
-    WZPConfig::signed_payload_offset = metadata_offset;
+    wzp_payload_offset = metadata_offset;
     const byte* const raw = reinterpret_cast<const byte*>(input);
-    byte* const metadata = WZPConfig::cmpdata + ((WZPConfig::blob_capacity+255u)&~size_t(255));
+    byte* const metadata = wzp_buffer + ((wzp_buffer_bytes+255u)&~size_t(255));
     // Reset and clear on the producer queue before handing off the input.
     const hipStream_t prep = ready ? producer : stream;
     reset_counter_kernel<<<1, 1, 0, prep>>>();
     gpu::check(hipGetLastError());
-    gpu::check(hipMemsetAsync(WZPConfig::group_carry, 0, size_t(groups) * sizeof(unsigned long long), prep));
+    gpu::check(hipMemsetAsync(wzp_group_carry, 0, size_t(groups) * sizeof(unsigned long long), prep));
     if (ready) {
         gpu::check(hipEventRecord(ready, producer));
         gpu::check(hipStreamWaitEvent(stream, ready, 0));
     }
     // Keep the encoder queue markers even with reporting disabled.
     // Removing this pair delays short overlapped encodes on DTK.
-    gpu::check(hipEventRecord(WZPConfig::timing_begin, stream));
+    gpu::check(hipEventRecord(wzp_begin, stream));
     const unsigned workers = WALTZ_DCU_TUNED
-        ? std::min<unsigned>(chunks, WZPConfig::workers) : 512;
+        ? std::min<unsigned>(chunks, wzp_workers) : 512;
     encode_kernel<<<workers, TPB, 0, stream>>>(raw, input_bytes, sign_bitmap,
-        WZPConfig::slots, WZPConfig::sign_slots, metadata, archive?archive:WZPConfig::cmpdata,
-        WZPConfig::group_done, WZPConfig::group_carry, payload_bytes);
+        wzp_slots, wzp_sign_slots, metadata, archive?archive:wzp_buffer,
+        wzp_group_done, wzp_group_carry, payload_bytes);
 
-    gpu::check(hipEventRecord(WZPConfig::timing_end, stream));
+    gpu::check(hipEventRecord(wzp_end, stream));
     gpu::check(hipGetLastError());
 }
 
 size_t wzp_encoded_size(uint32_t payload_bytes) {
-    return WZPConfig::signed_payload_offset + size_t(payload_bytes);
+    return wzp_payload_offset + size_t(payload_bytes);
 }
 
 template<class T>

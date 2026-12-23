@@ -133,26 +133,11 @@ static sparse::Map proof_map(dim3 n,unsigned bz,bool enable,bool dyadic,int lx,c
 
 // WZP and verification consume the same forward transform. The backends
 // choose which queue runs each task and how to collect its completion event.
-template<class T> struct EncodeJob {
-    const uint16_t* magnitudes;
-    const uint32_t* signs;
-    uint32_t count;
-    unsigned char* payload;
-    size_t capacity;
-    T *coefficients, *scratch, *temporary;
-    dim3 dims;
-    uint8_t levels_xy, levels_z;
-    native_repairs::Emit<T> repairs;
-
-    void verify(gpu::Stream stream) const {
-        allhalo::idwt<allhalo::CoefficientLayout::Compression>(
-            coefficients, scratch, temporary, dims, levels_xy, levels_z,
-            levels_xy == levels_z, repairs, stream);
-        gpu::check(WALTZ_GPU(GetLastError)());
-    }
-
-    size_t run(gpu::Stream stream, gpu::Timer* timers, double& wzp_ms, double& idwt_ms) const;
-};
+template<class Verify>
+static size_t encode_and_verify(const uint16_t* magnitudes, const uint32_t* signs, uint32_t count,
+                                unsigned char* payload, size_t capacity, unsigned* counters,
+                                Verify verify, gpu::Stream stream, gpu::Timer* timers,
+                                double& wzp_ms, double& idwt_ms);
 
 static size_t archive_capacity(const WaltzConfig& config) {
     const uint64_t num = config.num;
@@ -248,8 +233,8 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
 
     if (build_offsets) {
         if (Waltz_report_enabled) block_offset_timer.start(stream);
-        WALTZ::lossless::d_build_block_ioffset<<<dim3(dec_quant_bz, offset_shapes), 256, 0, stream>>>(
-            d_tb, 16U, 16U, dec_quant_bz, dims.x, static_cast<size_t>(dims.x) * dims.y, dims);
+        WALTZ::lossless::build_morton_table<true><<<dim3(dec_quant_bz, offset_shapes), 256, 0, stream>>>(
+            d_tb, dec_quant_bz, dims);
         if (Waltz_report_enabled) block_offset_timer.record_stop(stream);
         offsets.dims = dims;
         offsets.bz = dec_quant_bz;
@@ -306,7 +291,7 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (Waltz_report_enabled) {
         Waltz_print_decompression(orig, bytes,
             {build_offsets ? block_offset_timer.elapsed_ready() : 0.0,
-             WZPConfig::elapsed(), hdr.n_qo ? unquant_timer.elapsed_ready() : 0.0,
+             lossless::wzp_elapsed(), hdr.n_qo ? unquant_timer.elapsed_ready() : 0.0,
              idwt_timer.elapsed_ready(), pwe_timer.elapsed_ready()});
     }
     return orig;
@@ -432,8 +417,8 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
             old_dims.x != data_dims.x || old_dims.y != data_dims.y || old_dims.z != data_dims.z;
         if (build_rank) {
             if (record_events) block_rank_timer.start(stream);
-            lossless::d_build_block_rank<<<dim3(reorder_bz, rank_shapes), 256, 0, stream>>>(
-                d_tb, 16U, 16U, reorder_bz, data_dims);
+            lossless::build_morton_table<false><<<dim3(reorder_bz, rank_shapes), 256, 0, stream>>>(
+                d_tb, reorder_bz, data_dims);
             if (record_events) block_rank_timer.record_stop(stream);
             compression_workspace.dims = data_dims;
             compression_workspace.bz = reorder_bz;
@@ -466,17 +451,22 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
         if (record_events) timer.record_stop(stream);
 
         compression_overlap.ensure();
-        const EncodeJob<T> job{
-            d_q_abs, d_q_sign, datasize, reinterpret_cast<unsigned char*>(d_comp_data) + BlobSize,
-            dst_capacity - BlobSize, d_q, d_data, tmp_data, data_dims, levels_xy, levels_z,
-            {d_ori_data, real_error, T(real_error), d_cnt, d_poi, d_poe, pout_cap, packed_counter}};
+        const native_repairs::Emit<T> repairs{
+            d_ori_data, real_error, T(real_error), d_cnt, d_poi, d_poe, pout_cap, packed_counter};
+        const auto verify = [&](gpu::Stream queue) {
+            allhalo::idwt<allhalo::CoefficientLayout::Compression>(
+                d_q, d_data, tmp_data, data_dims, levels_xy, levels_z, use_dyadic, repairs, queue);
+            gpu::check(WALTZ_GPU(GetLastError)());
+        };
         if (!retry) {
-            magc = job.run(stream, timers, t_mag, t_idwt);
+            unsigned char* payload = reinterpret_cast<unsigned char*>(d_comp_data) + BlobSize;
+            magc = encode_and_verify(d_q_abs, d_q_sign, datasize, payload, dst_capacity - BlobSize,
+                                     d_cnt, verify, stream, timers, t_mag, t_idwt);
         } else {
             // IDWT consumed the coefficients. Regenerate both lists in the new
             // slab, keeping the completed WZP payload in the caller's archive.
             if (record_events) gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.begin, stream));
-            job.verify(stream);
+            verify(stream);
             if (record_events) gpu::check(WALTZ_GPU(EventRecord)(compression_overlap.done, stream));
             gpu::check(WALTZ_GPU(MemcpyAsync)(g_host_outlier_counts, d_cnt, 3 * sizeof(unsigned),
                                               WALTZ_GPU(MemcpyDeviceToHost), stream));

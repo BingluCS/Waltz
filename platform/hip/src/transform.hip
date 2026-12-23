@@ -20,13 +20,12 @@ template <bool Up> __device__ __forceinline__ float neighbor(float value) {
 }
 
 __device__ __forceinline__ void synthesize_x(float& even, float& odd) {
-    using C = warp97::Constants<float>;
-    even *= C::IK;
-    odd *= -C::K;
-    even = warp97::madd(-C::D, odd + neighbor<true>(odd), even);
-    odd = warp97::madd(-C::G, even + neighbor<false>(even), odd);
-    even = warp97::madd(-C::B, odd + neighbor<true>(odd), even);
-    odd = warp97::madd(-C::A, even + neighbor<false>(even), odd);
+    even *= CDF97::inv_scale<float>;
+    odd *= -CDF97::scale<float>;
+    even = warp97::madd(-CDF97::delta<float>, odd + neighbor<true>(odd), even);
+    odd = warp97::madd(-CDF97::gamma<float>, even + neighbor<false>(even), odd);
+    even = warp97::madd(-CDF97::beta<float>, odd + neighbor<true>(odd), even);
+    odd = warp97::madd(-CDF97::alpha<float>, even + neighbor<false>(even), odd);
 }
 
 // A lane owns two neighboring X columns. Both columns use the same reflected
@@ -123,145 +122,136 @@ inline bool use_pipeline(dim3 n, int levels) {
 
 // At time 2i+4 the rightmost input needed by pair i has arrived. Emit its
 // detail and feed the low sample to the next level without storing it.
-template <class T, int Depth> struct Analysis {
-    using C = warp97::Constants<T>;
-    T even, odd, a, b, g;
-    Analysis<T, Depth - 1> next;
-
-    __device__ __forceinline__ void step(T sample, int t, int n, int levels, T* dst, size_t pitch) {
-        using warp97::madd;
-        if (t & 1) {
-            odd = sample;
-            return;
-        }
-        if (!t) {
-            even = sample;
-            return;
-        }
-        const int i = t / 2 - 2, lo = (n + 1) / 2;
-        T low = T(0);
-        if (i < lo) {
-            // Mirror at the appropriate lifting step for even and odd tails.
-            const T e = t < n ? sample : even;
-            const T an = t == n + 1 ? a : madd(C::A, even + e, odd);
-            const T bn = t == n + 2 ? b : madd(C::B, (t == 2 ? an : a) + an, even);
-            const T gn = t == n + 3 ? g : madd(C::G, b + bn, a);
-            low = madd(C::D, (t == 4 ? gn : g) + gn, b) * C::K;
-            even = e;
-            a = an;
-            b = bn;
-            g = gn;
-            if (i < 0) return;
-            if (i < n / 2) dst[(i + lo) * pitch] = gn * (-C::IK);
-            if (levels == 1) {
-                dst[i * pitch] = low;
-                return;
-            }
-        }
-        // Continue the clock past the last real sample to drain coarser levels.
-        if constexpr (Depth > 1)
-            if (levels > 1) next.step(low, i, lo, levels - 1, dst, pitch);
+template <int Level, class T>
+__device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], T sample, int t, int n, int levels,
+                                               T* dst, size_t pitch) {
+    auto& [even, odd, a, b, g] = state[Level];
+    using warp97::madd;
+    if (t & 1) {
+        odd = sample;
+        return;
     }
-};
-
-template <class T> struct Analysis<T, 0> {};
+    if (!t) {
+        even = sample;
+        return;
+    }
+    const int i = t / 2 - 2, lo = (n + 1) / 2;
+    T low = T(0);
+    if (i < lo) {
+        // Mirror at the appropriate lifting step for even and odd tails.
+        const T e = t < n ? sample : even;
+        const T an = t == n + 1 ? a : madd(CDF97::alpha<T>, even + e, odd);
+        const T bn = t == n + 2 ? b : madd(CDF97::beta<T>, (t == 2 ? an : a) + an, even);
+        const T gn = t == n + 3 ? g : madd(CDF97::gamma<T>, b + bn, a);
+        low = madd(CDF97::delta<T>, (t == 4 ? gn : g) + gn, b) * CDF97::scale<T>;
+        even = e;
+        a = an;
+        b = bn;
+        g = gn;
+        if (i < 0) return;
+        if (i < n / 2) dst[(i + lo) * pitch] = gn * (-CDF97::inv_scale<T>);
+        if (levels == 1) {
+            dst[i * pitch] = low;
+            return;
+        }
+    }
+    // Continue the clock past the last real sample to drain coarser levels.
+    if constexpr (Level + 1 < CDF97_MAX_LEVELS) {
+        if (levels > 1) forward_z_step<Level + 1>(state, low, i, lo, levels - 1, dst, pitch);
+    }
+}
 
 template <class T> __global__ void forward(const T* src, dim3 shape, int levels, T* dst) {
     const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t pitch = size_t(shape.x) * shape.y;
     if (col >= pitch) return;
-    Analysis<T, CDF97_MAX_LEVELS> stage{};
+    T state[CDF97_MAX_LEVELS][5]{};
     const int n = shape.z;
     // Compose t -> 2t+4 starting from the last low index at the coarsest level.
     const int end = (((n - 1) >> levels) << levels) + 4 * ((1 << levels) - 1);
 #pragma unroll 1
-    for (int t = 0; t <= end; ++t) stage.step(t < n ? src[t * pitch + col] : T(0), t, n, levels, dst + col, pitch);
+    for (int t = 0; t <= end; ++t)
+        forward_z_step<0>(state, t < n ? src[t * pitch + col] : T(0), t, n, levels, dst + col, pitch);
 }
-
-template <class T> struct Input {
-    const T *bands, *low;
-    int cutoff;
-    size_t pitch;
-
-    __device__ __forceinline__ T load(int i) const { return (i < cutoff ? low : bands)[i * pitch]; }
-};
 
 // Pull only two levels at a time to bound live register state. Each call
 // consumes the next sample in order, caching the odd output of each pair.
-template <class T, int Depth> struct Synthesis {
-    using C = warp97::Constants<T>;
-    T l0, l1, l2, l3, h0, h1, h2, h3, h4;
-    T even, g, b, odd;
-    Synthesis<T, Depth - 1> coarse;
-
-    __device__ __forceinline__ T get(const Input<T>& src, int n, int i) {
-        using warp97::madd;
-        if (i & 1) return odd;
-        const int j = i / 2, lo = (n + 1) / 2;
-// Window in band coordinates: L[j-1..j+2], H[j-2..j+2].
+template <int Level, class T, class Load>
+__device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 5 + 4], const Load& load, int n, int i) {
+    // Four low samples, five high samples and four values carried between pairs.
+    auto& [l0, l1, l2, l3, h0, h1, h2, h3, h4, even, g, b, odd] = state[Level];
+    using warp97::madd;
+    if (i & 1) return odd;
+    const int j = i / 2, lo = (n + 1) / 2;
+    // Window in band coordinates: L[j-1..j+2], H[j-2..j+2].
 #pragma unroll 1
-        for (int t = j ? j + 2 : 0; t <= j + 2; ++t) {
-            T l;
-            if (t < lo)
-                l = coarse.get(src, lo, t);
-            else if (t == lo)
-                l = (n & 1) ? l2 : l3;
+    for (int t = j ? j + 2 : 0; t <= j + 2; ++t) {
+        T l;
+        if (t < lo) {
+            if constexpr (Level == 1)
+                l = load(t);
             else
-                l = (n & 1) ? l0 : l1;
-            const int u = 2 * t + 1;
-            const T h = src.load(lo + (u < n ? u : 2 * (n - 1) - u) / 2);
-            l0 = l1;
-            l1 = l2;
-            l2 = l3;
-            l3 = l;
-            h0 = h1;
-            h1 = h2;
-            h2 = h3;
-            h3 = h4;
-            h4 = h;
-        }
-        if (!j) {
-            l0 = l2;
-            h0 = h3;
-            h1 = h2;
-        }
-
-        // Preserve the two folded endpoint FMAs of lift_inverse. A new
-        // numerical tile must rebuild its left edge, even within a column.
-        constexpr int Z = sizeof(T) == 4 ? 16 : 8;
-        if (i % Z == 0) {
-            const T em = madd(-C::D, madd(-C::K, h0, h1 * (-C::K)), l0 * C::IK);
-            const T e0 = madd(-C::D, h1 * (-C::K) + h2 * (-C::K), l1 * C::IK);
-            even = madd(-C::D, h2 * (-C::K) + h3 * (-C::K), l2 * C::IK);
-            const T gm = madd(-C::G, em + e0, h1 * (-C::K));
-            g = madd(-C::G, e0 + even, h2 * (-C::K));
-            b = madd(-C::B, gm + g, e0);
-        }
-        const T sum = i % Z == Z - 2 ? madd(-C::K, h4, h3 * (-C::K)) : h3 * (-C::K) + h4 * (-C::K);
-        const T en = madd(-C::D, sum, l3 * C::IK);
-        const T gn = madd(-C::G, even + en, h3 * (-C::K));
-        const T bn = madd(-C::B, g + gn, even);
-        const T value = b;
-        odd = madd(-C::A, b + bn, g);
-        even = en;
-        g = gn;
-        b = bn;
-        return value;
+                l = inverse_z_step<Level + 1>(state, load, lo, t);
+        } else if (t == lo)
+            l = (n & 1) ? l2 : l3;
+        else
+            l = (n & 1) ? l0 : l1;
+        const int u = 2 * t + 1;
+        const T h = load(lo + (u < n ? u : 2 * (n - 1) - u) / 2);
+        l0 = l1;
+        l1 = l2;
+        l2 = l3;
+        l3 = l;
+        h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = h4;
+        h4 = h;
     }
-};
+    if (!j) {
+        l0 = l2;
+        h0 = h3;
+        h1 = h2;
+    }
 
-template <class T> struct Synthesis<T, 0> {
-    __device__ __forceinline__ T get(const Input<T>& src, int, int i) { return src.load(i); }
-};
+    // Preserve the two folded endpoint FMAs of lift_inverse. A new
+    // numerical tile must rebuild its left edge, even within a column.
+    constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+    if (i % Z == 0) {
+        const T em =
+            madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, h0, h1 * (-CDF97::scale<T>)), l0 * CDF97::inv_scale<T>);
+        const T e0 =
+            madd(-CDF97::delta<T>, h1 * (-CDF97::scale<T>) + h2 * (-CDF97::scale<T>), l1 * CDF97::inv_scale<T>);
+        even = madd(-CDF97::delta<T>, h2 * (-CDF97::scale<T>) + h3 * (-CDF97::scale<T>), l2 * CDF97::inv_scale<T>);
+        const T gm = madd(-CDF97::gamma<T>, em + e0, h1 * (-CDF97::scale<T>));
+        g = madd(-CDF97::gamma<T>, e0 + even, h2 * (-CDF97::scale<T>));
+        b = madd(-CDF97::beta<T>, gm + g, e0);
+    }
+    const T sum = i % Z == Z - 2 ? madd(-CDF97::scale<T>, h4, h3 * (-CDF97::scale<T>))
+                                 : h3 * (-CDF97::scale<T>) + h4 * (-CDF97::scale<T>);
+    const T en = madd(-CDF97::delta<T>, sum, l3 * CDF97::inv_scale<T>);
+    const T gn = madd(-CDF97::gamma<T>, even + en, h3 * (-CDF97::scale<T>));
+    const T bn = madd(-CDF97::beta<T>, g + gn, even);
+    const T value = b;
+    odd = madd(-CDF97::alpha<T>, b + bn, g);
+    even = en;
+    g = gn;
+    b = bn;
+    return value;
+}
 
 template <class T, class Emit> __global__ void inverse_pair(const T* bands, const T* low, dim3 shape, Emit emit) {
     const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t pitch = size_t(shape.x) * shape.y;
     if (col >= pitch) return;
-    const Input<T> src{bands + col, low + col, int((shape.z + 3) / 4), pitch};
-    Synthesis<T, 2> stage{};
+    // Read the coarsest low band from low and both detail bands from bands.
+    const int low_end = (shape.z + 3) / 4;
+    const auto load = [bands = bands + col, low = low + col, low_end, pitch](int z) {
+        return (z < low_end ? low : bands)[z * pitch];
+    };
+    T state[2][4 + 5 + 4]{};
 #pragma unroll 1
-    for (int i = 0; i < int(shape.z); ++i) emit(stage.get(src, shape.z, i), i * pitch + col);
+    for (int i = 0; i < int(shape.z); ++i) emit(inverse_z_step<0>(state, load, shape.z, i), i * pitch + col);
 }
 
 } // namespace WALTZ::allhalo::plane_z
@@ -379,28 +369,28 @@ template <int W, bool Up, class T> __device__ __forceinline__ T shift(T x) {
 }
 
 template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horizontal(T (&v)[2 * M]) {
-    using C = Constants<T>;
     if constexpr (Rev) {
 #pragma unroll
         for (int j = 0; j < M; j++) {
-            v[2 * j] *= C::IK;
-            v[2 * j + 1] *= -C::K;
+            v[2 * j] *= CDF97::inv_scale<T>;
+            v[2 * j + 1] *= -CDF97::scale<T>;
         }
     }
 #pragma unroll
     for (int k = 0; k < 4; k++) {
-        const T q = Rev ? (k == 0   ? -C::D
-                           : k == 1 ? -C::G
-                           : k == 2 ? -C::B
-                                    : -C::A)
-                        : (k == 0   ? C::A
-                           : k == 1 ? C::B
-                           : k == 2 ? C::G
-                                    : C::D);
+        const T q = Rev ? (k == 0   ? -CDF97::delta<T>
+                           : k == 1 ? -CDF97::gamma<T>
+                           : k == 2 ? -CDF97::beta<T>
+                                    : -CDF97::alpha<T>)
+                        : (k == 0   ? CDF97::alpha<T>
+                           : k == 1 ? CDF97::beta<T>
+                           : k == 2 ? CDF97::gamma<T>
+                                    : CDF97::delta<T>);
         if (((k & 1) == 0) == Rev) {
             const T prev = shift<W, true>(v[2 * M - 1]);
 #pragma unroll
-            for (int j = 0; j < M; j++) v[2 * j] = madd(q, v[2 * j + 1] + (j ? v[2 * j - 1] : prev), v[2 * j]);
+            for (int j = 0; j < M; j++)
+                v[2 * j] = madd(q, v[2 * j + 1] + (j ? v[2 * j - 1] : prev), v[2 * j]);
         } else {
             const T next = shift<W, false>(v[0]);
 #pragma unroll
@@ -411,8 +401,8 @@ template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horiz
     if constexpr (!Rev) {
 #pragma unroll
         for (int j = 0; j < M; j++) {
-            v[2 * j] *= C::K;
-            v[2 * j + 1] *= -C::IK;
+            v[2 * j] *= CDF97::scale<T>;
+            v[2 * j + 1] *= -CDF97::inv_scale<T>;
         }
     }
 }
@@ -420,7 +410,6 @@ template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horiz
 template <class T, bool Rev, class Emit> __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
     constexpr int W = 64, M = 1;
     constexpr int Core = 2 * M * W - 8;
-    using C = Constants<T>;
     U lane = threadIdx.x % W;
     int x = int(blockIdx.x) * Core + int(lane) * 2 * M - 4;
     int y0 = int(blockIdx.y) * 8 - 4;
@@ -475,8 +464,8 @@ template <class T, bool Rev, class Emit> __global__ void strip(const T* __restri
             T ev[2 * M], od[2 * M];
 #pragma unroll
             for (int k = 0; k < 2 * M; k++) {
-                ev[k] = e[k][j] * C::K;
-                od[k] = o[k][j] * (-C::IK);
+                ev[k] = e[k][j] * CDF97::scale<T>;
+                od[k] = o[k][j] * (-CDF97::inv_scale<T>);
             }
             horizontal<W, false, M>(ev);
             horizontal<W, false, M>(od);

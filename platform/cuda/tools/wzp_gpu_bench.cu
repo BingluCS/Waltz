@@ -54,14 +54,14 @@ int main(int argc, char** argv) {
     if (const char* dump = std::getenv("WZP_DUMP")) {
         std::vector<unsigned char> archive(compressed);
         check(cudaMemcpy(archive.data(),
-                         WALTZ::WZPConfig::cmpdata,
+                         WALTZ::lossless::wzp_buffer,
                          archive.size(),
                          cudaMemcpyDeviceToHost),
               "archive copy");
         std::ofstream out(dump, std::ios::binary);
         out.write(reinterpret_cast<const char*>(archive.data()), archive.size());
     }
-    const bool same = line.verify(WALTZ::WZPConfig::cmpdata, input, sign, stream, &decode_ms, &nnz);
+    const bool same = line.verify(WALTZ::lossless::wzp_buffer, input, sign, stream, &decode_ms, &nnz);
     std::printf("input=%zu compressed=%zu ratio=%.6f encode=%.6fms %.3fGB/s "
                 "fused_decode=%.6fms %.3fGB/s verify=%s nnz=%u\n",
                 bytes,

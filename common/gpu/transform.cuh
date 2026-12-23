@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime.cuh"
+#include "format/Layout.hpp"
 #include <cstdint>
 #include <type_traits>
 
@@ -86,12 +87,6 @@ template <class T> struct ZSplit {
 // One logical group always owns 32 pairs, including on wave64 devices.
 namespace warp97 {
 
-template <class T> struct Constants {
-    static constexpr T A = T(-1.586134342059924), B = T(-0.052980118572961);
-    static constexpr T G = T(0.882911075530934), D = T(0.443506852043971);
-    static constexpr T K = T(1.1496043988602418), IK = T(1) / K;
-};
-
 #if WALTZ_HIP
 inline constexpr bool use_wave64 = WALTZ_DCU_TUNED;
 
@@ -134,42 +129,42 @@ template <bool Up, bool Native, class T> __device__ __forceinline__ T neighbor(T
 }
 
 template <bool Native = false, class T> __device__ __forceinline__ void analysis_x(T& e, T& o) {
-    o = madd(Constants<T>::A, e + neighbor<false, Native>(e), o);
-    e = madd(Constants<T>::B, o + neighbor<true, Native>(o), e);
-    o = madd(Constants<T>::G, e + neighbor<false, Native>(e), o);
-    e = madd(Constants<T>::D, o + neighbor<true, Native>(o), e);
-    e *= Constants<T>::K;
-    o *= -Constants<T>::IK; // Waltz high-pass sign, unlike JPEG2000's convention.
+    o = madd(CDF97::alpha<T>, e + neighbor<false, Native>(e), o);
+    e = madd(CDF97::beta<T>, o + neighbor<true, Native>(o), e);
+    o = madd(CDF97::gamma<T>, e + neighbor<false, Native>(e), o);
+    e = madd(CDF97::delta<T>, o + neighbor<true, Native>(o), e);
+    e *= CDF97::scale<T>;
+    o *= -CDF97::inv_scale<T>; // Waltz high-pass sign, unlike JPEG2000's convention.
 }
 
 template <bool Native = false, class T> __device__ __forceinline__ void synthesis_x(T& e, T& o) {
-    e *= Constants<T>::IK;
-    o *= -Constants<T>::K;
-    e = madd(-Constants<T>::D, o + neighbor<true, Native>(o), e);
-    o = madd(-Constants<T>::G, e + neighbor<false, Native>(e), o);
-    e = madd(-Constants<T>::B, o + neighbor<true, Native>(o), e);
-    o = madd(-Constants<T>::A, e + neighbor<false, Native>(e), o);
+    e *= CDF97::inv_scale<T>;
+    o *= -CDF97::scale<T>;
+    e = madd(-CDF97::delta<T>, o + neighbor<true, Native>(o), e);
+    o = madd(-CDF97::gamma<T>, e + neighbor<false, Native>(e), o);
+    e = madd(-CDF97::beta<T>, o + neighbor<true, Native>(o), e);
+    o = madd(-CDF97::alpha<T>, e + neighbor<false, Native>(e), o);
 }
 
 // XY applies the Y normalization when forming pairs for X. Z normalizes
 // once the four lifting steps are complete.
 template <int P, class T> __device__ __forceinline__ void lift_forward(T (&e)[P], T (&o)[P]) {
 #pragma unroll
-    for (int j = 0; j < P - 1; ++j) o[j] = madd(Constants<T>::A, e[j] + e[j + 1], o[j]);
+    for (int j = 0; j < P - 1; ++j) o[j] = madd(CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
 #pragma unroll
-    for (int j = 1; j < P - 1; ++j) e[j] = madd(Constants<T>::B, o[j - 1] + o[j], e[j]);
+    for (int j = 1; j < P - 1; ++j) e[j] = madd(CDF97::beta<T>, o[j - 1] + o[j], e[j]);
 #pragma unroll
-    for (int j = 1; j < P - 2; ++j) o[j] = madd(Constants<T>::G, e[j] + e[j + 1], o[j]);
+    for (int j = 1; j < P - 2; ++j) o[j] = madd(CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
 #pragma unroll
-    for (int j = 2; j < P - 2; ++j) e[j] = madd(Constants<T>::D, o[j - 1] + o[j], e[j]);
+    for (int j = 2; j < P - 2; ++j) e[j] = madd(CDF97::delta<T>, o[j - 1] + o[j], e[j]);
 }
 
 template <int P, class T> __device__ __forceinline__ void analysis_z(T (&e)[P], T (&o)[P]) {
     lift_forward(e, o);
 #pragma unroll
     for (int j = 2; j < P - 2; ++j) {
-        e[j] *= Constants<T>::K;
-        o[j] *= -Constants<T>::IK;
+        e[j] *= CDF97::scale<T>;
+        o[j] *= -CDF97::inv_scale<T>;
     }
 }
 
@@ -179,22 +174,22 @@ template <int P, class T> __device__ __forceinline__ void lift_inverse(T (&e)[P]
     const T first = o[0], last = o[P - 1];
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        e[j] *= Constants<T>::IK;
-        o[j] *= -Constants<T>::K;
+        e[j] *= CDF97::inv_scale<T>;
+        o[j] *= -CDF97::scale<T>;
     }
 #pragma unroll
     for (int j = 1; j < P; ++j) {
-        const T sum = j == 1       ? madd(first, -Constants<T>::K, o[1])
-                      : j == P - 1 ? madd(last, -Constants<T>::K, o[P - 2])
+        const T sum = j == 1       ? madd(first, -CDF97::scale<T>, o[1])
+                      : j == P - 1 ? madd(last, -CDF97::scale<T>, o[P - 2])
                                    : o[j - 1] + o[j];
-        e[j] = madd(-Constants<T>::D, sum, e[j]);
+        e[j] = madd(-CDF97::delta<T>, sum, e[j]);
     }
 #pragma unroll
-    for (int j = 1; j < P - 1; ++j) o[j] = madd(-Constants<T>::G, e[j] + e[j + 1], o[j]);
+    for (int j = 1; j < P - 1; ++j) o[j] = madd(-CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
 #pragma unroll
-    for (int j = 2; j < P - 1; ++j) e[j] = madd(-Constants<T>::B, o[j - 1] + o[j], e[j]);
+    for (int j = 2; j < P - 1; ++j) e[j] = madd(-CDF97::beta<T>, o[j - 1] + o[j], e[j]);
 #pragma unroll
-    for (int j = 2; j < P - 2; ++j) o[j] = madd(-Constants<T>::A, e[j] + e[j + 1], o[j]);
+    for (int j = 2; j < P - 2; ++j) o[j] = madd(-CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
 }
 
 } // namespace warp97
@@ -294,8 +289,8 @@ __global__ void forward(const T* __restrict__ src, int nx, int ny, int nz, Emit 
         lift_forward(e1, o1);
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
-            T ll = e0[j] * Constants<T>::K, hl = e1[j] * Constants<T>::K, lh = o0[j] * (-Constants<T>::IK),
-              hh = o1[j] * (-Constants<T>::IK);
+            T ll = e0[j] * CDF97::scale<T>, hl = e1[j] * CDF97::scale<T>, lh = o0[j] * (-CDF97::inv_scale<T>),
+              hh = o1[j] * (-CDF97::inv_scale<T>);
             analysis_x<true>(ll, hl);
             analysis_x<true>(lh, hh);
             if (lane >= 2 && lane < 30) {
@@ -528,8 +523,8 @@ template <int Z, class T, class Emit> __global__ void forward_xyz(Read<T> src, d
         lift_forward(e1, o1);
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
-            T ll = e0[j] * Constants<T>::K, hl = e1[j] * Constants<T>::K;
-            T lh = o0[j] * (-Constants<T>::IK), hh = o1[j] * (-Constants<T>::IK);
+            T ll = e0[j] * CDF97::scale<T>, hl = e1[j] * CDF97::scale<T>;
+            T lh = o0[j] * (-CDF97::inv_scale<T>), hh = o1[j] * (-CDF97::inv_scale<T>);
             analysis_x<true>(ll, hl);
             analysis_x<true>(lh, hh);
             if (lane >= 2 && lane < 30) {
@@ -754,8 +749,8 @@ template <class T, bool Inverse, class Emit, bool FlatGrid = false> __global__ v
                 }
             }
         } else {
-            T ll = e0[j] * Constants<T>::K, hl = e1[j] * Constants<T>::K;
-            T lh = o0[j] * (-Constants<T>::IK), hh = o1[j] * (-Constants<T>::IK);
+            T ll = e0[j] * CDF97::scale<T>, hl = e1[j] * CDF97::scale<T>;
+            T lh = o0[j] * (-CDF97::inv_scale<T>), hh = o1[j] * (-CDF97::inv_scale<T>);
             analysis_x(ll, hl);
             analysis_x(lh, hh);
             if (lane >= 2 && lane < 30 && x < n.x) {

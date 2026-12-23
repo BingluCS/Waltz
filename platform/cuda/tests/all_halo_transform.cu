@@ -14,12 +14,12 @@ template<class T>void line(std::vector<T>& v){
  const int ne=(v.size()+1)/2,no=v.size()/2;if(!no)return;
  std::vector<T> e(ne),o(no);
  for(int i=0;i<ne;++i)e[i]=v[2*i];for(int i=0;i<no;++i)o[i]=v[2*i+1];
- for(int i=0;i<no;++i)o[i]=std::fma(warp97::Constants<T>::A,T(e[i]+e[std::min(i+1,ne-1)]),o[i]);
- for(int i=0;i<ne;++i)e[i]=std::fma(warp97::Constants<T>::B,T(o[std::max(i-1,0)]+o[std::min(i,no-1)]),e[i]);
- for(int i=0;i<no;++i)o[i]=std::fma(warp97::Constants<T>::G,T(e[i]+e[std::min(i+1,ne-1)]),o[i]);
- for(int i=0;i<ne;++i)e[i]=std::fma(warp97::Constants<T>::D,T(o[std::max(i-1,0)]+o[std::min(i,no-1)]),e[i]);
- for(int i=0;i<ne;++i)v[i]=e[i]*warp97::Constants<T>::K;
- for(int i=0;i<no;++i)v[ne+i]=o[i]*(-warp97::Constants<T>::IK);
+ for(int i=0;i<no;++i)o[i]=std::fma(CDF97::alpha<T>,T(e[i]+e[std::min(i+1,ne-1)]),o[i]);
+ for(int i=0;i<ne;++i)e[i]=std::fma(CDF97::beta<T>,T(o[std::max(i-1,0)]+o[std::min(i,no-1)]),e[i]);
+ for(int i=0;i<no;++i)o[i]=std::fma(CDF97::gamma<T>,T(e[i]+e[std::min(i+1,ne-1)]),o[i]);
+ for(int i=0;i<ne;++i)e[i]=std::fma(CDF97::delta<T>,T(o[std::max(i-1,0)]+o[std::min(i,no-1)]),e[i]);
+ for(int i=0;i<ne;++i)v[i]=e[i]*CDF97::scale<T>;
+ for(int i=0;i<no;++i)v[ne+i]=o[i]*(-CDF97::inv_scale<T>);
 }
 template<class T>void axis(std::vector<T>& data,dim3 full,dim3 n,int a){
  const auto idx=[&](int x,int y,int z){return (size_t(z)*full.y+y)*full.x+x;};

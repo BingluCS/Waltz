@@ -46,8 +46,8 @@ static unsigned run(bool small) {
             Device<uint16_t> input(n);
             Device<uint32_t> signs(sign_words), table(8U * 256U * bz);
             Device<T> output(n + 1U);
-            d_build_block_ioffset<<<dim3(bz, 8), 256>>>(
-                table.p, 16, 16, bz, dims.x, static_cast<size_t>(dims.x) * dims.y, dims);
+            build_morton_table<true><<<dim3(bz, 8), 256>>>(
+                table.p, bz, dims);
             check(WALTZ_GPU(GetLastError)());
             std::vector<uint16_t> values(n);
             std::vector<uint32_t> bits(sign_words);
@@ -74,7 +74,7 @@ static unsigned run(bool small) {
                 for (unsigned shift = 0; shift < (bz == 2U ? 2U : 1U); ++shift) {
                     T* const destination = output.p + shift;
                     check(WALTZ_GPU(Memset)(destination, 0xff, n * sizeof(T)));
-                    wzp_decode_reordered<T>(WALTZ::WZPConfig::cmpdata, n, destination,
+                    wzp_decode_reordered<T>(WALTZ::lossless::wzp_buffer, n, destination,
                                             table.p, q, dims, bz, nullptr);
                     output.read(actual, shift);
                     for (uint32_t i = 0; i < n; ++i) {

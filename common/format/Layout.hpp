@@ -6,6 +6,16 @@
 #include <cstddef>
 #include <cstdint>
 
+// All three transforms use the same rounded constants, including the reciprocal.
+namespace CDF97 {
+template<class T> inline constexpr T alpha = T(-1.586134342059924);
+template<class T> inline constexpr T beta = T(-0.052980118572961);
+template<class T> inline constexpr T gamma = T(0.882911075530934);
+template<class T> inline constexpr T delta = T(0.443506852043971);
+template<class T> inline constexpr T scale = T(1.1496043988602418);
+template<class T> inline constexpr T inv_scale = T(1) / scale<T>;
+} // namespace CDF97
+
 namespace WALTZ {
 
 // Each level keeps the low-pass half, rounded up for an odd axis.

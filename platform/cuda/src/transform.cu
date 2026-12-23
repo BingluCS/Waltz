@@ -61,8 +61,8 @@ __global__ void __launch_bounds__(448, 2) slide_f(const T* __restrict__ src, int
             lift_forward(e1, o1);
 #pragma unroll
             for (int j = 2; j < 6; ++j) {
-                T ll = e0[j] * Constants<T>::K, hl = e1[j] * Constants<T>::K, lh = o0[j] * (-Constants<T>::IK),
-                  hh = o1[j] * (-Constants<T>::IK);
+                T ll = e0[j] * CDF97::scale<T>, hl = e1[j] * CDF97::scale<T>, lh = o0[j] * (-CDF97::inv_scale<T>),
+                  hh = o1[j] * (-CDF97::inv_scale<T>);
                 analysis_x(ll, hl);
                 analysis_x(lh, hh);
                 if (lane >= 2 && lane < 30) {
@@ -99,31 +99,29 @@ __global__ void __launch_bounds__(448, 2) slide_f(const T* __restrict__ src, int
     }
 }
 
-template <class T> struct Early {
-    T o, d, g, b;
-
-    template <int J> __device__ __forceinline__ void advance(T low, T high, T& a, T& odd, T& side) {
-        using C = Constants<T>;
-        T e = low * C::IK, on = high * (-C::K);
-        T dn = madd(-C::D, (J == 3 ? madd(-C::K, high, o) : o + on), e);
-        T gn = madd(-C::G, d + dn, o);
-        T bn = madd(-C::B, g + gn, d);
-        a = b;
-        odd = madd(-C::A, b + bn, g);
-        if constexpr (J == 0) side = high;
-        if constexpr (J == 1) side = madd(-C::D, madd(-C::K, side, on), e);
-        if constexpr (J == 2) side = madd(-C::G, side + dn, o);
-        if constexpr (J == 3) {
-            dn = madd(-C::D, o + on, e);
-            gn = madd(-C::G, d + dn, o);
-            bn = madd(-C::B, side + gn, d);
-        }
-        o = on;
-        d = dn;
-        g = gn;
-        b = bn;
+// Each column carries four lifting values across the next eight-row boundary.
+template <int J, class T>
+__device__ __forceinline__ void advance_y(T (&state)[4], T low, T high, T& a, T& odd, T& side) {
+    auto& [o, d, g, b] = state;
+    T e = low * CDF97::inv_scale<T>, on = high * (-CDF97::scale<T>);
+    T dn = madd(-CDF97::delta<T>, (J == 3 ? madd(-CDF97::scale<T>, high, o) : o + on), e);
+    T gn = madd(-CDF97::gamma<T>, d + dn, o);
+    T bn = madd(-CDF97::beta<T>, g + gn, d);
+    a = b;
+    odd = madd(-CDF97::alpha<T>, b + bn, g);
+    if constexpr (J == 0) side = high;
+    if constexpr (J == 1) side = madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, side, on), e);
+    if constexpr (J == 2) side = madd(-CDF97::gamma<T>, side + dn, o);
+    if constexpr (J == 3) {
+        dn = madd(-CDF97::delta<T>, o + on, e);
+        gn = madd(-CDF97::gamma<T>, d + dn, o);
+        bn = madd(-CDF97::beta<T>, side + gn, d);
     }
-};
+    o = on;
+    d = dn;
+    g = gn;
+    b = bn;
+}
 
 // One warp per output z. Stage 8 fresh rows, compute X, then advance
 // both interleaved Y columns. The two edge FMAs must remain distinct.
@@ -139,7 +137,7 @@ __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, i
     if (t < Z + 8) zs[t] = unsigned(inverse_coeff<true>(bz + t, nz)) * pitch;
     const int col = inverse_coeff<true>(bx + 2 * lane + ((t >> 5) & 1), nx);
     const int ix = bx + lane * 2, iz = bz + 4 + w;
-    Early<T> even{}, odd{};
+    T even[4]{}, odd[4]{};
 #pragma unroll 1
     for (int r = 0; r <= R; r++) {
         if (r > 1 && by + 8 * r - 4 >= ny) break;
@@ -170,8 +168,8 @@ __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, i
                 synthesis_x(e0, e1);
                 synthesis_x(h0, h1);
                 T a, b, c, d;
-                even.template advance<j>(e0, h0, a, b, u);
-                odd.template advance<j>(e1, h1, c, d, v);
+                advance_y<j>(even, e0, h0, a, b, u);
+                advance_y<j>(odd, e1, h1, c, d, v);
                 const int y = by + 8 * r - 4 + 2 * j;
                 if (r && lane >= 2 && lane < 30 && ix < nx) {
                     const unsigned pos = unsigned(iz) * pitch + unsigned(y) * nx + ix;
@@ -200,20 +198,16 @@ namespace WALTZ::sparse {
 
 template <class T> __device__ __forceinline__ void synth_low(T& e, T& o) {
     using namespace warp97;
-    e *= Constants<T>::IK;
-    e = madd(-Constants<T>::D, -T(0), e);
-    o = madd(-Constants<T>::G, e + __shfl_down_sync(0xffffffff, e, 1), -T(0));
-    e = madd(-Constants<T>::B, o + __shfl_up_sync(0xffffffff, o, 1), e);
-    o = madd(-Constants<T>::A, e + __shfl_down_sync(0xffffffff, e, 1), o);
+    e *= CDF97::inv_scale<T>;
+    e = madd(-CDF97::delta<T>, -T(0), e);
+    o = madd(-CDF97::gamma<T>, e + __shfl_down_sync(0xffffffff, e, 1), -T(0));
+    e = madd(-CDF97::beta<T>, o + __shfl_up_sync(0xffffffff, o, 1), e);
+    o = madd(-CDF97::alpha<T>, e + __shfl_down_sync(0xffffffff, e, 1), o);
 }
-
-struct Span {
-    int l, h;
-};
 
 // Bound the reflected physical coordinates of all even or all odd samples.
 // Extend conservatively across parity at each end; never cross subbands.
-__device__ __forceinline__ Span range(int x, int core, int n, int high) {
+__device__ __forceinline__ int2 range(int x, int core, int n, int high) {
     int a = x - 4, b = x + core + 3;
     int lo = max(0, min(a, 2 * (n - 1) - b)), hi = min(n - 1, max(-a, b));
     int base = high ? (n + 1) / 2 : 0;
@@ -227,10 +221,10 @@ __device__ __forceinline__ U vote(bool v) {
 template <bool xyz> __device__ __forceinline__ U bands(Map m, int x, int y, int z, int rows, int depth, int nz) {
     int t = threadIdx.x % 32;
     int b = t & (xyz ? 7 : 3), r = t / (xyz ? 8 : 4);
-    Span ix = range(x, 56, m.nx, b & 1), iy = range(y, rows, m.ny, b & 2);
-    Span iz = xyz ? range(z, depth, nz, b & 4) : Span{z, z};
-    int zz0 = iz.l / m.bz, zz1 = iz.h / m.bz;
-    int xa = ix.l >> 4, xb = ix.h >> 4, ya = iy.l >> 4, yb = iy.h >> 4;
+    const int2 ix = range(x, 56, m.nx, b & 1), iy = range(y, rows, m.ny, b & 2);
+    const int2 iz = xyz ? range(z, depth, nz, b & 4) : make_int2(z, z);
+    int zz0 = iz.x / m.bz, zz1 = iz.y / m.bz;
+    int xa = ix.x >> 4, xb = ix.y >> 4, ya = iy.x >> 4, yb = iy.y >> 4;
     U value = 0;
     if constexpr (!xyz) {
         int i = xa + (r & 3), j = ya + (r >> 2);
@@ -440,8 +434,8 @@ template <bool I, bool Fast, class E> __device__ __forceinline__ void work(Read<
                 }
             }
         } else {
-            float e = a[j] * Constants<float>::K, f = c[j] * Constants<float>::K;
-            float g = b[j] * (-Constants<float>::IK), h = d[j] * (-Constants<float>::IK);
+            float e = a[j] * CDF97::scale<float>, f = c[j] * CDF97::scale<float>;
+            float g = b[j] * (-CDF97::inv_scale<float>), h = d[j] * (-CDF97::inv_scale<float>);
             analysis_x(e, f);
             analysis_x(g, h);
             if (lane >= 2 && lane < 30 && (Fast || x < n.x)) {
@@ -745,8 +739,8 @@ __global__ void __launch_bounds__(896, 1) cascade(Read<T> src, dim3 n, int level
                     tile[i + 57] = v[j];
                 }
             } else {
-                T a = e[j] * Constants<T>::K, b = u[j] * Constants<T>::K;
-                T c = o[j] * (-Constants<T>::IK), d = v[j] * (-Constants<T>::IK);
+                T a = e[j] * CDF97::scale<T>, b = u[j] * CDF97::scale<T>;
+                T c = o[j] * (-CDF97::inv_scale<T>), d = v[j] * (-CDF97::inv_scale<T>);
                 analysis_x(a, b);
                 analysis_x(c, d);
                 if (lane >= 2 && lane < 30) {

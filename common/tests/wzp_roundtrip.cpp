@@ -4,7 +4,6 @@
 #include <stdexcept>
 
 using WALTZ::gpu::check;
-using WALTZ::WZPConfig;
 using waltz_test::Device;
 
 // The format reader also accepts unordered groups. Production encoders
@@ -22,10 +21,10 @@ static bool ordered_wire(const std::vector<uint8_t>& wire, uint32_t n) {
 }
 
 static void check_workspace(uint32_t n, const uint8_t* previous, uint32_t capacity) {
-    if (WZPConfig::capacity_n < n || (capacity >= n && previous != WZPConfig::cmpdata))
+    if (WALTZ::lossless::wzp_capacity < n || (capacity >= n && previous != WALTZ::lossless::wzp_buffer))
         throw std::runtime_error("workspace capacity/reuse mismatch");
-    const void* slices[] = {WZPConfig::slots, WZPConfig::sign_slots, WZPConfig::cmpdata,
-                            WZPConfig::group_done, WZPConfig::group_carry};
+    const void* slices[] = {WALTZ::lossless::wzp_slots, WALTZ::lossless::wzp_sign_slots, WALTZ::lossless::wzp_buffer,
+                            WALTZ::lossless::wzp_group_done, WALTZ::lossless::wzp_group_carry};
     for (const auto* p : slices)
         if (!p || (reinterpret_cast<uintptr_t>(p) & 255u))
             throw std::runtime_error("unaligned WZP slab slice");
@@ -63,12 +62,12 @@ static void run(waltz_test::Encoder& encoder, WALTZ::gpu::Stream stream, uint32_
     bits.load(signs);
     std::vector<uint8_t> reference;
     for (unsigned rep = 0; rep < repeats; ++rep) {
-        const auto* previous = WZPConfig::cmpdata;
-        const auto previous_capacity = WZPConfig::capacity_n;
+        const auto* previous = WALTZ::lossless::wzp_buffer;
+        const auto previous_capacity = WALTZ::lossless::wzp_capacity;
         auto* archive = rep % 2 && pattern != ZeroTail ? external.p : nullptr;
         const size_t bytes = encoder.encode(src.p + offset, bits.p, n, stream, archive, capacity);
         check_workspace(n, previous, previous_capacity);
-        if (!archive) archive = WZPConfig::cmpdata;
+        if (!archive) archive = WALTZ::lossless::wzp_buffer;
         if (bytes > capacity) throw std::runtime_error("WZP size exceeds capacity");
         std::vector<uint8_t> wire(bytes);
         check(WALTZ_GPU(Memcpy)(wire.data(), archive, bytes, WALTZ_GPU(MemcpyDeviceToHost)));

@@ -110,15 +110,15 @@ bool same_bits(const T* cpu, const T* gpu, size_t n, const char* label, const Ho
     size_t repaired_mismatches = 0;
     auto* repaired = static_cast<unsigned char*>(wire ? std::calloc(n, 1) : nullptr);
     if (wire && !repaired) std::exit(2);
-    if (wire && WALTZ::WaltzBlobHeader::valid_flags(wire->data[0])) {
-        WALTZ::WaltzBlobHeader h{};
-        std::memcpy(&h, wire->data, sizeof(h));
-        const size_t at = (WALTZ::BlobSize + size_t(h.mag_comp_bytes) + 7) & ~size_t(7);
-        if(h.pwe_encoding()==WALTZ::PweEncoding::Packed) {
-            std::vector<uint32_t> indices(h.n_pwe);std::vector<T> values(h.n_pwe);
-            WALTZ::unpack_pwe(wire->data+at,h.pwe_bytes,h.n_pwe,unsigned(n),indices.data(),values.data());
+    WALTZ::WaltzHeader h{};
+    if (wire) std::memcpy(&h, wire->data, sizeof(h));
+    if (h.valid()) {
+        const size_t at = WALTZ::BlobSize + WALTZ::align_bytes(h.wzp_bytes);
+        if (h.packed()) {
+            std::vector<uint32_t> indices(h.num_pwe);std::vector<T> values(h.num_pwe);
+            WALTZ::unpack_pwe(wire->data+at,h.pwe_bytes,h.num_pwe,unsigned(n),indices.data(),values.data());
             for(auto idx:indices)repaired[idx]=1;
-        } else for (uint32_t j = 0; j < h.n_pwe; ++j) {
+        } else for (uint32_t j = 0; j < h.num_pwe; ++j) {
             uint32_t index = 0;
             std::memcpy(&index, wire->data + at + size_t(j) * 4, 4);
             if (index < n) repaired[index] = 1;
@@ -152,11 +152,11 @@ void header(const Host& archive, size_t written, const char* origin) {
         std::printf("  ARCHIVE origin=%s bytes=%zu constant field\n", origin, written);
         return;
     }
-    WALTZ::WaltzBlobHeader h{};
+    WALTZ::WaltzHeader h{};
     if (written >= sizeof(h)) std::memcpy(&h, archive.data, sizeof(h));
-    std::printf("  ARCHIVE origin=%s bytes=%zu dyadic=%u levels=%u/%u bz=%u pwe_encoding=%u pwe_bytes=%u n_pwe=%u n_qo=%u q=%.17g\n",
-                origin, written, h.use_dyadic(), h.levels_xy, h.levels_z,
-                h.reorder_bz, unsigned(h.pwe_encoding()), h.pwe_bytes, h.n_pwe, h.n_qo, h.q);
+    std::printf("  ARCHIVE origin=%s bytes=%zu dyadic=%u levels=%u/%u bz=%u packed=%u pwe_bytes=%u num_pwe=%u num_quant_outliers=%u q=%.17g\n",
+                origin, written, unsigned(h.dyadic()), h.levels_xy, h.levels_z,
+                h.reorder_bz, unsigned(h.packed()), h.pwe_bytes, h.num_pwe, h.num_quant_outliers, h.q);
 }
 
 template <typename T>

@@ -31,18 +31,18 @@ WALTZ_CONSTANT_HD inline void put32(unsigned char* p, uint32_t v) {
 
 template<class T>
 WALTZ_CONSTANT_HD inline void pack(unsigned char* dst, T value, uint32_t nx, uint32_t ny, uint32_t nz) {
-    static_assert(sizeof(T) == 4 || sizeof(T) == 8);
-    dst[0] = sizeof(T) == 4 ? 0xc0 : 0xc4;
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
+    dst[0] = std::is_same_v<T, float> ? 0xc0 : 0xc4;
     dst[1] = 'C'; dst[2] = 'S'; dst[3] = 'T';
     put32(dst+4, nx);
     for (unsigned i = 8; i < 24; ++i) dst[i] = 0;
-    if constexpr (sizeof(T) == 4) {
+    if constexpr (std::is_same_v<T, float>) {
         uint32_t bits;
-        memcpy(&bits, &value, 4);
+        memcpy(&bits, &value, sizeof(T));
         put32(dst+16, bits);
     } else {
         uint64_t bits;
-        memcpy(&bits, &value, 8);
+        memcpy(&bits, &value, sizeof(T));
         put32(dst+16, uint32_t(bits));
         put32(dst+20, uint32_t(bits >> 32));
     }
@@ -53,7 +53,7 @@ WALTZ_CONSTANT_HD inline void pack(unsigned char* dst, T value, uint32_t nx, uin
 
 template<class T>
 inline T unpack(const unsigned char* src, uint32_t nx, uint32_t ny, uint32_t nz) {
-    using Word = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    using Word = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
     Word bits = 0;
     for (unsigned i = 0; i < sizeof(T); ++i) bits |= Word(src[16+i]) << (8*i);
     T value;

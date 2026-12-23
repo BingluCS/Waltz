@@ -1,4 +1,5 @@
 #include "codec.hpp"
+#include "api.hpp"
 #include "format/Layout.hpp"
 
 #include <algorithm>
@@ -7,11 +8,6 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
-#include <vector>
-
-#ifdef __AVX2__
-#include <unistd.h>
-#endif
 
 namespace waltz_cpu_detail {
 // Each low-pass step keeps ceil(n / 2) samples. Dimensions are positive.
@@ -48,49 +44,37 @@ template <bool inv> inline int load_index(int i, int n) {
     return inv ? band(p, n) : p;
 }
 
-// Cache extents only group work. The 56 x 8 lifting tile and its
-// reflected endpoints are independent of cache size and vector width.
-constexpr int max_cache_width = 448;
+// Cache blocks group 56 x 8 lifting tiles without changing their numerical boundaries.
+constexpr int cache_width = 448;
 
-inline void cache_dimensions(int& bx, int& by) {
-#if defined(_SC_LEVEL2_CACHE_SIZE) && defined(_SC_LEVEL3_CACHE_SIZE)
-    static const long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
-    static const long llc = sysconf(_SC_LEVEL3_CACHE_SIZE);
-#else
-    constexpr long l2 = 0, llc = 0;
-#endif
-    bx = l2 >= 1024 * 1024 ? max_cache_width : max_cache_width / 2;
-    by = omp_get_max_threads() == 1 && l2 >= 2 * 1024 * 1024 && llc >= 16 * 1024 * 1024 ? 64 : 32;
-}
+template <class T> constexpr int lanes = sizeof(SimdVec<T>) / sizeof(T);
+template <class T> constexpr int strip_rows = 8 * (sizeof(SimdVec<T>) / 32);
 
-template <class T> constexpr int lanes = sizeof(SampleVector<T>) / sizeof(T);
-template <class T> constexpr int strip_rows = 8 * (sizeof(SampleVector<T>) / 32);
-
-template <class T> inline SampleVector<T> load_vector(const T* p) {
-    SampleVector<T> v;
+template <class T> inline SimdVec<T> load_vector(const T* p) {
+    SimdVec<T> v;
     std::memcpy(&v, p, sizeof(v));
     return v;
 }
 
-template <class T> inline void store_vector(T* p, SampleVector<T> v) {
+template <class T> inline void store_vector(T* p, SimdVec<T> v) {
     std::memcpy(p, &v, sizeof(v));
 }
 
-template <class T> inline SampleVector<T> fmadd(T a, SampleVector<T> x, SampleVector<T> y) {
+template <class T> inline SimdVec<T> fmadd(T a, SimdVec<T> x, SimdVec<T> y) {
 #ifdef __AVX512F__
-    if constexpr (sizeof(T) == 4)
+    if constexpr (std::is_same_v<T, float>)
         return _mm512_fmadd_ps(_mm512_set1_ps(a), x, y);
     else
         return _mm512_fmadd_pd(_mm512_set1_pd(a), x, y);
 #else
-    if constexpr (sizeof(T) == 4)
+    if constexpr (std::is_same_v<T, float>)
         return _mm256_fmadd_ps(_mm256_set1_ps(a), x, y);
     else
         return _mm256_fmadd_pd(_mm256_set1_pd(a), x, y);
 #endif
 }
 
-template <class T> inline void store_partial(T* p, SampleVector<T> v, int n) {
+template <class T> inline void store_partial(T* p, SimdVec<T> v, int n) {
     if (n >= lanes<T>) {
         store_vector(p, v);
         return;
@@ -98,7 +82,7 @@ template <class T> inline void store_partial(T* p, SampleVector<T> v, int n) {
     if (n <= 0) return;
 #ifdef __AVX512F__
     const unsigned mask = (1u << n) - 1;
-    if constexpr (sizeof(T) == 4)
+    if constexpr (std::is_same_v<T, float>)
         _mm512_mask_storeu_ps(p, mask, v);
     else
         _mm512_mask_storeu_pd(p, mask, v);
@@ -111,7 +95,7 @@ template <class T> inline void store_partial(T* p, SampleVector<T> v, int n) {
 // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
 template <class T, bool Inverse, int N, class Load, class Save>
 __attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr int P = N / 2 + 4;
     V e{}, o{}, f{}, r{};
     if constexpr (!Inverse) {
@@ -170,7 +154,7 @@ __attribute__((always_inline)) inline void lifting_yz(Load in, Save out) {
 // no contracted endpoint. Two discarded pairs remain on either side.
 #ifdef __AVX512F__
 template <class V> inline V back(V a, V b) {
-    return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, 16 - sizeof(a[0]) / 4);
+    return (V)_mm512_alignr_epi32((__m512i)b, (__m512i)a, 16 - sizeof(a[0]) / sizeof(uint32_t));
 }
 
 template <class V> inline V joined(V a, V b) {
@@ -178,7 +162,7 @@ template <class V> inline V joined(V a, V b) {
 }
 
 template <int B, class V> inline V split(V x, V y) {
-    if constexpr (sizeof(x[0]) == 4)
+    if constexpr (std::is_same_v<V, SimdVec<float>>)
         return (V)_mm512_permutex2var_epi32(
             (__m512i)x,
             _mm512_setr_epi32((0 + B), (2 + B), (4 + B), (6 + B), (8 + B), (10 + B), (12 + B), (14 + B), (16 + B),
@@ -192,7 +176,7 @@ template <int B, class V> inline V split(V x, V y) {
 }
 
 template <int B, class V> inline V merge(V x, V y) {
-    if constexpr (sizeof(x[0]) == 4)
+    if constexpr (std::is_same_v<V, SimdVec<float>>)
         return (V)_mm512_permutex2var_epi32(
             (__m512i)x,
             _mm512_setr_epi32((0 + B * 8), (16 + B * 8), (1 + B * 8), (17 + B * 8), (2 + B * 8), (18 + B * 8),
@@ -213,7 +197,7 @@ template <class V> inline V back(V a, V b) {
 }
 
 template <class V> inline V joined(V a, V b) {
-    if constexpr (sizeof(a[0]) == 4)
+    if constexpr (std::is_same_v<V, SimdVec<float>>)
         return _mm256_permute2f128_ps(a, b, 0x21);
     else
         return b;
@@ -221,7 +205,7 @@ template <class V> inline V joined(V a, V b) {
 #endif
 template <class T, bool Inverse, bool OnlyLow = false>
 inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi = nullptr, T* detail = nullptr) {
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr int W = lanes<T>;
     V e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
     int m = n / 2;
@@ -244,7 +228,7 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi
                 store_vector(q + 2 * (i - W), merge<0>(a0, a1));
                 store_vector(q + 2 * (i - W) + W, merge<1>(a0, a1));
 #else
-                if constexpr (W == 8) {
+                if constexpr (std::is_same_v<T, float>) {
                     V l = _mm256_unpacklo_ps(a0, a1), h = _mm256_unpackhi_ps(a0, a1);
                     store_vector(q + 2 * (i - W), _mm256_permute2f128_ps(l, h, 0x20));
                     store_vector(q + 2 * (i - W) + W, _mm256_permute2f128_ps(l, h, 0x31));
@@ -261,7 +245,7 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi
             en = split<0>(x, y);
             on = split<1>(x, y);
 #else
-            if constexpr (W == 8) {
+            if constexpr (std::is_same_v<T, float>) {
                 V l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
                 en = _mm256_shuffle_ps(l, h, 0x88);
                 on = _mm256_shuffle_ps(l, h, 0xdd);
@@ -294,17 +278,17 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi
     }
 }
 
-template <class T> static inline SampleVector<T> gather_edge(const T* p, const int* idx) {
+template <class T> static inline SimdVec<T> gather_edge(const T* p, const int* idx) {
 #ifdef __AVX512F__
-    if constexpr (sizeof(T) == 4)
-        return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, 4);
+    if constexpr (std::is_same_v<T, float>)
+        return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, sizeof(T));
     else
-        return _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)idx), p, 8);
+        return _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)idx), p, sizeof(T));
 #else
-    if constexpr (sizeof(T) == 4)
-        return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx)), 4);
+    if constexpr (std::is_same_v<T, float>)
+        return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx)), sizeof(T));
     else
-        return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx)), 8);
+        return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx)), sizeof(T));
 #endif
 }
 
@@ -312,20 +296,20 @@ template <class T> static inline SampleVector<T> gather_edge(const T* p, const i
 template <class T, bool XYZ>
 void dwt_block(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int level, int start_x, int start_y,
                int start_z, int width, int height, int slices) {
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr int W = lanes<T>;
     const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
     const int nz = XYZ ? level_size(full.dimz, level) : full.dimz;
     const size_t stride = full.dimx, plane = stride * full.dimy;
     const auto at = [=](int x, int y, int z) { return x + stride * y + plane * z; };
-    constexpr int Z = sizeof(T) == 4 ? 8 : 4, strip = strip_rows<T>;
+    constexpr int Z = std::is_same_v<T, float> ? 8 : 4, strip = strip_rows<T>;
     int X = ceildiv(width, 2 * W) * 2 * W, Y = ceildiv(height, strip) * strip;
     int pitch = X + 2 * W, area = X + 64 / sizeof(T);
 
     constexpr int depth = Z + 8;
     if constexpr (XYZ) area = X * strip + 64 / sizeof(T);
     T* rows = buf + (XYZ ? depth : slices) * area;
-    int ix[2 * max_cache_width + 2 * W];
+    int ix[2 * cache_width + 2 * W];
     for (int x = 0; x < X + 2 * W; x += W) {
         if (start_x + x >= 4 && start_x + x - 4 + W <= nx) continue;
         for (int k = 0; k < W; k++)
@@ -443,21 +427,21 @@ template <class T, bool XYZ, bool Sparse>
 void idwt_block(const Buffers<T>& buffers, T* dst, const T* low, T* buf, const WaltzConfig& full, int level,
                 int start_x, int start_y, int start_z, int width, int height, int slices) {
     const T* src = buffers.data;
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr int W = lanes<T>;
     const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
     const int nz = XYZ ? level_size(full.dimz, level) : full.dimz;
     const size_t stride = full.dimx, plane = stride * full.dimy;
     const auto at = [=](int x, int y, int z) { return x + stride * y + plane * z; };
-    constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+    constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     int X = ceildiv(width, 2 * W) * 2 * W, Y = ceildiv(height, 8) * 8, L = XYZ ? ceildiv(slices, Z) * Z : slices;
     int pitch = X + (XYZ ? 2 * W : 8), area = pitch * (Y + 8) + 64 / sizeof(T);
-    int col[2 * max_cache_width + 2 * W];
+    int col[2 * cache_width + 2 * W];
     for (int j = 0; j < pitch / 2; j++) {
         col[j] = load_index<true>(start_x - 4 + 2 * j, nx);
         col[j + pitch / 2] = load_index<true>(start_x - 3 + 2 * j, nx);
     }
-    unsigned char regular[2 * max_cache_width + 2 * W] = {};
+    unsigned char regular[2 * cache_width + 2 * W] = {};
     for (int j = 0; j + W <= pitch; j += W) {
         bool ok = true;
         for (int i = 1; i < W; i++)
@@ -821,43 +805,31 @@ void idwt_block(const Buffers<T>& buffers, T* dst, const T* low, T* buf, const W
     }
 }
 
-template <class T> T* lifting_scratch(size_t elements) {
-    static thread_local std::vector<T> pool;
-    if (pool.size() < elements + 64 / sizeof(T)) pool.resize(elements + 64 / sizeof(T));
-    return reinterpret_cast<T*>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63));
-}
+// Each worker reuses its aligned buffer across the separate Z and XY passes.
+thread_local WALTZ::AlignedBuffer lifting_scratch;
 
 // Plane transform. Keep the nested low coefficients for a short run of X
 // in the worker's private cache, stream the detail bands once.
 template <class T, bool Inverse>
 void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int bx) {
-    using V = SampleVector<T>;
-    constexpr int Z = sizeof(T) == 4 ? 16 : 8, W = lanes<T>;
+    using V = SimdVec<T>;
+    constexpr int Z = std::is_same_v<T, float> ? 16 : 8, W = lanes<T>;
     // Flatten independent XY columns so only the final vector needs a tail.
     const size_t plane = size_t(cfg.dimx) * cfg.dimy;
-    if (omp_get_max_threads() == 1) bx *= 2;
     const size_t chunks = (plane + bx - 1) / bx;
     int n[6] = {int(cfg.dimz)};
     for (int i = 0; i < levels; i++)
         n[i + 1] = half(n[i]);
 #pragma omp parallel
     {
-        static thread_local std::vector<T> pool;
-        size_t cap = size_t(n[1]) * bx;
-#ifdef __AVX512F__
-        if (pool.size() < cap * 2 + 64 / sizeof(T)) pool.resize(cap * 2 + 64 / sizeof(T));
-#else
-        if (pool.size() < cap * 2) pool.resize(cap * 2);
-#endif
+        const size_t cap = size_t(n[1]) * bx;
+        T* buf = lifting_scratch.get<T>(2 * cap);
 #pragma omp for schedule(static)
         for (size_t row = 0; row < chunks; ++row) {
             const size_t base = row * bx;
             const int w = int(min(size_t(bx), plane - base));
-#ifdef __AVX512F__
-            T *prior = reinterpret_cast<T*>((uintptr_t(pool.data()) + 63) & ~uintptr_t(63)), *next = prior + cap;
-#else
-            T *prior = pool.data(), *next = prior + cap;
-#endif
+            T* prior = buf;
+            T* next = buf + cap;
             for (int k = 0; k < levels; k++) {
                 int l = Inverse ? levels - 1 - k : k, lo = n[l + 1];
                 for (int u = 0; u < n[l]; u += Z) {
@@ -916,23 +888,62 @@ void transform_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, int b
 } // namespace
 #endif
 
-template <class T> void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic) {
+template <class T>
+void dwt2d(const T* input, Buffers<T> b, const WaltzConfig& c, int levels) {
 #ifdef __AVX2__
-    int bx, by;
-    cache_dimensions(bx, by);
-    if (!dyadic && lz) {
-        transform_z<T, false>(input, lx ? b.scratch : b.data, c, lz, bx);
-        if (!lx) return;
-        input = b.scratch;
-    }
-    if (!lx) {
+    if (!levels) {
         std::memcpy(b.data, input, c.num * sizeof(T));
         return;
     }
+    constexpr int bx = 2 * cache_width;
+    const int by = omp_get_max_threads() == 1 ? 64 : 32;
+    constexpr size_t scratch_size = bx + 64 / sizeof(T) + strip_rows<T> * (bx + 2 * lanes<T>);
+    for (int level = 0; level < levels; ++level) {
+        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+        const int sx = ceildiv(nx, bx), sy = ceildiv(ny, by);
+        const int tiles = sx * sy;
+        T* low = level + 1 < levels ? b.errors + ((level & 1) ? half(c.dimx) : 0) : nullptr;
+#pragma omp parallel if (tiles > 1)
+        {
+            T* buf = lifting_scratch.get<T>(scratch_size);
+#pragma omp for schedule(static)
+            for (int k = 0; k < tiles; ++k) {
+                const int x = k % sx * bx, y = k / sx * by;
+                dwt_block<T, false>(input, b.data, low, buf, c, level, x, y, 0,
+                                    min(bx, nx - x), min(by, ny - y), 1);
+            }
+        }
+        input = low;
+    }
+#else
+    std::memcpy(b.data, input, c.num * sizeof(T));
+    scalar_transform<T, false>(b.data, b.scratch, c, levels, 0, false);
+#endif
+}
+
+template <class T>
+void dwt3d(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic) {
+#ifdef __AVX2__
+    const bool single = omp_get_max_threads() == 1;
+    const int width = single ? 2 * cache_width : cache_width;
+    if (!lx) {
+        if (lz)
+            transform_z<T, false>(input, b.data, c, lz, width);
+        else
+            std::memcpy(b.data, input, c.num * sizeof(T));
+        return;
+    }
+
+    // Plane applies Z first. Dyadic fuses Z into each XYZ level below.
+    if (!dyadic && lz) {
+        transform_z<T, false>(input, b.scratch, c, lz, width);
+        input = b.scratch;
+    }
 
     constexpr int W = lanes<T>, H = strip_rows<T>;
-    const int bz = dyadic ? (sizeof(T) == 4 ? 8 : 4) : 1;
-    bx *= 2;
+    const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
+    constexpr int bx = 2 * cache_width;
+    const int by = single ? 64 : 32;
     const size_t scratch_size =
         (dyadic ? size_t(bx * H + 64 / sizeof(T)) * (bz + 8) : size_t(bx) + 64 / sizeof(T)) + H * (bx + 2 * W);
 
@@ -948,7 +959,7 @@ template <class T> void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, 
         T* low = level + 1 < lx ? b.errors + ((level & 1) ? half(c.dimx) : 0) : nullptr;
 #pragma omp parallel if (tasks > 1)
         {
-            T* buf = lifting_scratch<T>(scratch_size);
+            T* buf = lifting_scratch.get<T>(scratch_size);
 #pragma omp for schedule(static)
             for (int k = 0; k < tasks; ++k) {
                 if (!dyadic) {
@@ -991,23 +1002,63 @@ template <class T> T* direct_output(T* out, T q, int lx, int lz, const T* errors
 #endif
 }
 
-template <class T> T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output) {
+template <class T>
+T* idwt2d(Buffers<T> b, const WaltzConfig& c, int levels, T* bands, T* output) {
+#ifdef __AVX2__
+    if (!output) output = b.scratch;
+    if (!levels) {
+        std::memcpy(output, b.data, c.num * sizeof(T));
+        return output;
+    }
+    const bool single = omp_get_max_threads() == 1;
+    const int bx = single ? 2 * cache_width : cache_width;
+    const int by = single ? 64 : 32;
+    const size_t scratch_size = 14 * bx + 3 * lanes<T>;
+    const T* low = nullptr;
+    for (int level = levels - 1; level >= 0; --level) {
+        const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+        const int sx = ceildiv(nx, bx), sy = ceildiv(ny, by);
+        const int tiles = sx * sy;
+        T* dst = level ? bands + (((level - 1) & 1) ? half(c.dimx) : 0) : output;
+#pragma omp parallel if (tiles > 1)
+        {
+            T* buf = lifting_scratch.get<T>(scratch_size);
+#pragma omp for schedule(static)
+            for (int k = 0; k < tiles; ++k) {
+                const int x = k % sx * bx, y = k / sx * by;
+                const int w = min(bx, nx - x), h = min(by, ny - y);
+                if (level == 0)
+                    idwt_block<T, false, true>(b, dst, low, buf, c, level, x, y, 0, w, h, 1);
+                else
+                    idwt_block<T, false, false>(b, dst, low, buf, c, level, x, y, 0, w, h, 1);
+            }
+        }
+        low = dst;
+    }
+    return output;
+#else
+    scalar_transform<T, true>(b.data, b.scratch, c, levels, 0, false);
+    return b.data;
+#endif
+}
+
+template <class T>
+T* idwt3d(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output) {
 #ifdef __AVX2__
     // Plane synthesis with both passes uses scratch for the intermediate XY result.
     if (!output) output = (!dyadic && lz && lx) ? b.data : b.scratch;
-    int bx, by;
-    cache_dimensions(bx, by);
+    const bool single = omp_get_max_threads() == 1;
+    const int width = single ? 2 * cache_width : cache_width;
     if (!lx) {
         if (!dyadic && lz)
-            transform_z<T, true>(b.data, output, c, lz, bx);
+            transform_z<T, true>(b.data, output, c, lz, width);
         else
             std::memcpy(output, b.data, c.num * sizeof(T));
         return output;
     }
-    constexpr int W = lanes<T>, Z = sizeof(T) == 4 ? 16 : 8;
-    const bool single = omp_get_max_threads() == 1;
+    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
+    const int by = single ? 64 : 32;
     const int bz = dyadic ? (single ? Z : 16) : 1;
-    const int width = single ? 2 * bx : bx;
     const T* low = nullptr;
 
     for (int level = lx - 1; level >= 0; --level) {
@@ -1028,7 +1079,7 @@ template <class T> T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, b
 
 #pragma omp parallel if (tiles > 1)
         {
-            T* buf = lifting_scratch<T>(scratch_size);
+            T* buf = lifting_scratch.get<T>(scratch_size);
 #pragma omp for schedule(static)
             for (int k = 0; k < tiles; ++k) {
                 const int x = k % sx * width, y = k / sx % sy * by, z = k / (sx * sy) * bz;
@@ -1049,7 +1100,7 @@ template <class T> T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, b
         }
         low = dst;
     }
-    if (!dyadic && lz) transform_z<T, true>(b.scratch, output, c, lz, bx);
+    if (!dyadic && lz) transform_z<T, true>(b.scratch, output, c, lz, width);
     return output;
 #else
     scalar_transform<T, true>(b.data, b.scratch, c, lx, lz, dyadic);
@@ -1057,12 +1108,16 @@ template <class T> T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, b
 #endif
 }
 
-template void dwt(const float*, Buffers<float>, const WaltzConfig&, int, int, bool);
+template void dwt2d(const float*, Buffers<float>, const WaltzConfig&, int);
+template void dwt3d(const float*, Buffers<float>, const WaltzConfig&, int, int, bool);
 template float* direct_output(float*, float, int, int, const float*, uint32_t);
-template float* idwt(Buffers<float>, const WaltzConfig&, int, int, bool, float*, float*);
-template void dwt(const double*, Buffers<double>, const WaltzConfig&, int, int, bool);
+template float* idwt2d(Buffers<float>, const WaltzConfig&, int, float*, float*);
+template float* idwt3d(Buffers<float>, const WaltzConfig&, int, int, bool, float*, float*);
+template void dwt2d(const double*, Buffers<double>, const WaltzConfig&, int);
+template void dwt3d(const double*, Buffers<double>, const WaltzConfig&, int, int, bool);
 template double* direct_output(double*, double, int, int, const double*, uint32_t);
-template double* idwt(Buffers<double>, const WaltzConfig&, int, int, bool, double*, double*);
+template double* idwt2d(Buffers<double>, const WaltzConfig&, int, double*, double*);
+template double* idwt3d(Buffers<double>, const WaltzConfig&, int, int, bool, double*, double*);
 
 } // namespace waltz_cpu_detail
 
@@ -1215,7 +1270,7 @@ void scalar_transform(T* data, T* scratch, const WaltzConfig& full, unsigned lxy
     if (lxy > 5 || lz > 5 || (dyadic && lxy != lz))
         throw std::invalid_argument("Waltz CPU: invalid transform levels");
 
-    constexpr int ztile = sizeof(T) == 4 ? 16 : 8;
+    constexpr int ztile = std::is_same_v<T, float> ? 16 : 8;
     const auto plane_z = [&]() {
         if (dyadic || full.dimz == 1) return;
         for (unsigned step = 0; step < lz; ++step) {

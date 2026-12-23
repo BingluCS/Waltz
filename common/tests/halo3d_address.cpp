@@ -2,6 +2,7 @@
 #include "transform.cuh"
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 using WALTZ::gpu::check;
 using waltz_test::Device;
@@ -13,7 +14,7 @@ template<class T> struct Store {
 
 template<class T, bool SingleFold>
 void launch(dim3 d, const T* src, T* out) {
-    constexpr int Z = sizeof(T) == 4 ? 16 : 8;
+    constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     constexpr unsigned shared = Z * 16 * 64 * sizeof(T);
 #if WALTZ_HIP
     constexpr int threads = WALTZ_DCU_TUNED ? 512 : 256;

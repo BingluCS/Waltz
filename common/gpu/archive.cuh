@@ -129,17 +129,17 @@ __device__ inline void zero_padding(unsigned char* dst, size_t size) {
 // Size selection, directory placement and side-stream copies share the archive
 // gather. The host reads the scalar result once, after all work is enqueued.
 template <class T>
-static __global__ void gather_sections(unsigned char* dst, WaltzBlobHeader h, unsigned ng, const uint8_t* slots,
+static __global__ void gather_sections(unsigned char* dst, WaltzHeader h, unsigned ng, const uint8_t* slots,
                                        const unsigned* offsets, const uint32_t* pwe_index, const T* pwe_error,
                                        const uint32_t* quant_index, const int32_t* quant_value) {
     const unsigned t = threadIdx.x, block = blockIdx.x;
     if (block == 0) {
-        zero_padding(dst + sizeof(h), h.mag_comp_bytes);
+        zero_padding(dst + sizeof(h), h.wzp_bytes);
         if (t) return;
     }
     constexpr unsigned width = sizeof(T);
-    const size_t index_bytes = size_t(h.n_pwe) * sizeof(uint32_t);
-    const size_t error_bytes = size_t(h.n_pwe) * width;
+    const size_t index_bytes = size_t(h.num_pwe) * sizeof(uint32_t);
+    const size_t error_bytes = size_t(h.num_pwe) * width;
     const size_t index_span = align_bytes(index_bytes, width);
     const size_t native_bytes = index_span + error_bytes;
     const unsigned candidate = offsets ? offsets[ng] : 0;
@@ -147,10 +147,10 @@ static __global__ void gather_sections(unsigned char* dst, WaltzBlobHeader h, un
     h.pwe_bytes = packed ? candidate : unsigned(error_bytes);
     if (packed) h.flags |= 2u;
     if (!block) {
-        *reinterpret_cast<WaltzBlobHeader*>(dst) = h;
+        *reinterpret_cast<WaltzHeader*>(dst) = h;
         return;
     }
-    auto* repairs = dst + sizeof(h) + align_bytes(h.mag_comp_bytes);
+    auto* repairs = dst + sizeof(h) + align_bytes(h.wzp_bytes);
     const unsigned g = block - 1;
     if (g < ng) {
         if (packed) {
@@ -164,7 +164,7 @@ static __global__ void gather_sections(unsigned char* dst, WaltzBlobHeader h, un
         } else {
             const unsigned j = g * 128 + t;
             auto* values = repairs + index_span;
-            if (t < 128 && j < h.n_pwe) {
+            if (t < 128 && j < h.num_pwe) {
                 reinterpret_cast<unsigned*>(repairs)[j] = pwe_index[j];
                 reinterpret_cast<T*>(values)[j] = pwe_error[j];
             }
@@ -173,27 +173,27 @@ static __global__ void gather_sections(unsigned char* dst, WaltzBlobHeader h, un
         return;
     }
     const unsigned j = (g - ng) * blockDim.x + t;
-    if (j >= h.n_qo) return;
+    if (j >= h.num_quant_outliers) return;
     auto* qkeys = reinterpret_cast<uint32_t*>(repairs + (packed ? align_bytes(candidate) : native_bytes));
-    auto* qvalues = reinterpret_cast<int32_t*>(qkeys + h.n_qo);
+    auto* qvalues = reinterpret_cast<int32_t*>(qkeys + h.num_quant_outliers);
     qkeys[j] = quant_index[j];
     qvalues[j] = quant_value[j];
 }
 
 template <typename T>
 static void compress_gather(void* output, size_t capacity, uint32_t element_count,
-                            const WaltzBlobHeader& hdr, const uint32_t* pwe_index,
+                            const WaltzHeader& hdr, const uint32_t* pwe_index,
                             const T* pwe_error, const uint32_t* quant_index,
                             const int32_t* quant_value, gpu::Stream stream,
                             float& pack_ms, size_t& archive_bytes) {
-    const uint32_t pwe_count = hdr.n_pwe;
-    const uint32_t qout_count = hdr.n_qo;
+    const uint32_t pwe_count = hdr.num_pwe;
+    const uint32_t qout_count = hdr.num_quant_outliers;
     static thread_local CompressionWorkspace sort_scratch, packed_scratch, quant_scratch;
     const size_t value_bytes = size_t(pwe_count) * sizeof(T);
     const size_t index_span = align_bytes(size_t(pwe_count) * sizeof(uint32_t), alignof(T));
     const size_t native_bytes = index_span + value_bytes;
     const size_t quant_bytes = size_t(qout_count) * sizeof(uint32_t);
-    const size_t fixed_bytes = sizeof(hdr) + align_bytes(hdr.mag_comp_bytes) + 2 * quant_bytes;
+    const size_t fixed_bytes = sizeof(hdr) + align_bytes(hdr.wzp_bytes) + 2 * quant_bytes;
     if (fixed_bytes > capacity) throw std::runtime_error("GPU archive capacity too small");
     const bool preflight = native_bytes > capacity - fixed_bytes || value_bytes > UINT32_MAX;
     const bool try_packing = native_bytes > 24;

@@ -28,12 +28,14 @@ constexpr int omp_get_thread_num() {
 
 namespace waltz_cpu_detail {
 
-#ifdef __AVX2__
-#ifdef __AVX512F__
-template<class T> using SampleVector = std::conditional_t<sizeof(T) == 4, __m512, __m512d>;
-#else
-template<class T> using SampleVector = std::conditional_t<sizeof(T) == 4, __m256, __m256d>;
-#endif
+#if defined(__AVX512F__)
+template<class T>
+using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
+                                std::conditional_t<std::is_same_v<T, float>, __m512, __m512d>>;
+#elif defined(__AVX2__)
+template<class T>
+using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
+                                std::conditional_t<std::is_same_v<T, float>, __m256, __m256d>>;
 #endif
 
 // SIMD kernels reject incompatible settings without changing them.
@@ -78,18 +80,22 @@ template<class T> double value_range(const T *input, size_t n);
 template<class T> bool all_equal(const T *input, size_t n, T value);
 
 template<class T>
-void dwt(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic);
+void dwt2d(const T* input, Buffers<T> b, const WaltzConfig& c, int levels);
+template<class T>
+void dwt3d(const T* input, Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic);
 template<class T>
 uint32_t quantize_morton(Buffers<T> b, const WaltzConfig& c, T q, T inv_q);
 template<class T>
 void dequantize_morton(Buffers<T> b, const WaltzConfig& c, T q);
 
 // A null destination keeps synthesis in the workspace. The caller always
-// consumes the pointer returned by idwt, including for in-place scalar lifting.
+// consumes the returned pointer, including for in-place scalar lifting.
 template<class T>
 T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe);
 template<class T>
-T* idwt(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output = nullptr);
+T* idwt2d(Buffers<T> b, const WaltzConfig& c, int levels, T* bands, T* output = nullptr);
+template<class T>
+T* idwt3d(Buffers<T> b, const WaltzConfig& c, int lx, int lz, bool dyadic, T* bands, T* output = nullptr);
 template<class T>
 uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double bound, Buffers<T> b);
 

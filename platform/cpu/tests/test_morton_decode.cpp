@@ -129,7 +129,7 @@ void round_trips() {
         }
     }
     std::printf("Morton %s: %u bit-identical shape/base/permutation/pattern/scale cases (%u vectorized)\n",
-                sizeof(T) == 4 ? "f32" : "f64", cases, vector_cases);
+                std::is_same_v<T, float> ? "f32" : "f64", cases, vector_cases);
 }
 
 void protected_boundary_tests() {
@@ -241,7 +241,7 @@ void benchmark() {
         }
         const double gigabytes = double(n) * sizeof(T) * repeats / 1e9;
         std::printf("Morton %s %ux%ux%u bz=%u scalar=%.3f GB/s AVX2=%.3f GB/s speedup=%.2fx\n",
-                    sizeof(T) == 4 ? "f32" : "f64", v.nx, v.ny, v.nz, v.bz,
+                    std::is_same_v<T, float> ? "f32" : "f64", v.nx, v.ny, v.nz, v.bz,
                     gigabytes / best[0], gigabytes / best[1], best[0] / best[1]);
     }
 }

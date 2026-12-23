@@ -1,11 +1,11 @@
 #include "codec.hpp"
+#include "api.hpp"
 #include "format/Bitplanes.hpp"
 #include "format/Layout.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <vector>
 
 // Little-endian implementation of the sparse bitplane magnitude/sign
 // bitstream (8192 magnitudes/chunk, 16 chunks/group, LE16 occupancy mask and active LE24 records).
@@ -461,10 +461,9 @@ size_t encode(const H *x, const U *s, U n, B *out) {
     constexpr size_t stride = 131072 * 2 + 16384 + 64;
     U ng = (size_t(n) + 131071) / 131072;
     if (omp_get_max_threads() == 1 || ng < 2) return encode_groups(x, s, n, out);
-    static thread_local std::vector<B> slot;
-    if (slot.size() < ng * stride) slot.resize(ng * stride);
-    B *work = slot.data();
-    std::vector<U> sizes(ng);
+    static thread_local WALTZ::AlignedBuffer slot;
+    B* work = slot.get<B>(ng * (stride + sizeof(U)));
+    U* sizes = reinterpret_cast<U*>(work + ng * stride);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -496,11 +495,11 @@ size_t wzp_encode(const uint16_t *x, const uint32_t *s, uint32_t n, uint8_t *out
     if (!n) return 0;
     if (!x || !s || !out || !cap) throw std::runtime_error("invalid WZP buffers");
     const size_t limit = wzp_max_bytes(n);
-    std::vector<uint8_t> tmp;
-    if (cap < limit) tmp.resize(limit);
-    const size_t len = encode(x, s, n, tmp.empty() ? out : tmp.data());
+    WALTZ::AlignedBuffer tmp;
+    uint8_t* dst = cap < limit ? tmp.get<uint8_t>(limit) : out;
+    const size_t len = encode(x, s, n, dst);
     if (len > cap || len > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
-    if (!tmp.empty()) memcpy(out, tmp.data(), len);
+    if (dst != out) memcpy(out, dst, len);
     return len;
 }
 void wzp_decode(const uint8_t *in, size_t bytes, uint32_t n, uint16_t *x, uint32_t *s) {

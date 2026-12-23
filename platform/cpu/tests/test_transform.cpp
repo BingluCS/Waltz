@@ -68,7 +68,7 @@ template<class T> void sx(T* e,T* o) {
 // GPU tile sizes. This is deliberately independent of the line decomposition
 // in transform.cpp, and catches reflect-before-synthesis mistakes.
 template<class T> void gpu_forward_level(std::vector<T>& data,const WaltzConfig& full, const WaltzConfig& n) {
-    const int Z=sizeof(T)==4?8:4,P=Z/2+4;
+    const int Z=std::is_same_v<T, float>?8:4,P=Z/2+4;
     const std::vector<T> src=data;
     std::vector<T> shared(std::size_t(Z+8)*448);
     for(unsigned bz=0;bz<n.dimz;bz+=Z)for(unsigned by=0;by<n.dimy;by+=8)for(unsigned bx=0;bx<n.dimx;bx+=56) {
@@ -169,7 +169,7 @@ template<class T> void test_type() {
     const WaltzConfig shapes[] = {
         {1,1,1}, {2,2,2}, {2,3,4}, {3,2,1}, {7,9,5}, {9,11,13}, {15,17,19},
         {16,8,8}, {8,16,9}, {17,5,33}, {57,9,17}, {65,17,19}, {11,13,257},
-        {64,64,64}, {65,67,69}, {137,139,141}, {113,71}, {513,65,7}
+        {64,64,64}, {65,67,69}, {137,139,141}, {7,7}, {113,71}, {113,71,1}, {513,65,7}
     };
     for (const WaltzConfig& s : shapes) {
         const auto original = samples<T>(s);
@@ -192,10 +192,11 @@ template<class T> void test_type() {
             const unsigned lx = std::min(xy, l), lz = std::min(z, l);
             auto reference = original;
             scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, dyadic);
-            dwt(original.data(), b, s, lx, lz, dyadic);
+            if (s.ndims == 2) dwt2d(original.data(), b, s, lx);
+            else dwt3d(original.data(), b, s, lx, lz, dyadic);
             equal(reference, actual, "production forward", s, lx, lz);
             scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, dyadic);
-            const T* inverse = idwt(b, s, lx, lz, dyadic, b.errors);
+            const T* inverse = s.ndims == 2 ? idwt2d(b, s, lx, b.errors) : idwt3d(b, s, lx, lz, dyadic, b.errors);
             equal(reference, {inverse, inverse + s.num}, "production inverse", s, lx, lz);
         }
 
@@ -205,12 +206,13 @@ template<class T> void test_type() {
             const unsigned lx = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
             auto reference = original;
             scalar_transform<T, false>(reference.data(), b.scratch, s, lx, lz, false);
-            dwt(original.data(), b, s, lx, lz, false);
+            if (s.ndims == 2) dwt2d(original.data(), b, s, lx);
+            else dwt3d(original.data(), b, s, lx, lz, false);
             equal(reference, actual, "production plane forward", s, lx, lz);
             reference = original;
             std::copy(original.begin(), original.end(), b.data);
             scalar_transform<T, true>(reference.data(), b.scratch, s, lx, lz, false);
-            const T* inverse = idwt(b, s, lx, lz, false, b.errors);
+            const T* inverse = s.ndims == 2 ? idwt2d(b, s, lx, b.errors) : idwt3d(b, s, lx, lz, false, b.errors);
             equal(reference, {inverse, inverse + s.num}, "production plane inverse", s, lx, lz);
         }
 
@@ -229,7 +231,7 @@ template<class T> void test_type() {
             equal(reference, forward, "GPU tiled forward", s, l+1, l+1);
             auto inverse = original;
             for (int j = int(l); j >= 0; --j)
-                gpu_inverse_level(inverse, s, sizes[j], sizeof(T) == 4 ? 16 : 8);
+                gpu_inverse_level(inverse, s, sizes[j], std::is_same_v<T, float> ? 16 : 8);
             reference = original;
             scalar_transform<T, true>(reference.data(), b.scratch, s, l+1, l+1, true);
             equal(reference, inverse, "GPU tiled inverse", s, l+1, l+1);
@@ -255,8 +257,12 @@ template<class T> void bench_type(const WaltzConfig& s,unsigned xy,unsigned z) {
         for(unsigned run=0;run<=repeats;++run) {
             if (inv) std::memcpy(b.data, original.data(), bytes);
             const auto begin=std::chrono::steady_clock::now();
-            if (inv) result = idwt(b, s, xy, z, xy == z, b.errors);
-            else dwt(original.data(), b, s, xy, z, xy == z);
+            if (inv)
+                result = s.ndims == 2 ? idwt2d(b, s, xy, b.errors) : idwt3d(b, s, xy, z, xy == z, b.errors);
+            else if (s.ndims == 2)
+                dwt2d(original.data(), b, s, xy);
+            else
+                dwt3d(original.data(), b, s, xy, z, xy == z);
             const auto end=std::chrono::steady_clock::now();
             if(run)total+=std::chrono::duration<double>(end-begin).count();
         }

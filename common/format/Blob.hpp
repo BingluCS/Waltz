@@ -17,53 +17,50 @@ WALTZ_BLOB_HD constexpr uint64_t align_bytes(uint64_t bytes, uint64_t boundary =
     return (bytes + boundary - 1) & ~(boundary - 1);
 }
 
-enum class PweEncoding : uint8_t { Native = 0, Packed = 1 };
-// Little-endian archive header; 8-byte-aligned sections follow:
-// WZP magnitude/sign stream, PWE indices/errors, quantization outlier indices/values.
-// Dimensions and element count come from WaltzConfig. Decode checks the element size.
-// Bits 7..3 select sparse bitplanes and all-level lifting. Bits 2..0 encode
-// FP64, packed repairs and the dyadic schedule, respectively.
-struct WaltzBlobHeader {
-    static constexpr uint8_t TransformTag = 0x98U;
-    uint8_t flags, levels_xy, levels_z, reorder_bz;
+// Little-endian archive header. Bits 7..3 identify the format.
+// Bits 2..0 select FP64, packed PWE and dyadic lifting, respectively.
+struct WaltzHeader {
+    static constexpr uint8_t Magic = 0x98;
+    uint8_t flags;
+    uint8_t levels_xy;
+    uint8_t levels_z;
+    uint8_t reorder_bz;
     uint32_t pwe_bytes; // Native residual bytes only, or the complete packed stream.
     double q;
-    uint64_t mag_comp_bytes;
-    uint32_t n_pwe, n_qo;
+    uint64_t wzp_bytes;
+    uint32_t num_pwe;
+    uint32_t num_quant_outliers;
 
-    WALTZ_BLOB_HD static constexpr uint8_t pack_flags(bool dyadic, unsigned width, PweEncoding pwe) {
-        return uint8_t(TransformTag | unsigned(dyadic) | (unsigned(pwe) << 1U) |
-                       (width == 8 ? 4U : 0U));
-    }
-    WALTZ_BLOB_HD static constexpr bool valid_flags(uint8_t f) { return (f & 0xf8U) == TransformTag; }
-    WALTZ_BLOB_HD static constexpr unsigned width(uint8_t f) { return (f & 4U) ? 8U : 4U; }
-    WALTZ_BLOB_HD static constexpr PweEncoding repair_of(uint8_t f) { return PweEncoding((f >> 1U) & 1U); }
-    WALTZ_BLOB_HD constexpr unsigned element_bytes() const { return width(flags); }
-    WALTZ_BLOB_HD constexpr bool use_dyadic() const { return flags & 1U; }
-    WALTZ_BLOB_HD constexpr PweEncoding pwe_encoding() const { return repair_of(flags); }
+    WALTZ_BLOB_HD constexpr bool valid() const { return (flags & 0xf8u) == Magic; }
+    WALTZ_BLOB_HD constexpr bool dyadic() const { return flags & 1u; }
+    WALTZ_BLOB_HD constexpr bool packed() const { return flags & 2u; }
+    WALTZ_BLOB_HD constexpr bool fp64() const { return flags & 4u; }
 };
-static_assert(sizeof(WaltzBlobHeader) == BlobSize &&
-              offsetof(WaltzBlobHeader, pwe_bytes) == 4 && offsetof(WaltzBlobHeader, q) == 8 &&
-              offsetof(WaltzBlobHeader, mag_comp_bytes) == 16 && offsetof(WaltzBlobHeader, n_pwe) == 24 &&
-              offsetof(WaltzBlobHeader, n_qo) == 28);
+static_assert(sizeof(WaltzHeader) == BlobSize &&
+              offsetof(WaltzHeader, flags) == 0 && offsetof(WaltzHeader, levels_xy) == 1 &&
+              offsetof(WaltzHeader, levels_z) == 2 && offsetof(WaltzHeader, reorder_bz) == 3 &&
+              offsetof(WaltzHeader, pwe_bytes) == 4 && offsetof(WaltzHeader, q) == 8 &&
+              offsetof(WaltzHeader, wzp_bytes) == 16 && offsetof(WaltzHeader, num_pwe) == 24 &&
+              offsetof(WaltzHeader, num_quant_outliers) == 28);
 #undef WALTZ_BLOB_HD
 
 // Check the complete layout before forming pointers into host or device memory.
-inline void decompress_scatter(const void* input, size_t bytes, const WaltzBlobHeader& hdr,
+inline void decompress_scatter(const void* input, size_t bytes, const WaltzHeader& hdr,
                                const uint8_t*& wzp_data, const uint8_t*& pwe_index, const uint8_t*& pwe_error,
                                const uint8_t*& quant_index, const uint8_t*& quant_value) {
-    const bool packed = hdr.pwe_encoding() == PweEncoding::Packed;
-    const uint64_t index_span = align_bytes(uint64_t(hdr.n_pwe) * sizeof(uint32_t), hdr.element_bytes());
-    const uint64_t error_bytes = uint64_t(hdr.n_pwe) * hdr.element_bytes();
+    const bool packed = hdr.packed();
+    const unsigned width = hdr.fp64() ? sizeof(double) : sizeof(float);
+    const uint64_t index_span = align_bytes(uint64_t(hdr.num_pwe) * sizeof(uint32_t), width);
+    const uint64_t error_bytes = uint64_t(hdr.num_pwe) * width;
     const uint64_t native_bytes = index_span + error_bytes;
-    if (hdr.mag_comp_bytes > UINT32_MAX) throw std::runtime_error("invalid WZP size");
+    if (hdr.wzp_bytes > UINT32_MAX) throw std::runtime_error("invalid WZP size");
     if (!packed && hdr.pwe_bytes != error_bytes) throw std::runtime_error("invalid native correction section");
     if (packed && align_bytes(hdr.pwe_bytes) >= native_bytes)
         throw std::runtime_error("invalid packed correction section");
 
-    const uint64_t pwe_offset = BlobSize + align_bytes(hdr.mag_comp_bytes);
+    const uint64_t pwe_offset = BlobSize + align_bytes(hdr.wzp_bytes);
     const uint64_t quant_offset = pwe_offset + (packed ? align_bytes(hdr.pwe_bytes) : native_bytes);
-    const uint64_t quant_bytes = uint64_t(hdr.n_qo) * sizeof(uint32_t);
+    const uint64_t quant_bytes = uint64_t(hdr.num_quant_outliers) * sizeof(uint32_t);
     if (quant_offset + 2 * quant_bytes != bytes) throw std::runtime_error("truncated archive or trailing data");
 
     const uint8_t* data = static_cast<const uint8_t*>(input);

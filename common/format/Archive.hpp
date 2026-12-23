@@ -7,6 +7,7 @@
 #include "Blob.hpp"
 #include "Constant.hpp"
 #include "PackedPwe.hpp"
+#include <type_traits>
 
 namespace WALTZ {
 namespace packed_pwe {
@@ -125,22 +126,22 @@ void validate_archive(const void *data, size_t bytes, uint32_t nx, uint32_t ny, 
         constant::unpack<T>(in, nx, ny, nz);
         return;
     }
-    WaltzBlobHeader h;
+    WaltzHeader h;
     std::memcpy(&h, in, sizeof(h));
-    check(h.valid_flags(h.flags) && h.element_bytes() == sizeof(T) && h.q > 0 && T(h.q) > 0 &&
-          std::isfinite(T(h.q)) && h.n_pwe <= n && h.n_qo <= n);
+    check(h.valid() && h.fp64() == std::is_same_v<T, double> && h.q > 0 && T(h.q) > 0 &&
+          std::isfinite(T(h.q)) && h.num_pwe <= n && h.num_quant_outliers <= n);
     const uint8_t *wzp_data, *pwe_index, *pwe_error, *quant_index, *quant_value;
     decompress_scatter(in, bytes, h, wzp_data, pwe_index, pwe_error, quant_index, quant_value);
-    check(planes::valid(wzp_data, h.mag_comp_bytes, n));
+    check(planes::valid(wzp_data, h.wzp_bytes, n));
     auto indices = [&](const uint8_t *p, uint32_t count) {
         for (uint32_t i = 0; i < count; i++, p += 4) check(planes::read<uint32_t>(p) < n);
     };
-    if (h.pwe_encoding() == PweEncoding::Packed)
-        unpack_pwe<T>(pwe_error, h.pwe_bytes, h.n_pwe, n, nullptr, nullptr);
+    if (h.packed())
+        unpack_pwe<T>(pwe_error, h.pwe_bytes, h.num_pwe, n, nullptr, nullptr);
     else
-        indices(pwe_index, h.n_pwe);
-    indices(quant_index, h.n_qo);
-    for (uint32_t i = 0; i < h.n_qo; i++) {
+        indices(pwe_index, h.num_pwe);
+    indices(quant_index, h.num_quant_outliers);
+    for (uint32_t i = 0; i < h.num_quant_outliers; i++) {
         const uint32_t v = planes::read<uint32_t>(quant_value + size_t(i) * 4);
         check(v > 65535 && v <= INT32_MAX);
     }

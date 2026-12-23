@@ -1,4 +1,5 @@
 #include "codec.hpp"
+#include "waltz.h"
 #include "api.hpp"
 #include "format/Layout.hpp"
 #include "format/Archive.hpp"
@@ -6,12 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <new>
 #include <stdexcept>
-#include <vector>
+#include <type_traits>
 
 namespace {
 using namespace waltz_cpu_detail;
@@ -46,13 +45,8 @@ void ranks(uint16_t *rank, const WaltzConfig& c, uint32_t bz) {
 
 // One aligned allocation per calling thread, shared by FP32 and FP64.
 // Its first 128 KiB hold Morton ranks for regular and clipped bricks.
-struct AlignedBuffer {
-    void *data = nullptr;
-    size_t capacity = 0;
-    uint32_t dimx = 0, dimy = 0, dimz = 0, bz = 0;
-    ~AlignedBuffer() { std::free(data); }
-};
 thread_local AlignedBuffer storage;
+thread_local uint32_t rank_x = 0, rank_y = 0, rank_z = 0, rank_bz = 0;
 
 template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
     const uint64_t n = c.num;
@@ -71,23 +65,17 @@ template <class T> Buffers<T> buffers(const WaltzConfig& c, uint32_t bz) {
     uint64_t total = rank_bytes + align_bytes(bricks, 64);
     for (uint64_t bytes : sizes) total += align_bytes(bytes, 64);
     if (total > SIZE_MAX) fail("workspace exceeds address space");
-    if (total > storage.capacity) {
-        void *p = std::aligned_alloc(64, total);
-        if (!p) throw std::bad_alloc();
-        std::free(storage.data);
-        storage.data = p;
-        storage.capacity = total;
-        storage.bz = 0;
-    }
-    uint16_t *rank = static_cast<uint16_t *>(storage.data);
-    if (storage.bz != bz || storage.dimx != c.dimx || storage.dimy != c.dimy || storage.dimz != c.dimz) {
+    if (total > storage.capacity) rank_bz = 0;
+    uint8_t* p = storage.get<uint8_t>(total);
+    uint16_t* rank = reinterpret_cast<uint16_t*>(p);
+    if (rank_bz != bz || rank_x != c.dimx || rank_y != c.dimy || rank_z != c.dimz) {
         ranks(rank, c, bz);
-        storage.dimx = c.dimx;
-        storage.dimy = c.dimy;
-        storage.dimz = c.dimz;
-        storage.bz = bz;
+        rank_x = c.dimx;
+        rank_y = c.dimy;
+        rank_z = c.dimz;
+        rank_bz = bz;
     }
-    uint8_t *p = static_cast<uint8_t *>(storage.data) + rank_bytes;
+    p += rank_bytes;
     void *starts[9];
     for (unsigned i = 0; i < 9; ++i) {
         starts[i] = p;
@@ -146,14 +134,14 @@ void order_quant_outliers(Buffers<T> b, uint32_t n, uint32_t num_quant_outliers)
 
 // WZP is already in its final position immediately after the header.
 template<class T>
-void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzBlobHeader hdr,
+void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzHeader hdr,
                      size_t& archive_bytes) {
-    const uint64_t index_bytes = uint64_t(hdr.n_pwe) * sizeof(uint32_t);
+    const uint64_t index_bytes = uint64_t(hdr.num_pwe) * sizeof(uint32_t);
     const uint64_t index_span = align_bytes(index_bytes, sizeof(T));
-    const uint64_t error_bytes = uint64_t(hdr.n_pwe) * sizeof(T);
+    const uint64_t error_bytes = uint64_t(hdr.num_pwe) * sizeof(T);
     const uint64_t native_bytes = index_span + error_bytes;
-    const uint64_t quant_bytes = uint64_t(hdr.n_qo) * sizeof(uint32_t);
-    const uint64_t pwe_offset = BlobSize + align_bytes(hdr.mag_comp_bytes);
+    const uint64_t quant_bytes = uint64_t(hdr.num_quant_outliers) * sizeof(uint32_t);
+    const uint64_t pwe_offset = BlobSize + align_bytes(hdr.wzp_bytes);
     const uint64_t fixed_bytes = pwe_offset + 2 * quant_bytes;
     if (fixed_bytes > cap) fail("archive capacity too small");
 
@@ -163,18 +151,17 @@ void compress_gather(uint8_t* out, size_t cap, const Buffers<T>& b, WaltzBlobHea
     if (native_bytes > 24) {
         const uint64_t available = (cap - fixed_bytes) & ~uint64_t(7);
         const size_t budget = std::min<uint64_t>({native_bytes - 8, available, UINT32_MAX});
-        packed_bytes = pack_pwe(b.pidx, b.errors, hdr.n_pwe, pwe, budget);
+        packed_bytes = pack_pwe(b.pidx, b.errors, hdr.num_pwe, pwe, budget);
     }
     const bool packed = packed_bytes != 0;
     const uint64_t pwe_span = packed ? align_bytes(packed_bytes) : native_bytes;
     if (pwe_span > cap - fixed_bytes) fail("archive capacity too small");
     if (!packed && error_bytes > UINT32_MAX) fail("PWE section exceeds 32-bit archive size");
 
-    hdr.flags = WaltzBlobHeader::pack_flags(hdr.levels_xy == hdr.levels_z, sizeof(T),
-                                           packed ? PweEncoding::Packed : PweEncoding::Native);
+    if (packed) hdr.flags |= 2u;
     hdr.pwe_bytes = uint32_t(packed ? packed_bytes : error_bytes);
     std::memcpy(out, &hdr, sizeof(hdr));
-    std::fill(out + BlobSize + hdr.mag_comp_bytes, pwe, uint8_t(0));
+    std::fill(out + BlobSize + hdr.wzp_bytes, pwe, uint8_t(0));
 
     if (packed) {
         std::fill(pwe + packed_bytes, pwe + pwe_span, uint8_t(0));
@@ -222,10 +209,11 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
     //         bad |= !all_finite(input + i, std::min<size_t>(32768, n - i));
     //     if (bad) fail("nonfinite input is unsupported");
     // }
-    WaltzBlobHeader hdr{};
+    WaltzHeader hdr{};
     hdr.levels_xy = wavelet_levels(std::min(c.dimx, c.dimy));
     hdr.levels_z = wavelet_levels(c.dimz);
     const bool dyadic = hdr.levels_xy == hdr.levels_z;
+    hdr.flags = WaltzHeader::Magic | uint8_t(dyadic) | (std::is_same_v<T, double> ? 4u : 0u);
     hdr.reorder_bz = uint8_t(morton_depth(c, dyadic, hdr.levels_z));
     Buffers<T> b = buffers<T>(c, hdr.reorder_bz);
     hdr.q = 1.5 * bound;
@@ -235,12 +223,17 @@ size_t compress(const WaltzConfig& c, const T *input, uint8_t *out, size_t cap) 
         fail("quantum not representable in native type");
 
     // Quantization also reconstructs the coefficients used by the verification IDWT.
-    dwt(input, b, c, hdr.levels_xy, hdr.levels_z, dyadic);
-    hdr.n_qo = quantize_morton(b, c, q, inv_q);
-    const T* reconstructed = idwt(b, c, hdr.levels_xy, hdr.levels_z, dyadic, b.errors);
-    hdr.n_pwe = collect_pwe(input, reconstructed, n, bound, b);
-    order_quant_outliers(b, n, hdr.n_qo);
-    hdr.mag_comp_bytes = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
+    if (c.ndims == 2)
+        dwt2d(input, b, c, hdr.levels_xy);
+    else
+        dwt3d(input, b, c, hdr.levels_xy, hdr.levels_z, dyadic);
+    hdr.num_quant_outliers = quantize_morton(b, c, q, inv_q);
+    const T* reconstructed = c.ndims == 2
+        ? idwt2d(b, c, hdr.levels_xy, b.errors)
+        : idwt3d(b, c, hdr.levels_xy, hdr.levels_z, dyadic, b.errors);
+    hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, b);
+    order_quant_outliers(b, n, hdr.num_quant_outliers);
+    hdr.wzp_bytes = wzp_encode(b.mag, b.sign, n, out + BlobSize, cap - BlobSize);
 
     size_t archive_bytes;
     compress_gather(out, cap, b, hdr, archive_bytes);
@@ -286,29 +279,29 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         return c.bytes();
     }
     if (size < BlobSize) fail("invalid Waltz archive header");
-    WaltzBlobHeader hdr;
+    WaltzHeader hdr;
     std::memcpy(&hdr, in, sizeof(hdr));
-    if (!hdr.valid_flags(hdr.flags) || hdr.element_bytes() != sizeof(T))
+    if (!hdr.valid() || hdr.fp64() != std::is_same_v<T, double>)
         fail("invalid Waltz archive header");
     const uint8_t lx = wavelet_levels(std::min(c.dimx, c.dimy));
     const uint8_t lz = wavelet_levels(c.dimz);
     const bool dyadic = lx == lz;
     const uint32_t bz = morton_depth(c, dyadic, lz);
-    if (lx != hdr.levels_xy || lz != hdr.levels_z || dyadic != hdr.use_dyadic() || bz != hdr.reorder_bz)
+    if (lx != hdr.levels_xy || lz != hdr.levels_z || dyadic != hdr.dyadic() || bz != hdr.reorder_bz)
         fail("archive metadata does not match the shape");
     const T q = T(hdr.q);
     if (!(hdr.q > 0) || !std::isfinite(hdr.q) || !(q > T(0)) || !std::isfinite(q))
         fail("invalid quantum");
-    if (hdr.n_pwe > n || hdr.n_qo > n) fail("invalid section counts");
+    if (hdr.num_pwe > n || hdr.num_quant_outliers > n) fail("invalid section counts");
 
     const uint8_t *wzp_data, *pwe_index, *pwe_error, *quant_index, *quant_value;
     decompress_scatter(in, size, hdr, wzp_data, pwe_index, pwe_error, quant_index, quant_value);
     Buffers<T> b = buffers<T>(c, bz);
-    wzp_decode(wzp_data, hdr.mag_comp_bytes, n, b.mag, b.sign);
+    wzp_decode(wzp_data, hdr.wzp_bytes, n, b.mag, b.sign);
     dequantize_morton(b, c, q);
 
-    validate_indices(quant_index, hdr.n_qo, n, b.seen);
-    for (uint32_t i = 0; i < hdr.n_qo; ++i) {
+    validate_indices(quant_index, hdr.num_quant_outliers, n, b.seen);
+    for (uint32_t i = 0; i < hdr.num_quant_outliers; ++i) {
         const uint32_t idx = planes::read<uint32_t>(quant_index + size_t(i) * 4);
         const uint32_t mag = planes::read<uint32_t>(quant_value + size_t(i) * 4);
         if (mag <= 65535 || mag > INT32_MAX) fail("invalid quantization outlier");
@@ -316,20 +309,21 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         b.data[idx] = b.data[idx] < T(0) ? -x : x;
     }
     // Validate repairs before synthesis or exposing caller output.
-    if (hdr.pwe_encoding() == PweEncoding::Packed) {
-        unpack_pwe(pwe_error, hdr.pwe_bytes, hdr.n_pwe, n, b.pidx, b.errors);
+    if (hdr.packed()) {
+        unpack_pwe(pwe_error, hdr.pwe_bytes, hdr.num_pwe, n, b.pidx, b.errors);
     } else {
-        validate_indices(pwe_index, hdr.n_pwe, n, b.seen);
-        std::memcpy(b.pidx, pwe_index, size_t(hdr.n_pwe) * sizeof(uint32_t));
+        validate_indices(pwe_index, hdr.num_pwe, n, b.seen);
+        std::memcpy(b.pidx, pwe_index, size_t(hdr.num_pwe) * sizeof(uint32_t));
         std::memcpy(b.errors, pwe_error, hdr.pwe_bytes);
-        if (!all_finite(b.errors, hdr.n_pwe)) fail("nonfinite correction");
+        if (!all_finite(b.errors, hdr.num_pwe)) fail("nonfinite correction");
     }
 
     // The two quantization outlier arrays can now serve as IDWT low-band storage.
     T *bands = reinterpret_cast<T *>(b.qidx);
-    T *dst = direct_output(out, q, lx, lz, b.errors, hdr.n_pwe);
-    T *reconstructed = idwt(b, c, lx, lz, dyadic, bands, dst);
-    apply_pwe(reconstructed, b.pidx, b.errors, hdr.n_pwe);
+    T *dst = direct_output(out, q, lx, lz, b.errors, hdr.num_pwe);
+    T* reconstructed = c.ndims == 2 ? idwt2d(b, c, lx, bands, dst)
+                                    : idwt3d(b, c, lx, lz, dyadic, bands, dst);
+    apply_pwe(reconstructed, b.pidx, b.errors, hdr.num_pwe);
     if (reconstructed != out) {
         if (!all_finite(reconstructed, n)) fail("nonfinite reconstruction");
         std::memcpy(out, reconstructed, c.bytes());
@@ -407,7 +401,7 @@ namespace {
 
 template <class T>
 bool finite_one(T value) noexcept {
-    if constexpr (sizeof(T) == 4) {
+    if constexpr (std::is_same_v<T, float>) {
         std::uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
         return (bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000);
@@ -652,10 +646,12 @@ uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double 
 #ifdef __AVX2__
     // Each chunk writes to its own slice, then the slices are compacted in input order.
     constexpr uint32_t chunk = 65536;
-    std::vector<uint32_t> counts((size_t(n) + chunk - 1) / chunk);
+    const size_t chunks = (size_t(n) + chunk - 1) / chunk;
+    // b.seen is unused until outliers are ordered and spans at least one cache line.
+    uint32_t* counts = reinterpret_cast<uint32_t*>(b.seen);
     int bad = 0;
 #pragma omp parallel for schedule(static) reduction(| : bad)
-    for (size_t j = 0; j < counts.size(); ++j) {
+    for (size_t j = 0; j < chunks; ++j) {
         const uint32_t off = j * chunk;
         const uint32_t len = std::min(chunk, n - off);
         uint32_t *indices = b.pidx + off;
@@ -669,7 +665,7 @@ uint32_t collect_pwe(const T *input, const T *reconstructed, uint32_t n, double 
         counts[j] = count;
     }
     if (bad) throw std::runtime_error("nonfinite or unrecoverable repair");
-    for (size_t j = 0; j < counts.size(); ++j) {
+    for (size_t j = 0; j < chunks; ++j) {
         const uint32_t count = counts[j];
         if (!count) continue;
         std::memmove(b.pidx + num_pwe, b.pidx + j * chunk, count * sizeof(uint32_t));

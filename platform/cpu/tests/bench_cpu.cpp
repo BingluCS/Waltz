@@ -120,9 +120,9 @@ void benchmark(std::uint32_t nx, std::uint32_t ny, std::uint32_t nz, bool dyadic
         const auto end_compress = Clock::now();
         api_result(archive_bytes, "compress");
         require(archive_bytes >= 40 && archive_bytes <= capacity, "invalid encoded size");
-        WALTZ::WaltzBlobHeader header{};
+        WALTZ::WaltzHeader header{};
         std::memcpy(&header, archive.data, sizeof(header));
-        require(header.valid_flags(header.flags) && header.use_dyadic() == dyadic,
+        require(header.valid() && header.dyadic() == dyadic,
                 "unexpected transform schedule");
         const auto begin_decompress = Clock::now();
         const size_t decompressed = Waltz_cpu_decompress(&config, archive.data,

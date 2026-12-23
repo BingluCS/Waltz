@@ -1,6 +1,7 @@
 #include "waltz.h"
 #include "gpu_test.hpp"
 #include "relative_bounds.hpp"
+#include <type_traits>
 
 #include <cmath>
 #include <cstdio>
@@ -84,7 +85,7 @@ void compare(WaltzConfig c, waltz_error_mode mode, bool constant = false) {
     require(!WALTZ_GPU_API(decompress)(&reader, archive.p, n, output.p, c.bytes(), nullptr), "stale decode count");
     require(!WALTZ_GPU_API(compress)(&reader, input.p, archive.p, cap, nullptr), "stale encoder count");
     Device<double> wide_output(c.num);
-    c.type = sizeof(T) == 4 ? FP64 : FP32;
+    c.type = std::is_same_v<T, float> ? FP64 : FP32;
     require(!WALTZ_GPU_API(decompress)(&c, archive.p, n, wide_output.p, c.bytes(), nullptr), "wrong archive type");
 }
 } // namespace

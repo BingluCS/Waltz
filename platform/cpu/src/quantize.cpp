@@ -1,9 +1,9 @@
 #include "codec.hpp"
+#include <type_traits>
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -18,7 +18,7 @@ template<class T>
 bool all_equal(const T *input, size_t n, T value) {
     size_t i = 0;
 #ifdef __AVX2__
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr size_t lanes = sizeof(V) / sizeof(T);
     for (; i + lanes <= n; i += lanes) {
         V x;
@@ -46,7 +46,7 @@ double value_range(const T* input, size_t n) {
     T lo = input[0], hi = input[0];
     size_t i = 0;
 #ifdef __AVX2__
-    using V = SampleVector<T>;
+    using V = SimdVec<T>;
     constexpr size_t lanes = sizeof(V) / sizeof(T);
     if (n >= lanes) {
         V low;
@@ -367,17 +367,20 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
 
     int bad = 0;
     auto codes = reinterpret_cast<int32_t *>(b.scratch);
-    std::vector<std::vector<std::pair<U, U>>> excess(omp_get_max_threads());
+    // Each brick row owns a disjoint range of qidx and qval. PWE starts later.
+    const U rows = bricks / bx;
+    U* counts = b.pidx;
 #pragma omp parallel reduction(| : bad)
     {
 #pragma omp for schedule(static)
         for (size_t i = 0; i < (size_t(n) + 31) / 32; i += 8192)
             memset(b.sign + i, 0, 4 * std::min<size_t>(8192, (size_t(n) + 31) / 32 - i));
-        auto &ex = excess[omp_get_thread_num()];
 #pragma omp for schedule(static)
-        for (U row = 0; row < bricks / bx; row++) {
+        for (U row = 0; row < rows; row++) {
             U y0 = row % by * 16, z0 = row / by * bz;
             U h = std::min(16U, cfg.dimy - y0), dep = std::min(bz, cfg.dimz - z0);
+            const size_t start = plane * z0 + size_t(y0) * cfg.dimx * dep;
+            U count = 0;
             // Quantize and write back code * q for IDWT, then pack this row in Morton order.
             for (U z = 0; z < dep; z++) {
                 size_t a = plane * (z0 + z) + size_t(cfg.dimx) * y0;
@@ -455,7 +458,10 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
                             U m = std::abs(t), a = r[j];
                             dst[a] = std::min(65535U, m);
                             sign[(a + shift) >> 5] |= U(t < 0) << ((a + shift) & 31);
-                            if (m > 65535) ex.emplace_back(at + j, m);
+                            if (m > 65535) {
+                                b.qidx[start + count] = U(at + j);
+                                b.qval[start + count++] = m;
+                            }
                         }
                     }
                 live[row * bx + x0 / 16] = any != 0;
@@ -467,15 +473,20 @@ U quantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q, T inv_q) {
                         sg[j] = sign[j];
                 }
             }
+            counts[row] = count;
         }
     }
     if (bad) throw std::runtime_error("coefficient out of domain");
     U num_quant_outliers = 0;
-    for (auto &v : excess)
-        for (auto p : v) {
-            b.qidx[num_quant_outliers] = p.first;
-            b.qval[num_quant_outliers++] = p.second;
-        }
+    for (U row = 0; row < rows; ++row) {
+        const U count = counts[row];
+        if (!count) continue;
+        const U y0 = row % by * 16, z0 = row / by * bz;
+        const size_t start = plane * z0 + size_t(y0) * cfg.dimx * std::min(bz, cfg.dimz - z0);
+        std::memmove(b.qidx + num_quant_outliers, b.qidx + start, count * sizeof(U));
+        std::memmove(b.qval + num_quant_outliers, b.qval + start, count * sizeof(U));
+        num_quant_outliers += count;
+    }
     return num_quant_outliers;
 }
 
@@ -534,7 +545,7 @@ void dequantize_morton(Buffers<T> b, const WaltzConfig& cfg, T q) {
                                                                  : _mm512_castsi512_si256(val));
                                 auto c = _mm512_mask_sub_epi32(u, neg >> (16 * h), _mm512_setzero_si512(), u);
                                 T *p = tile + plane * z + cfg.dimx * (y + h);
-                                if constexpr (sizeof(T) == 4)
+                                if constexpr (std::is_same_v<T, float>)
                                     _mm512_storeu_ps(p,
                                                      _mm512_mul_ps(_mm512_cvtepi32_ps(c), _mm512_set1_ps(q)));
                                 else {

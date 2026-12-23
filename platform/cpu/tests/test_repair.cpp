@@ -1,4 +1,5 @@
 #include "codec.hpp"
+#include <type_traits>
 
 #include <cfenv>
 #include <cmath>
@@ -45,7 +46,7 @@ struct Buffer {
 };
 template <class T>
 bool finite(T value) {
-    if constexpr (sizeof(T) == 4) {
+    if constexpr (std::is_same_v<T, float>) {
         uint32_t bits; std::memcpy(&bits, &value, 4);
         return (bits & 0x7f800000U) != 0x7f800000U;
     } else {
@@ -138,7 +139,7 @@ void type_suite() {
     T source[67], values[67];
     // Exhaust all masks, positions and short tails; interleave complementary
     // masks so compaction crosses SIMD blocks with every possible prefix.
-    const unsigned masks = sizeof(T) == 4 ? 256 : 16, lanes = sizeof(T) == 4 ? 8 : 4;
+    const unsigned masks = std::is_same_v<T, float> ? 256 : 16, lanes = std::is_same_v<T, float> ? 8 : 4;
     for (unsigned mask = 0; mask < masks; ++mask) {
         for (unsigned i = 0; i < 67; ++i) {
             source[i] = (i & 1) ? T(-0.0) : T(0);
@@ -161,7 +162,7 @@ void type_suite() {
     explicit_pair(T(0), T(-0.0), 0.001, true, "unpatched negative zero is unchanged");
     explicit_pair(T(-0.0), T(0), 0.001, true, "zero-sign difference emits no repair");
     explicit_pair(tiny, T(0), std::numeric_limits<double>::denorm_min(), true, "subnormal native correction survives");
-    if constexpr (sizeof(T) == 4) {
+    if constexpr (std::is_same_v<T, float>) {
         explicit_pair(T(0), T(1), std::nextafter(1.0, 0.0), false, "FP32 bound rounding does not relax strict double bound");
         explicit_pair(T(0), T(1), std::nextafter(1.0, 2.0), true, "FP32 native bound may conservatively pass exact input");
         explicit_pair(T(0), tiny, double(tiny) / 4, true, "underflowed FP32 native bound still repairs");
@@ -225,7 +226,7 @@ void type_suite() {
     // and tail, without setting the floating-point invalid exception.
     for (uint32_t at = 0; at < 19; ++at) {
         for (unsigned i = 0; i < 67; ++i) source[i] = T(1);
-        if constexpr (sizeof(T) == 4) {
+        if constexpr (std::is_same_v<T, float>) {
             const uint32_t bits = 0x7f800001U; std::memcpy(source + at, &bits, 4);
         } else {
             const uint64_t bits = UINT64_C(0x7ff0000000000001); std::memcpy(source + at, &bits, 8);

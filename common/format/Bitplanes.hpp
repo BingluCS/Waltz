@@ -1,9 +1,9 @@
 #pragma once
+#include "api.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 // Bounded host-side parser for files and CPU input. The device codec can then
 // access the compact directory without speculative reads across section ends.
@@ -101,14 +101,16 @@ inline bool check(const uint8_t *in, size_t bytes, uint32_t n) {
     auto body = in + groups * 4, p = body, end = in + bytes;
     // Offsets may appear in arbitrary order. Check disjoint, gap-free
     // ownership in physical order without allocating for ordered archives.
-    std::vector<unsigned> order;
+    AlignedBuffer sorted;
+    unsigned* order = nullptr;
     unsigned last = 0;
     for (unsigned g = 0; g < groups; g++) {
         auto off = read<uint32_t>(in + 4 * g);
         if (off == UINT32_MAX) continue;
         if (off < last) {
-            for (unsigned i = 0; i < groups; ++i) order.push_back(i);
-            std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+            order = sorted.get<unsigned>(groups);
+            for (unsigned i = 0; i < groups; ++i) order[i] = i;
+            std::sort(order, order + groups, [&](unsigned a, unsigned b) {
                 return read<uint32_t>(in + 4 * a) < read<uint32_t>(in + 4 * b);
             });
             break;
@@ -116,7 +118,7 @@ inline bool check(const uint8_t *in, size_t bytes, uint32_t n) {
         last = off;
     }
     for (unsigned i = 0; i < groups; i++) {
-        unsigned g = order.empty() ? i : order[i];
+        unsigned g = order ? order[i] : i;
         auto off = read<uint32_t>(in + g * 4);
         if (off == UINT32_MAX) continue;
         if (off != size_t(p - body) || end - p < 2) return false;

@@ -1,5 +1,6 @@
 #include "waltz.h"
 #include "relative_bounds.hpp"
+#include <type_traits>
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +24,7 @@ void rejects(F call, const char* message) {
 
 template<class T>
 void compare(WaltzConfig cfg, waltz_error_mode mode, bool constant = false) {
-    cfg.type = sizeof(T) == 4 ? FP32 : FP64;
+    cfg.type = std::is_same_v<T, float> ? FP32 : FP64;
     cfg.errorBoundMode = mode;
     cfg.absErrorBound = 0.002;
     cfg.relErrorBound = 1e-3;
@@ -64,7 +65,7 @@ void compare(WaltzConfig cfg, waltz_error_mode mode, bool constant = false) {
     require(!Waltz_cpu_compress(&cfg, x.data(), x.data(), archive.size()), "accepted alias");
     require(!Waltz_cpu_decompress(&reader, archive.data(), used, archive.data(), cfg.bytes()), "accepted alias");
     WaltzConfig wrong_type = reader;
-    wrong_type.type = sizeof(T) == 4 ? FP64 : FP32;
+    wrong_type.type = std::is_same_v<T, float> ? FP64 : FP32;
     std::vector<double> wide_output(cfg.num);
     require(!Waltz_cpu_decompress(&wrong_type, archive.data(), used, wide_output.data(),
                                   wide_output.size() * sizeof(double)), "wrong archive type");

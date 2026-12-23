@@ -1,4 +1,5 @@
 #include "waltz.h"
+#include <type_traits>
 
 #include <cmath>
 #include <cstdio>
@@ -138,7 +139,7 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(archive.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
-    check((archive.data[0] & ~3U) == (sizeof(T)==8 ? 0x9cU : 0x98U), "32-byte header flags");
+    check((archive.data[0] & ~3U) == (std::is_same_v<T, double> ? 0x9cU : 0x98U), "32-byte header flags");
     const unsigned lxy = levels(nx < ny ? nx : ny), lz = levels(nz);
     check(archive.data[1] == lxy && archive.data[2] == lz && (archive.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include "transform.cuh"
+#include <type_traits>
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 template<class T>struct Emit {
  T* p;
@@ -32,7 +33,7 @@ template<class T>void axis(std::vector<T>& data,dim3 full,dim3 n,int a){
   for(int k=0;k<length;++k)data[a==0?idx(k,i,j):a==1?idx(i,k,j):idx(i,j,k)]=v[k];
  }
 }
-template<class T>void check(dim3 d){
+template<class T>void check(dim3 d,int ndims){
  using namespace WALTZ::allhalo;
  const size_t count=size_t(d.x)*d.y*d.z,bytes=count*sizeof(T);
  std::vector<T> input(count),cpu,gpu(count),back(count);
@@ -45,14 +46,14 @@ template<class T>void check(dim3 d){
   ck(cudaMemcpy(b,a,bytes,cudaMemcpyDeviceToDevice));
   const Read<T> read{a,nullptr,d,dim3(0,0,0)};
   if(axes==3){
-   constexpr int Z=sizeof(T)==4?8:4;
+   constexpr int Z=std::is_same_v<T, float>?8:4;
    forward_xyz<Z><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+Z-1)/Z),256,56*8*(Z+8)*sizeof(T)>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,1);axis(cpu,d,active,0);axis(cpu,d,active,2);
   }else if(axes==2){
    xy<T,false><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+3)/4),128>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,1);axis(cpu,d,active,0);
   }else{
-   constexpr int Z=sizeof(T)==4?16:8;
+   constexpr int Z=std::is_same_v<T, float>?16:8;
    zline<Z,T,false><<<dim3((active.x*active.y+255)/256,(active.z+Z-1)/Z),256>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,2);
   }
@@ -67,22 +68,28 @@ template<class T>void check(dim3 d){
  ck(cudaMemcpy(gpu.data(),a,bytes,cudaMemcpyDeviceToHost));
  double max_coeff=0,scale=0;
  for(size_t i=0;i<count;++i){max_coeff=std::max(max_coeff,std::abs(double(gpu[i])-double(cpu[i])));scale=std::max(scale,std::abs(double(cpu[i])));}
- const double tol=sizeof(T)==4?2e-5:2e-13;
+ const double tol=std::is_same_v<T, float>?2e-5:2e-13;
  if(max_coeff>tol*(1+scale))throw std::runtime_error("independent lifting coefficient mismatch");
  ck(cudaMemset(b,0xff,bytes));ck(cudaMemset(work,0xff,bytes));
- idwt<CoefficientLayout::Contiguous>(a,work,b,d,lx,lz,dyadic,Store<T>{b},0);ck(cudaDeviceSynchronize());
+ if(ndims==2) idwt2d<CoefficientLayout::Contiguous>(a,work,b,d,lx,Store<T>{b},0);
+ else idwt3d<CoefficientLayout::Contiguous>(a,work,b,d,lx,lz,dyadic,Store<T>{b},0);
+ ck(cudaDeviceSynchronize());
  ck(cudaMemcpy(back.data(),b,bytes,cudaMemcpyDeviceToHost));double worst=0;
  for(size_t i=0;i<count;++i){if(!std::isfinite(back[i]))throw std::runtime_error("nonfinite inverse");worst=std::max(worst,std::abs(double(back[i])-double(input[i])));}
- if(worst>(sizeof(T)==4?3e-5:3e-13))throw std::runtime_error("unquantized roundtrip mismatch");
- std::cout<<"PASS bytes="<<sizeof(T)<<" shape="<<d.x<<","<<d.y<<","<<d.z<<" levels="<<lx<<","<<lz
+ if(worst>(std::is_same_v<T, float>?3e-5:3e-13))throw std::runtime_error("unquantized roundtrip mismatch");
+ std::cout<<"PASS bytes="<<sizeof(T)<<" ndims="<<ndims<<" shape="<<d.x<<","<<d.y<<","<<d.z<<" levels="<<lx<<","<<lz
   <<" coeff_error="<<max_coeff<<" roundtrip_error="<<worst<<"\n";
  ck(cudaFree(a));ck(cudaFree(b));ck(cudaFree(work));
 }
 int main()try{
+ // A 2D image and a single-slice 3D volume have distinct entry points.
+ for(dim3 d:{dim3(7,7,1),dim3(32,32,1),dim3(113,71,1)}) {
+   check<float>(d,2);check<double>(d,2);
+ }
  for(dim3 d:{dim3(12,12,12),dim3(24,24,24),dim3(48,48,48),dim3(96,96,96),dim3(192,192,192),
    dim3(9,9,9),dim3(16,16,16),dim3(65,65,65),dim3(65,67,33),dim3(128,128,9),
-   dim3(17,19,129),dim3(1,1,32),dim3(32,32,1),dim3(7,7,7),dim3(1,17,65),
+   dim3(17,19,129),dim3(1,1,32),dim3(32,32,1),dim3(7,7,1),dim3(113,71,1),dim3(7,7,7),dim3(1,17,65),
    dim3(33,35,98),dim3(33,35,100),dim3(2,2,32),dim3(17,19,8193),dim3(32,32,3)}) {
-   check<float>(d);check<double>(d);
+   check<float>(d,3);check<double>(d,3);
  }
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}

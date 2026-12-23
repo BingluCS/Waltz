@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 using WALTZ::gpu::check;
 using waltz_test::Device;
@@ -47,26 +48,25 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
         const size_t bytes=WALTZ_GPU_API(compress)(&config, source, archive, capacity, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
         require(bytes && bytes<=capacity,"compressed capacity exceeded");
-        WALTZ::WaltzBlobHeader header{};
+        WALTZ::WaltzHeader header{};
         check(WALTZ_GPU(Memcpy)(&header,archive,sizeof(header),WALTZ_GPU(MemcpyDeviceToHost)));
         if (plane)
             require(config.ndims == 2 && header.levels_z == 0 && header.reorder_bz == 1,
                     "native plane acquired a Z level or a multi-plane reorder band");
-        require(WALTZ::WaltzBlobHeader::valid_flags(header.flags) &&
-                header.element_bytes()==sizeof(T),"wrong Waltz header");
-        if (header.pwe_encoding() == WALTZ::PweEncoding::Packed) {
+        require(header.valid() && header.fp64() == std::is_same_v<T, double>, "wrong Waltz header");
+        if (header.packed()) {
             ++compact_cases;
-            const size_t native_bytes = align8(size_t(header.n_pwe) * (sizeof(uint32_t) + sizeof(T)));
+            const size_t native_bytes = align8(size_t(header.num_pwe) * (sizeof(uint32_t) + sizeof(T)));
             require(align8(header.pwe_bytes) < native_bytes, "packed representation saves no space");
             uint32_t first_offset;
-            check(WALTZ_GPU(Memcpy)(&first_offset, archive + align8(sizeof(header) + header.mag_comp_bytes),
+            check(WALTZ_GPU(Memcpy)(&first_offset, archive + align8(sizeof(header) + header.wzp_bytes),
                                      sizeof(first_offset), WALTZ_GPU(MemcpyDeviceToHost)));
-            require(first_offset == 4 * ((header.n_pwe + 127) / 128), "wrong PWE directory size");
+            require(first_offset == 4 * ((header.num_pwe + 127) / 128), "wrong PWE directory size");
         } else {
             ++native_cases;
-            require(header.pwe_bytes==size_t(header.n_pwe)*sizeof(T),"wrong native residual length");
+            require(header.pwe_bytes==size_t(header.num_pwe)*sizeof(T),"wrong native residual length");
         }
-        if (!header.n_pwe) ++zero_cases;
+        if (!header.num_pwe) ++zero_cases;
         require(WALTZ_GPU_API(decompress)(&config, archive, bytes, decoded, config.bytes(), stream) == config.bytes(),
                 "device decompression failed");
         check(WALTZ_GPU(StreamSynchronize)(stream));
@@ -89,11 +89,11 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
             for (size_t k = end; k < offset_bytes; ++k)
                 require(saved[k] == 0, "uninitialized section padding");
         };
-        section(header.mag_comp_bytes);
-        if (header.pwe_encoding() == WALTZ::PweEncoding::Native)
-            section(size_t(header.n_pwe) * sizeof(uint32_t), alignof(T));
+        section(header.wzp_bytes);
+        if (!header.packed())
+            section(size_t(header.num_pwe) * sizeof(uint32_t), alignof(T));
         section(header.pwe_bytes);
-        section(2 * size_t(header.n_qo) * sizeof(uint32_t));
+        section(2 * size_t(header.num_quant_outliers) * sizeof(uint32_t));
         require(offset_bytes == bytes, "archive section size mismatch");
         const size_t repeated = WALTZ_GPU_API(compress)(&config, source, archive, capacity, stream);
         check(WALTZ_GPU(StreamSynchronize)(stream));
@@ -121,7 +121,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
                     "invalid archive flags accepted");
         }
         std::cout<<"PASS type="<<sizeof(T)<<" shape="<<dims.x<<"x"<<dims.y<<"x"<<dims.z
-                 <<" constant="<<constant<<" offset="<<offset<<" pwe="<<header.n_pwe<<"\n";
+                 <<" constant="<<constant<<" offset="<<offset<<" pwe="<<header.num_pwe<<"\n";
     }
     if (constant) {
         const T nan=std::numeric_limits<T>::quiet_NaN();

@@ -42,16 +42,16 @@ PW_HD inline uint64_t get(const uint8_t* p, unsigned n) {
 PW_HD inline void put(uint8_t* p, uint64_t v, unsigned n) {
     for (unsigned b=0; b<n; ++b) p[b] = uint8_t(v >> (8*b));
 }
-template<class T> using Word = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+template<class T> using Word = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
 template<class T> PW_HD inline Word<T> raw(T x) {
     Word<T> bits;
     memcpy(&bits, &x, sizeof(T));
     return bits;
 }
 template<class T> PW_HD inline T real(uint64_t x) {
+    const Word<T> bits = static_cast<Word<T>>(x);
     T v;
-    if constexpr (sizeof(T)==4) { uint32_t u=uint32_t(x); memcpy(&v,&u,4); }
-    else memcpy(&v,&x,8);
+    memcpy(&v, &bits, sizeof(T));
     return v;
 }
 template<class T> constexpr uint64_t signbit_v = uint64_t(1) << (8*sizeof(T)-1);

@@ -89,8 +89,6 @@ void dequantize_morton(T* data, const WaltzConfig& c, uint32_t bz, T q, const ui
 
 // A null destination keeps synthesis in the workspace.
 template<class T>
-T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe);
-template<class T>
 T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfig& c, int levels,
           T* output = nullptr);
 template<class T>

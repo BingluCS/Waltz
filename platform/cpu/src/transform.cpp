@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
@@ -314,12 +313,10 @@ inline void lifting_x(const T* p, T* q, int n, const T* hi = nullptr, T* detail 
 
 // Process one XY tile. Dyadic streams Y and X directly into the Z window.
 template <class T, bool FuseZ>
-void dwt_xy_tile(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int level,
-                 int start_x, int start_y, int start_z, int width, int height, int slices) {
+void dwt_xy(const T* src, T* dst, T* low, T* buf, const WaltzConfig& full, int nx, int ny, int nz,
+            int start_x, int start_y, int start_z, int width, int height, int slices) {
     using V = SimdVec<T>;
     constexpr int W = lanes<T>;
-    const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
-    const int nz = FuseZ ? level_size(full.dimz, level) : full.dimz;
     const size_t stride = full.dimx, plane = stride * full.dimy;
     const auto at = [=](int x, int y, int z) { return x + stride * y + plane * z; };
     constexpr int Z = std::is_same_v<T, float> ? 8 : 4, strip = strip_rows;
@@ -445,13 +442,11 @@ inline bool has_active_brick(const uint8_t* active, int brick_depth, const Waltz
 
 // Dyadic fuses the inverse Z step before X and Y.
 template <class T, bool FuseZ, bool Sparse>
-void idwt_xy_tile(const T* src, const uint8_t* active, int brick_depth, T* dst, const T* low, T* buf,
-                  const WaltzConfig& full, int level, int start_x, int start_y, int start_z,
-                  int width, int height, int slices) {
+void idwt_xy(const T* src, const uint8_t* active, int brick_depth, T* dst, const T* low, T* buf,
+             const WaltzConfig& full, int nx, int ny, int nz, int start_x, int start_y, int start_z,
+             int width, int height, int slices) {
     using V = SimdVec<T>;
     constexpr int W = lanes<T>;
-    const int nx = level_size(full.dimx, level), ny = level_size(full.dimy, level);
-    const int nz = FuseZ ? level_size(full.dimz, level) : full.dimz;
     const size_t stride = full.dimx, plane = stride * full.dimy;
     const auto at = [=](int x, int y, int z) { return x + stride * y + plane * z; };
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
@@ -920,93 +915,6 @@ void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels) {
     }
 }
 
-// Schedule a single pyramid level. Plane and 2D use independent XY slices.
-// Dyadic keeps adjacent Z tiles together so they share the rolling halo.
-template <class T>
-void dwt_xy(const T* input, T* data, T* low, const WaltzConfig& c, int level, bool dyadic) {
-    constexpr int bx = 2 * cache_width;
-    const int by = omp_get_max_threads() == 1 ? 64 : 32;
-    const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
-    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-    const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-    const int sx = (nx + bx - 1) / bx;
-    const int sy = (ny + by - 1) / by;
-    const int sz = (nz + bz - 1) / bz;
-    const int tiles = sx * sy * sz;
-    const int tasks = dyadic ? min(omp_get_max_threads(), tiles) : tiles;
-
-    constexpr size_t rows = strip_rows * (bx + x_padding<T>);
-    const size_t scratch_size = rows + (dyadic ? (bx * strip_rows + 64 / sizeof(T)) * (bz + 8)
-                                              : bx + 64 / sizeof(T));
-#pragma omp parallel if (tasks > 1)
-    {
-        T* buf = worker_scratch.get<T>(scratch_size);
-#pragma omp for schedule(static)
-        for (int k = 0; k < tasks; ++k) {
-            if (!dyadic) {
-                const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy);
-                dwt_xy_tile<T, false>(input, data, low, buf, c, level, x, y, z,
-                                      min(bx, nx - x), min(by, ny - y), 1);
-                continue;
-            }
-            int first = int(int64_t(k) * tiles / tasks);
-            const int end = int(int64_t(k + 1) * tiles / tasks);
-            while (first < end) {
-                const int col = first / sz, stop = min(end, (col + 1) * sz);
-                const int x = col % sx * bx, y = col / sx * by, z = first % sz * bz;
-                dwt_xy_tile<T, true>(input, data, low, buf, c, level, x, y, z,
-                                     min(bx, nx - x), min(by, ny - y), min((stop - first) * bz, nz - z));
-                first = stop;
-            }
-        }
-    }
-}
-
-template <class T>
-void idwt_xy(const T* data, T* dst, const T* low, const uint8_t* active, int brick_depth,
-             const WaltzConfig& c, int level, bool dyadic) {
-    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
-    const bool single = omp_get_max_threads() == 1;
-    const int bx = single ? 2 * cache_width : cache_width;
-    const int by = single ? 64 : 32;
-    const int bz = dyadic ? (single ? Z : 16) : 1;
-    const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
-    const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-    const int sx = (nx + bx - 1) / bx;
-    const int sy = (ny + by - 1) / by;
-    const int sz = (nz + bz - 1) / bz;
-    const int tiles = sx * sy * sz;
-
-    size_t scratch_size;
-    if (dyadic && bz == Z)
-        scratch_size = size_t(12 * bx + 8 * x_padding<T> + 2 * W) * Z + 8 * bx;
-    else if (!dyadic && nz == 1)
-        scratch_size = 14 * bx + x_padding<T> + W;
-    else
-        scratch_size = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
-
-#pragma omp parallel if (tiles > 1)
-    {
-        T* buf = worker_scratch.get<T>(scratch_size);
-#pragma omp for schedule(static)
-        for (int k = 0; k < tiles; ++k) {
-            const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy) * bz;
-            const int w = min(bx, nx - x), h = min(by, ny - y), depth = min(bz, nz - z);
-            // Only the finest level can use the coefficient activity flags.
-            if (dyadic) {
-                if (level == 0)
-                    idwt_xy_tile<T, true, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                else
-                    idwt_xy_tile<T, true, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-            } else {
-                if (level == 0)
-                    idwt_xy_tile<T, false, true>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-                else
-                    idwt_xy_tile<T, false, false>(data, active, brick_depth, dst, low, buf, c, level, x, y, z, w, h, depth);
-            }
-        }
-    }
-}
 } // namespace
 
 template <class T>
@@ -1015,10 +923,27 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels) 
         std::memcpy(data, input, c.num * sizeof(T));
         return;
     }
-    for (int level = 0; level < levels; ++level) {
-        T* low = level + 1 < levels ? bands + ((level & 1) ? half(c.dimx) : 0) : nullptr;
-        dwt_xy(input, data, low, c, level, false);
-        input = low;
+    constexpr int bx = 2 * cache_width;
+    const int threads = omp_get_max_threads();
+    const int by = threads == 1 ? 64 : 32;
+    const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1);
+    [[maybe_unused]] const int workers = min(threads, tiles);
+    constexpr size_t scratch_size = strip_rows * (bx + x_padding<T>) + bx + 64 / sizeof(T);
+
+#pragma omp parallel if (workers > 1) num_threads(workers) firstprivate(input)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+        for (int level = 0; level < levels; ++level) {
+            const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+            T* low = nullptr;
+            if (level + 1 < levels) low = bands + (level % 2) * half(c.dimx);
+#pragma omp for collapse(2) schedule(static)
+            for (int y = 0; y < ny; y += by)
+                for (int x = 0; x < nx; x += bx)
+                    dwt_xy<T, false>(input, data, low, buf, c, nx, ny, 1, x, y, 0,
+                                     min(bx, nx - x), min(by, ny - y), 1);
+            input = low;
+        }
     }
 }
 
@@ -1034,22 +959,50 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
         if (!lz) std::memcpy(data, input, c.num * sizeof(T));
         return;
     }
-    for (int level = 0; level < lx; ++level) {
-        // Alternate low bands in the unused PWE buffer until the final level.
-        T* low = level + 1 < lx ? bands + ((level & 1) ? half(c.dimx) : 0) : nullptr;
-        dwt_xy(input, data, low, c, level, dyadic);
-        input = low;
-    }
-}
+    constexpr int bx = 2 * cache_width;
+    const int threads = omp_get_max_threads();
+    const int by = threads == 1 ? 64 : 32;
+    const int bz = dyadic ? (std::is_same_v<T, float> ? 8 : 4) : 1;
+    const int max_tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1) * ((c.dimz - 1) / bz + 1);
+    const int workers = min(threads, max_tiles);
+    constexpr size_t rows = strip_rows * (bx + x_padding<T>);
+    const size_t scratch_size = rows + (dyadic ? (bx * strip_rows + 64 / sizeof(T)) * (bz + 8)
+                                              : bx + 64 / sizeof(T));
 
-template <class T> T* direct_output(T* out, T q, int lx, int lz, const T* errors, uint32_t num_pwe) {
-    // Each inverse axis grows the infinity norm by less than 32. Reserve
-    // 31 bits for magnitude plus two bits for rounding and the final repair.
-    const T largest = std::numeric_limits<T>::max();
-    if (uintptr_t(out) % alignof(T) || !(q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz)))) return nullptr;
-    for (uint32_t i = 0; i < num_pwe; ++i)
-        if (!(std::fabs(errors[i]) <= largest / 2)) return nullptr;
-    return out;
+#pragma omp parallel if (workers > 1) num_threads(workers) firstprivate(input)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+        for (int level = 0; level < lx; ++level) {
+            const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+            const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
+            const int sx = (nx - 1) / bx + 1, sy = (ny - 1) / by + 1, sz = (nz - 1) / bz + 1;
+            const int tiles = sx * sy * sz;
+            const int tasks = dyadic ? min(workers, tiles) : tiles;
+            T* low = nullptr;
+            if (level + 1 < lx) low = bands + (level % 2) * half(c.dimx);
+#pragma omp for schedule(static)
+            for (int k = 0; k < tasks; ++k) {
+                if (!dyadic) {
+                    const int x = k % sx * bx, y = k / sx % sy * by, z = k / (sx * sy);
+                    dwt_xy<T, false>(input, data, low, buf, c, nx, ny, nz, x, y, z,
+                                     min(bx, nx - x), min(by, ny - y), 1);
+                    continue;
+                }
+                // Keep consecutive Z tiles in one column together to reuse the rolling halo.
+                int first = int(int64_t(k) * tiles / tasks);
+                const int end = int(int64_t(k + 1) * tiles / tasks);
+                while (first < end) {
+                    const int col = first / sz, stop = min(end, (col + 1) * sz);
+                    const int x = col % sx * bx, y = col / sx * by, z = first % sz * bz;
+                    dwt_xy<T, true>(input, data, low, buf, c, nx, ny, nz, x, y, z,
+                                    min(bx, nx - x), min(by, ny - y), min((stop - first) * bz, nz - z));
+                    first = stop;
+                }
+            }
+            // The implicit barrier above completes the low band before any thread reads it.
+            input = low;
+        }
+    }
 }
 
 template <class T>
@@ -1059,11 +1012,30 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfi
         std::memcpy(output, data, c.num * sizeof(T));
         return output;
     }
-    const T* low = nullptr;
-    for (int level = levels - 1; level >= 0; --level) {
-        T* dst = level ? bands + (((level - 1) & 1) ? half(c.dimx) : 0) : output;
-        idwt_xy(data, dst, low, active, 1, c, level, false);
-        low = dst;
+    const int threads = omp_get_max_threads();
+    const int bx = threads == 1 ? 2 * cache_width : cache_width;
+    const int by = threads == 1 ? 64 : 32;
+    const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1);
+    [[maybe_unused]] const int workers = min(threads, tiles);
+    const size_t scratch_size = 14 * bx + x_padding<T> + lanes<T>;
+
+#pragma omp parallel if (workers > 1) num_threads(workers)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+        const T* low = nullptr;
+        for (int level = levels - 1; level >= 0; --level) {
+            const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+            T* dst = output;
+            if (level) dst = bands + ((level - 1) % 2) * half(c.dimx);
+            const auto inverse = level == 0 ? idwt_xy<T, false, true> : idwt_xy<T, false, false>;
+#pragma omp for collapse(2) schedule(static)
+            for (int y = 0; y < ny; y += by)
+                for (int x = 0; x < nx; x += bx) {
+                    const int w = min(bx, nx - x), h = min(by, ny - y);
+                    inverse(data, active, 1, dst, low, buf, c, nx, ny, 1, x, y, 0, w, h, 1);
+                }
+            low = dst;
+        }
     }
     return output;
 }
@@ -1074,29 +1046,59 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
     // Plane needs a separate XY result until the final Z pass.
     const bool separate_z = !dyadic && lz;
     if (!output) output = (separate_z && lx) ? data : scratch;
-    if (!lx && !lz) {
-        std::memcpy(output, data, c.num * sizeof(T));
+    if (!lx) {
+        if (lz) dwt_z<T, true>(data, output, c, lz);
+        else std::memcpy(output, data, c.num * sizeof(T));
         return output;
     }
-    const T* low = nullptr;
-    for (int level = lx - 1; level >= 0; --level) {
-        T* dst = separate_z ? scratch : output;
-        if (level) dst = bands + (((level - 1) & 1) ? half(c.dimx) : 0);
-        idwt_xy(data, dst, low, active, brick_depth, c, level, dyadic);
-        low = dst;
+    constexpr int W = lanes<T>, Z = std::is_same_v<T, float> ? 16 : 8;
+    const int threads = omp_get_max_threads();
+    const int bx = threads == 1 ? 2 * cache_width : cache_width;
+    const int by = threads == 1 ? 64 : 32;
+    const int bz = dyadic ? (threads == 1 ? Z : 16) : 1;
+    const int tiles = ((c.dimx - 1) / bx + 1) * ((c.dimy - 1) / by + 1) * ((c.dimz - 1) / bz + 1);
+    [[maybe_unused]] const int workers = min(threads, tiles);
+    const auto sparse = dyadic ? idwt_xy<T, true, true> : idwt_xy<T, false, true>;
+    const auto dense = dyadic ? idwt_xy<T, true, false> : idwt_xy<T, false, false>;
+    size_t scratch_size;
+    if (dyadic && bz == Z)
+        scratch_size = size_t(12 * bx + 8 * x_padding<T> + 2 * W) * Z + 8 * bx;
+    else if (!dyadic && c.dimz == 1)
+        scratch_size = 14 * bx + x_padding<T> + W;
+    else
+        scratch_size = size_t(bx + 64) * (by + 8) * (bz + 10) + 64;
+
+#pragma omp parallel if (workers > 1) num_threads(workers)
+    {
+        T* buf = worker_scratch.get<T>(scratch_size);
+        const T* low = nullptr;
+        for (int level = lx - 1; level >= 0; --level) {
+            const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
+            const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
+            T* dst = separate_z ? scratch : output;
+            if (level) dst = bands + ((level - 1) % 2) * half(c.dimx);
+            // Activity flags describe only the finest level.
+            const auto inverse = level == 0 ? sparse : dense;
+#pragma omp for collapse(3) schedule(static)
+            for (int z = 0; z < nz; z += bz)
+                for (int y = 0; y < ny; y += by)
+                    for (int x = 0; x < nx; x += bx) {
+                        const int w = min(bx, nx - x), h = min(by, ny - y), d = min(bz, nz - z);
+                        inverse(data, active, brick_depth, dst, low, buf, c, nx, ny, nz, x, y, z, w, h, d);
+                    }
+            low = dst;
+        }
     }
-    if (separate_z) dwt_z<T, true>(lx ? scratch : data, output, c, lz);
+    if (separate_z) dwt_z<T, true>(scratch, output, c, lz);
     return output;
 }
 
 template void dwt2d(const float*, float*, float*, const WaltzConfig&, int);
 template void dwt3d(const float*, float*, float*, float*, const WaltzConfig&, int, int, bool);
-template float* direct_output(float*, float, int, int, const float*, uint32_t);
 template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*);
 template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*);
 template void dwt2d(const double*, double*, double*, const WaltzConfig&, int);
 template void dwt3d(const double*, double*, double*, double*, const WaltzConfig&, int, int, bool);
-template double* direct_output(double*, double, int, int, const double*, uint32_t);
 template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*);
 template double* idwt3d(double*, double*, double*, const uint8_t*, int, const WaltzConfig&, int, int, bool, double*);
 

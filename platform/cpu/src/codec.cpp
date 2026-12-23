@@ -337,9 +337,16 @@ size_t decompress(const WaltzConfig& c, const uint8_t *in, size_t size, T *out) 
         if (!all_finite(errors, hdr.num_pwe)) fail("nonfinite correction");
     }
 
+    // Direct writes require aligned output and enough headroom for IDWT and PWE.
+    // Reserve 31 magnitude bits, two guard bits and five bits per inverse axis.
+    constexpr T largest = std::numeric_limits<T>::max();
+    bool direct = uintptr_t(out) % alignof(T) == 0 && q <= std::ldexp(largest, -33 - 5 * (2 * lx + lz));
+    for (uint32_t i = 0; direct && i < hdr.num_pwe; ++i)
+        direct = std::fabs(errors[i]) <= largest / 2;
+    T *dst = direct ? out : nullptr;
+
     // The two quantization outlier arrays can now serve as IDWT low-band storage.
     T *bands = reinterpret_cast<T *>(qidx);
-    T *dst = direct_output(out, q, lx, lz, errors, hdr.num_pwe);
     T* reconstructed = c.ndims == 2
         ? idwt2d(data, scratch, bands, live, c, lx, dst)
         : idwt3d(data, scratch, bands, live, bz, c, lx, lz, dyadic, dst);

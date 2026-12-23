@@ -18,11 +18,10 @@ template<class T>
 bool all_equal(const T *input, size_t n, T value) {
     size_t i = 0;
 #ifdef __AVX2__
-    using V = SimdVec<T>;
-    constexpr size_t lanes = sizeof(V) / sizeof(T);
+    constexpr size_t lanes = sizeof(simdvec<T>) / sizeof(T);
     for (; i + lanes <= n; i += lanes) {
-        V x;
-        std::memcpy(&x, input + i, sizeof(V));
+        simdvec<T> x;
+        std::memcpy(&x, input + i, sizeof(x));
 #ifdef __AVX512F__
         if constexpr (std::is_same_v<T, float>) {
             if (_mm512_cmp_ps_mask(x, _mm512_set1_ps(value), _CMP_NEQ_UQ)) return false;
@@ -46,16 +45,15 @@ double value_range(const T* input, size_t n) {
     T lo = input[0], hi = input[0];
     size_t i = 0;
 #ifdef __AVX2__
-    using V = SimdVec<T>;
-    constexpr size_t lanes = sizeof(V) / sizeof(T);
+    constexpr size_t lanes = sizeof(simdvec<T>) / sizeof(T);
     if (n >= lanes) {
-        V low;
-        std::memcpy(&low, input, sizeof(V));
-        V high = low;
+        simdvec<T> low;
+        std::memcpy(&low, input, sizeof(low));
+        simdvec<T> high = low;
         auto nan = low != low;
         for (i = lanes; i + lanes <= n; i += lanes) {
-            V x;
-            std::memcpy(&x, input + i, sizeof(V));
+            simdvec<T> x;
+            std::memcpy(&x, input + i, sizeof(x));
             nan |= x != x; // A later minimum or maximum can hide a NaN.
             low = low < x ? low : x;
             high = high > x ? high : x;

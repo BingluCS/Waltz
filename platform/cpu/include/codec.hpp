@@ -30,14 +30,14 @@ namespace waltz_cpu_detail {
 
 #if defined(__AVX512F__)
 template<class T>
-using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
+using simdvec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
                                 std::conditional_t<std::is_same_v<T, float>, __m512, __m512d>>;
 #elif defined(__AVX2__)
 template<class T>
-using SimdVec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
+using simdvec = std::enable_if_t<std::is_same_v<T, float> || std::is_same_v<T, double>,
                                 std::conditional_t<std::is_same_v<T, float>, __m256, __m256d>>;
 #else
-template<class T> using SimdVec = T;
+template<class T> using simdvec = T;
 #endif
 
 // SIMD kernels reject incompatible settings without changing them.

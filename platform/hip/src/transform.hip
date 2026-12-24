@@ -582,20 +582,20 @@ static void idwt_z(T* zbase, T* aux, T* scratch, dim3 full, int lz, Final final,
                 previous = dst;
             }
             --level;
-            continue;
+        } else {
+            const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
+            T* dst = (level & 1) ? aux : scratch;
+            const dim3 n = sizes[level];
+            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            constexpr int step = 32;
+            constexpr int threads = std::is_same_v<T, float> ? 128 : 256;
+            const dim3 grid((n.x * n.y + threads - 1) / threads, (n.z + step - 1) / step);
+            if (level == 0)
+                zline<Z, T, true, Final, step><<<grid, threads, 0, stream>>>(read, n, final);
+            else
+                zline<Z, T, true, Store<T>, step><<<grid, threads, 0, stream>>>(read, n, Store<T>{dst});
+            previous = dst;
         }
-        const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
-        T* dst = (level & 1) ? aux : scratch;
-        const dim3 n = sizes[level];
-        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-        constexpr int step = 32;
-        constexpr int threads = std::is_same_v<T, float> ? 128 : 256;
-        const dim3 grid((n.x * n.y + threads - 1) / threads, (n.z + step - 1) / step);
-        if (level == 0)
-            zline<Z, T, true, Final, step><<<grid, threads, 0, stream>>>(read, n, final);
-        else
-            zline<Z, T, true, Store<T>, step><<<grid, threads, 0, stream>>>(read, n, Store<T>{dst});
-        previous = dst;
     }
 }
 

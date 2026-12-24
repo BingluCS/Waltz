@@ -316,24 +316,25 @@ __global__ void forward(const T* __restrict__ src, int nx, int ny, int nz, Emit 
         const int local_y = column / 56, local_x = column % 56;
         const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + (local_x / 28);
         const int global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + (local_y / 4);
-        if (global_x >= nx || global_y >= ny) continue;
-        const int band_x = global_x / 2 + (global_x % 2 ? (nx + 1) / 2 : 0),
-                  band_y = global_y / 2 + (global_y % 2 ? (ny + 1) / 2 : 0);
-        const size_t band_offset = size_t(band_y) * nx + band_x;
-        T even_z[z_pairs], odd_z[z_pairs];
+        if (global_x < nx && global_y < ny) {
+            const int band_x = global_x / 2 + (global_x % 2 ? (nx + 1) / 2 : 0),
+                      band_y = global_y / 2 + (global_y % 2 ? (ny + 1) / 2 : 0);
+            const size_t band_offset = size_t(band_y) * nx + band_x;
+            T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
-        for (int j = 0; j < z_pairs; ++j) {
-            even_z[j] = xy_planes[(2 * j) * tile_area + column];
-            odd_z[j] = xy_planes[(2 * j + 1) * tile_area + column];
-        }
-        warp97::analysis_z(even_z, odd_z);
+            for (int j = 0; j < z_pairs; ++j) {
+                even_z[j] = xy_planes[(2 * j) * tile_area + column];
+                odd_z[j] = xy_planes[(2 * j + 1) * tile_area + column];
+            }
+            warp97::analysis_z(even_z, odd_z);
 #pragma unroll
-        for (int j = 2; j < z_pairs - 2; ++j) {
-            const int z = halo_z + 2 * j;
-            if (z < nz) emit(even_z[j], size_t(z / 2) * plane_stride + band_offset, band_x, band_y, z / 2);
-            if (z + 1 < nz)
-                emit(odd_z[j], size_t((nz + 1) / 2 + z / 2) * plane_stride + band_offset,
-                     band_x, band_y, (nz + 1) / 2 + z / 2);
+            for (int j = 2; j < z_pairs - 2; ++j) {
+                const int z = halo_z + 2 * j;
+                if (z < nz) emit(even_z[j], size_t(z / 2) * plane_stride + band_offset, band_x, band_y, z / 2);
+                if (z + 1 < nz)
+                    emit(odd_z[j], size_t((nz + 1) / 2 + z / 2) * plane_stride + band_offset,
+                         band_x, band_y, (nz + 1) / 2 + z / 2);
+            }
         }
     }
 }
@@ -387,8 +388,7 @@ void inverse(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
     __syncthreads();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int ix = halo_x + 2 * lane;
-    for (int k = warp; k < Z; k += blockDim.x / 32) {
-        if (halo_z + 4 + k >= nz) continue; // Warp uniform.
+    for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
         T e0[8], o0[8], e1[8], o1[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -472,8 +472,7 @@ void slide_i(const T* __restrict__ src, int nx, int ny, int nz, Emit emit, int c
         __syncthreads();
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
         const int ix = halo_x + 2 * lane;
-        for (int k = warp; k < Z; k += blockDim.x / 32) {
-            if (halo_z + 4 + k >= nz) continue; // Warp uniform.
+        for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
             T e0[8], o0[8], e1[8], o1[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -557,21 +556,22 @@ template <int tilez, class T, class Emit> __global__ void forward_xyz(Read<T> sr
         const int local_y = column / 56, local_x = column % 56;
         const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + local_x / 28,
                   global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + local_y / 4;
-        if (global_x >= n.x || global_y >= n.y) continue;
-        const int band_x = global_x / 2 + (global_x % 2 ? (n.x + 1) / 2 : 0),
-                  band_y = global_y / 2 + (global_y % 2 ? (n.y + 1) / 2 : 0);
-        T even_z[z_pairs], odd_z[z_pairs];
+        if (global_x < n.x && global_y < n.y) {
+            const int band_x = global_x / 2 + (global_x % 2 ? (n.x + 1) / 2 : 0),
+                      band_y = global_y / 2 + (global_y % 2 ? (n.y + 1) / 2 : 0);
+            T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
-        for (int j = 0; j < z_pairs; ++j) {
-            even_z[j] = xy_planes[2 * j * tile_area + column];
-            odd_z[j] = xy_planes[(2 * j + 1) * tile_area + column];
-        }
-        warp97::analysis_z(even_z, odd_z);
+            for (int j = 0; j < z_pairs; ++j) {
+                even_z[j] = xy_planes[2 * j * tile_area + column];
+                odd_z[j] = xy_planes[(2 * j + 1) * tile_area + column];
+            }
+            warp97::analysis_z(even_z, odd_z);
 #pragma unroll
-        for (int j = 2; j < z_pairs - 2; ++j) {
-            const int global_z = halo_z + 2 * j, low_z = global_z / 2, high_z = (n.z + 1) / 2 + low_z;
-            if (global_z < n.z) emit(even_z[j], src.index(band_x, band_y, low_z), band_x, band_y, low_z);
-            if (global_z + 1 < n.z) emit(odd_z[j], src.index(band_x, band_y, high_z), band_x, band_y, high_z);
+            for (int j = 2; j < z_pairs - 2; ++j) {
+                const int global_z = halo_z + 2 * j, low_z = global_z / 2, high_z = (n.z + 1) / 2 + low_z;
+                if (global_z < n.z) emit(even_z[j], src.index(band_x, band_y, low_z), band_x, band_y, low_z);
+                if (global_z + 1 < n.z) emit(odd_z[j], src.index(band_x, band_y, high_z), band_x, band_y, high_z);
+            }
         }
     }
 }
@@ -625,9 +625,8 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
     }
     __syncthreads();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, x = halo_x + 2 * lane;
-    for (int k = warp; k < Z; k += blockDim.x / 32) {
+    for (int k = warp; k < Z && halo_z + 4 + k < n.z; k += blockDim.x / 32) {
         const int z = halo_z + 4 + k;
-        if (z >= n.z) continue;
         T e0[8], o0[8], e1[8], o1[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -822,11 +821,11 @@ __global__ void zline(Read<T> src, dim3 n, Emit emit) {
             if (j < 4 && step) {
                 even_z[j] = prev_even[j];
                 odd_z[j] = prev_odd[j];
-                continue;
+            } else {
+                const int pair = step * (tilez / 2) + j;
+                even_z[j] = low[even_z_offsets[pair] + column];
+                odd_z[j] = src.base[odd_z_offsets[pair] + column];
             }
-            const int pair = step * (tilez / 2) + j;
-            even_z[j] = low[even_z_offsets[pair] + column];
-            odd_z[j] = src.base[odd_z_offsets[pair] + column];
         }
 #pragma unroll
         for (int t = 0; t < 4; ++t) {

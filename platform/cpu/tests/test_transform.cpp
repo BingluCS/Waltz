@@ -227,7 +227,9 @@ template<class T> void test_type() {
         {64,64,64}, {65,67,69}, {137,139,141}, {7,7}, {113,71}, {113,71,1}, {513,65,7},
         // Last X load at the edge of the halo, then odd and even low/high band lengths.
         {23,11}, {24,11}, {25,11}, {31,9,9}, {32,9,9}, {33,9,9},
-        // Full-width forward strips across multiple inverse X tiles, with and without SIMD tails.
+        // Direct X band reads at narrow widths and across adjacent strips in Plane mode.
+        {9,17}, {10,17}, {17,33}, {29,65,7}, {63,73,9}, {64,73,9}, {65,73,9},
+        // Full-width forward and inverse strips, with and without SIMD tails.
         {1024,17}, {1025,65}, {1025,33,9}, {1025,9,9}, {2049,9,9}, {1,1,257}, {33,33,257}
     };
     for (const WaltzConfig& s : shapes) {

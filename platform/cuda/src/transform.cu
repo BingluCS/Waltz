@@ -84,24 +84,25 @@ __global__ void __launch_bounds__(448, 2) slide_f(const T* __restrict__ src, int
             const int local_y = column / 56, local_x = column % 56;
             const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + (local_x / 28);
             const int global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + (local_y / 4);
-            if (global_x >= nx || global_y >= ny) continue;
-            const int band_x = global_x / 2 + (global_x % 2 ? (nx + 1) / 2 : 0),
-                      band_y = global_y / 2 + (global_y % 2 ? (ny + 1) / 2 : 0);
-            const size_t band_offset = size_t(band_y) * nx + band_x;
-            T even_z[z_pairs], odd_z[z_pairs];
+            if (global_x < nx && global_y < ny) {
+                const int band_x = global_x / 2 + (global_x % 2 ? (nx + 1) / 2 : 0),
+                          band_y = global_y / 2 + (global_y % 2 ? (ny + 1) / 2 : 0);
+                const size_t band_offset = size_t(band_y) * nx + band_x;
+                T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
-            for (int j = 0; j < z_pairs; ++j) {
-                even_z[j] = xy_planes[((unsigned(step) * tilez + 2 * j) % (tilez + 8)) * tile_area + column];
-                odd_z[j] = xy_planes[((unsigned(step) * tilez + 2 * j + 1) % (tilez + 8)) * tile_area + column];
-            }
-            warp97::analysis_z(even_z, odd_z);
+                for (int j = 0; j < z_pairs; ++j) {
+                    even_z[j] = xy_planes[((unsigned(step) * tilez + 2 * j) % (tilez + 8)) * tile_area + column];
+                    odd_z[j] = xy_planes[((unsigned(step) * tilez + 2 * j + 1) % (tilez + 8)) * tile_area + column];
+                }
+                warp97::analysis_z(even_z, odd_z);
 #pragma unroll
-            for (int j = 2; j < z_pairs - 2; ++j) {
-                const int z = halo_z + 2 * j;
-                if (z < nz) emit(even_z[j], size_t(z / 2) * plane_stride + band_offset, band_x, band_y, z / 2);
-                if (z + 1 < nz)
-                    emit(odd_z[j], size_t((nz + 1) / 2 + z / 2) * plane_stride + band_offset,
-                         band_x, band_y, (nz + 1) / 2 + z / 2);
+                for (int j = 2; j < z_pairs - 2; ++j) {
+                    const int z = halo_z + 2 * j;
+                    if (z < nz) emit(even_z[j], size_t(z / 2) * plane_stride + band_offset, band_x, band_y, z / 2);
+                    if (z + 1 < nz)
+                        emit(odd_z[j], size_t((nz + 1) / 2 + z / 2) * plane_stride + band_offset,
+                             band_x, band_y, (nz + 1) / 2 + z / 2);
+                }
             }
         }
     }
@@ -290,25 +291,25 @@ __global__ void __launch_bounds__(512, 2)
             const unsigned at = y_offsets[8 * r + nc / 64] + x;
             const int c = ((8 * r + nc / 64 - 1) % 15) * 64 + nc % 64;
             unsigned mask = (flags >> ((nc % 64) / 32 + 2 * ((nc / 64) & 1))) & 17;
-            if (!mask) continue;
-            T e[P], o[P];
+            if (mask) {
+                T e[P], o[P];
 #pragma unroll
-            for (int j = 0; j < P; ++j) {
-                e[j] = (mask & 1) ? src[z_offsets[2 * j] + at] : T(0);
-                o[j] = (mask & 16) ? src[z_offsets[2 * j + 1] + at] : T(0);
-            }
-            warp97::lift_inverse(e, o);
+                for (int j = 0; j < P; ++j) {
+                    e[j] = (mask & 1) ? src[z_offsets[2 * j] + at] : T(0);
+                    o[j] = (mask & 16) ? src[z_offsets[2 * j + 1] + at] : T(0);
+                }
+                warp97::lift_inverse(e, o);
 #pragma unroll
-            for (int j = 2; j < P - 2; ++j) {
-                sm[(2 * j - 4) * XY + c] = e[j];
-                sm[(2 * j - 3) * XY + c] = o[j];
+                for (int j = 2; j < P - 2; ++j) {
+                    sm[(2 * j - 4) * XY + c] = e[j];
+                    sm[(2 * j - 3) * XY + c] = o[j];
+                }
             }
         }
         __syncthreads();
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
         const int ix = halo_x + 2 * lane;
-        for (int k = warp; k < Z; k += blockDim.x / 32) {
-            if (halo_z + 4 + k >= nz) continue; // Warp uniform.
+        for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
             T e0[8], o0[8], e1[8], o1[8];
             unsigned xy = (flags | (flags >> 4)) & 15;
             if (xy == 1 || xy == 15) {
@@ -602,8 +603,7 @@ __global__ void plane_pyramid(const T* __restrict__ input, dim3 n, int levels, E
         // Inactive lanes still participate in the level barrier.
         if (step) __syncthreads();
 #pragma unroll 1
-        for (int start = Z * warp; start < length; start += Z * 2) {
-            if (column >= plane_stride) continue;
+        for (int start = Z * warp; column < plane_stride && start < length; start += Z * 2) {
             T e[P], o[P];
 #pragma unroll
             for (int j = 0; j < P; ++j) {
@@ -1018,16 +1018,16 @@ static void dwt_z(const T* input, T* data, T* scratch, T* coefficients, dim3 ful
             active = shrink(shrink(active, 1), 1);
             input = lo2;
             ++level;
-            continue;
+        } else {
+            T* next = (level & 1) ? coefficients : scratch;
+            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            zline<Z, T, false, ZSplit<T>, 32>
+                <<<dim3((active.x * active.y + 255) / 256, (active.z + 31) / 32), 256, 0, stream>>>(
+                    Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
+                    ZSplit<T>{data, next, int((active.z + 1) / 2), level + 1 == lz});
+            input = next;
+            active = shrink(active, 1);
         }
-        T* next = (level & 1) ? coefficients : scratch;
-        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-        zline<Z, T, false, ZSplit<T>, 32>
-            <<<dim3((active.x * active.y + 255) / 256, (active.z + 31) / 32), 256, 0, stream>>>(
-                Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-                ZSplit<T>{data, next, int((active.z + 1) / 2), level + 1 == lz});
-        input = next;
-        active = shrink(active, 1);
     }
 }
 
@@ -1058,18 +1058,18 @@ static void idwt_z(T* zbase, T* aux, T* scratch, dim3 full, int lz, Final final,
                                                                                    sizes[level - 1], Store<T>{out});
             previous = out;
             --level;
-            continue;
+        } else {
+            const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
+            T* dst = (level & 1) ? aux : scratch;
+            const dim3 n = sizes[level];
+            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            const dim3 grid((n.x * n.y + 255) / 256, (n.z + 31) / 32);
+            if (level == 0)
+                zline<Z, T, true, Final, 32><<<grid, 256, 0, stream>>>(read, n, final);
+            else
+                zline<Z, T, true, Store<T>, 32><<<grid, 256, 0, stream>>>(read, n, Store<T>{dst});
+            previous = dst;
         }
-        const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
-        T* dst = (level & 1) ? aux : scratch;
-        const dim3 n = sizes[level];
-        constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-        const dim3 grid((n.x * n.y + 255) / 256, (n.z + 31) / 32);
-        if (level == 0)
-            zline<Z, T, true, Final, 32><<<grid, 256, 0, stream>>>(read, n, final);
-        else
-            zline<Z, T, true, Store<T>, 32><<<grid, 256, 0, stream>>>(read, n, Store<T>{dst});
-        previous = dst;
     }
 }
 

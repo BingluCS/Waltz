@@ -201,17 +201,77 @@ template <class V> inline V joined(V a, V b) {
         return b;
 }
 #endif
+
+template <class T> static inline simdvec<T> gather_edge(const T* p, const int* idx) {
+#ifdef __AVX512F__
+    if constexpr (std::is_same_v<T, float>)
+        return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, sizeof(T));
+    else
+        return _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)idx), p, sizeof(T));
+#else
+    if constexpr (std::is_same_v<T, float>)
+        return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx)), sizeof(T));
+    else
+        return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx)), sizeof(T));
+#endif
+}
+
+// Carry the previous even/odd inputs and the first three lifting results.
+// The fourth step returns the unscaled low band. The third (g) holds the high band.
+template <class T>
+__attribute__((always_inline)) inline simdvec<T> lifting_x_step(
+    simdvec<T> x, simdvec<T> y, simdvec<T>& e, simdvec<T>& o,
+    simdvec<T>& a, simdvec<T>& b, simdvec<T>& g) {
+    simdvec<T> en, on;
+#ifdef __AVX512F__
+    en = split<0>(x, y);
+    on = split<1>(x, y);
+#else
+    if constexpr (std::is_same_v<T, float>) {
+        simdvec<T> l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
+        en = _mm256_shuffle_ps(l, h, 0x88);
+        on = _mm256_shuffle_ps(l, h, 0xdd);
+    } else {
+        simdvec<T> l = _mm256_permute2f128_pd(x, y, 0x20), h = _mm256_permute2f128_pd(x, y, 0x31);
+        en = _mm256_unpacklo_pd(l, h);
+        on = _mm256_unpackhi_pd(l, h);
+    }
+#endif
+    const simdvec<T> ep = back(e, en);
+    const simdvec<T> an = fmadd(CDF97::alpha<T>, ep + en, back(o, on));
+    const simdvec<T> ap = back(a, an);
+    const simdvec<T> bn = fmadd(CDF97::beta<T>, ap + an, ep);
+    const simdvec<T> bp = back(b, bn);
+    const simdvec<T> gn = fmadd(CDF97::gamma<T>, bp + bn, ap);
+    const simdvec<T> dn = fmadd(CDF97::delta<T>, back(g, gn) + gn, bp);
+    e = en;
+    o = on;
+    a = an;
+    b = bn;
+    g = gn;
+    return dn;
+}
+#endif
+
 template <class T, bool Inverse, bool OnlyLow = false>
-inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi = nullptr, T* detail = nullptr) {
+inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* hi = nullptr, T* detail = nullptr) {
+    // Inverse X still writes full vectors into padded scratch.
+    const int low_count = (nx + 1) / 2;
+    const int high_count = nx / 2;
+    if constexpr (Inverse) {
+        if (!hi && !OnlyLow) hi = p + low_count + 4;
+    } else if (!detail) {
+        detail = q + low_count;
+    }
+#ifdef __AVX2__
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-    simdvec<T> e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
-    int m = n / 2;
-    for (int i = 0; i <= m; i += simd_width) {
-        simdvec<T> en, on, an, bn, gn, dn, fn;
-        if constexpr (Inverse) {
+    if constexpr (Inverse) {
+        simdvec<T> e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
+        for (int i = 0; i <= low_count; i += simd_width) {
+            simdvec<T> en, on, an, bn, gn, dn, fn;
             en = load_vector(p + i) * CDF97::inv_scale<T>;
             on = OnlyLow ? simdvec<T>{} * (-CDF97::scale<T>)
-                         : load_vector((hi ? hi : p + m + 4) + i) * (-CDF97::scale<T>);
+                         : load_vector(hi + i) * (-CDF97::scale<T>);
             simdvec<T> op = back(o, on);
             an = fmadd(-CDF97::delta<T>, op + on, en);
             simdvec<T> ap = back(va, an);
@@ -237,81 +297,59 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int n, const T* hi
                 }
 #endif
             }
-        } else {
-            simdvec<T> x = load_vector(p + 2 * i), y = load_vector(p + 2 * i + simd_width);
-#ifdef __AVX512F__
-            en = split<0>(x, y);
-            on = split<1>(x, y);
-#else
-            if constexpr (std::is_same_v<T, float>) {
-                simdvec<T> l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
-                en = _mm256_shuffle_ps(l, h, 0x88);
-                on = _mm256_shuffle_ps(l, h, 0xdd);
-            } else {
-                simdvec<T> l = _mm256_permute2f128_pd(x, y, 0x20), h = _mm256_permute2f128_pd(x, y, 0x31);
-                en = _mm256_unpacklo_pd(l, h);
-                on = _mm256_unpackhi_pd(l, h);
-            }
-#endif
-            simdvec<T> ep = back(e, en);
-            an = fmadd(CDF97::alpha<T>, ep + en, back(o, on));
-            simdvec<T> ap = back(va, an);
-            bn = fmadd(CDF97::beta<T>, ap + an, ep);
-            simdvec<T> bp = back(vb, bn);
-            gn = fmadd(CDF97::gamma<T>, bp + bn, ap);
-            dn = fmadd(CDF97::delta<T>, back(vg, gn) + gn, bp);
-            fn = gn;
-            if (i) {
-                store_vector(q + i - simd_width, joined(vd, dn) * CDF97::scale<T>);
-                store_vector((detail ? detail : q + m) + i - simd_width, joined(vf, fn) * (-CDF97::inv_scale<T>));
-            }
+            e = en;
+            o = on;
+            va = an;
+            vb = bn;
+            vg = gn;
+            vd = dn;
+            vf = fn;
         }
-        e = en;
-        o = on;
-        va = an;
-        vb = bn;
-        vg = gn;
-        vd = dn;
-        vf = fn;
-    }
-}
+    } else {
+        // Four lifting steps delay output by four pairs. Prime the last four
+        // lanes so the next vector starts at output pair zero.
+        constexpr int prefix = std::max(8, simd_width);
+        simdvec<T> e{}, o{}, a{}, b{}, g{};
+        simdvec<T> x{}, y = load_vector(p + prefix - simd_width);
+        if constexpr (simd_width < 8) x = load_vector(p);
+        lifting_x_step<T>(x, y, e, o, a, b, g);
+        p += prefix;
 
-template <class T> static inline simdvec<T> gather_edge(const T* p, const int* idx) {
-#ifdef __AVX512F__
-    if constexpr (std::is_same_v<T, float>)
-        return _mm512_i32gather_ps(_mm512_loadu_si512(idx), p, sizeof(T));
-    else
-        return _mm512_i32gather_pd(_mm256_loadu_si256((const __m256i*)idx), p, sizeof(T));
+        int i = 0;
+        for (; i + simd_width <= high_count; i += simd_width) {
+            x = load_vector(p + 2 * i);
+            y = load_vector(p + 2 * i + simd_width);
+            const simdvec<T> d = lifting_x_step<T>(x, y, e, o, a, b, g);
+            store_vector(q + i, d * CDF97::scale<T>);
+            store_vector(detail + i, g * (-CDF97::inv_scale<T>));
+        }
+        if (i < low_count) {
+            x = load_vector(p + 2 * i);
+            y = 2 * i + simd_width < nx ? load_vector(p + 2 * i + simd_width) : simdvec<T>{};
+            const simdvec<T> d = lifting_x_step<T>(x, y, e, o, a, b, g);
+            store_partial(q + i, d * CDF97::scale<T>, low_count - i);
+            if (i < high_count) store_partial(detail + i, g * (-CDF97::inv_scale<T>), high_count - i);
+        }
+    }
 #else
-    if constexpr (std::is_same_v<T, float>)
-        return _mm256_i32gather_ps(p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx)), sizeof(T));
-    else
-        return _mm256_i32gather_pd(p, _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx)), sizeof(T));
-#endif
-}
-#else
-// Scalar X reads adjacent pairs directly. Unlike Y/Z, its endpoints
-// round the scaling products before the sum.
-template <class T, bool Inverse, bool OnlyLow = false>
-inline void lifting_x(const T* p, T* q, int n, const T* hi = nullptr, T* detail = nullptr) {
-    if constexpr (Inverse) {
-        if (!hi && !OnlyLow) hi = p + n / 2 + 4;
-        lifting<T, true>(n, [&](int j) {
+    // Scalar X uses adjacent pairs. Its endpoints round the scale products before adding.
+    lifting<T, Inverse>(2 * low_count,
+        [&](int j) {
+            if constexpr (!Inverse) return p[j];
             if (!(j & 1)) return p[j / 2];
             return OnlyLow ? T(0) : hi[j / 2];
-        }, [&](int j, T even, T odd) {
-            q[j] = even;
-            q[j + 1] = odd;
+        },
+        [&](int j, T a, T b) {
+            if constexpr (Inverse) {
+                q[j] = a;
+                q[j + 1] = b;
+            } else {
+                q[j / 2] = a;
+                if (j / 2 < high_count) detail[j / 2] = b;
+            }
         }, false, false);
-    } else {
-        if (!detail) detail = q + n / 2;
-        lifting<T, false>(n, [&](int j) { return p[j]; }, [&](int j, T low, T high) {
-            q[j / 2] = low;
-            detail[j / 2] = high;
-        });
-    }
-}
 #endif
+}
 
 // level_x/y/z set the reflection boundaries. nx/ny/nz bound this worker's output.
 template <class T, bool FuseZ>
@@ -319,90 +357,92 @@ void dwt_xy(const T* src, T* dst, T* low, T* buf, size_t stridey, size_t stridez
             int level_x, int level_y, int level_z, int start_x, int start_y, int start_z,
             int nx, int ny, int nz) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-    constexpr size_t stridex = 1;
-    const auto at = [=](int x, int y, int z) { return x * stridex + y * stridey + z * stridez; };
-    const int X = (nx + 2 * simd_width - 1) / (2 * simd_width) * (2 * simd_width);
-    const int pitch = X + x_padding<T>;
+    // The prefix ends with four left neighbors and the first four samples.
+    // Extra leading lanes align the next load and cannot affect the output.
+    constexpr int prefix = std::max(8, simd_width);
+    constexpr int left = prefix - 4;
+    const int pitch = (nx + simd_width - 1) / simd_width * simd_width + prefix;
     constexpr int depth = tilez + 8;
-    const int area = (FuseZ ? X * tiley : X) + 64 / sizeof(T);
-    T* rows = buf + (FuseZ ? depth : 1) * area;
+    const int area = nx * tiley + 64 / sizeof(T);
+    T* rows = FuseZ ? buf + depth * area : buf;
+    if constexpr (FuseZ && simd_width > 1) {
+        // The last Z vector may read past the final row into the reserved cache line.
+        if (nx % (2 * simd_width)) {
+            for (int j = 0; j < depth; ++j)
+                store_vector(buf + j * area + ny * nx, simdvec<T>{});
+        }
+    }
     int ix[2 * cache_width + x_padding<T>];
     for (int x = 0; x < pitch; x += simd_width) {
-        if (simd_width > 1 && start_x + x >= 4 && start_x + x - 4 + simd_width <= level_x) continue;
+        if (simd_width > 1 && start_x + x >= left && start_x + x - left + simd_width <= level_x) continue;
         for (int k = 0; k < simd_width; k++)
-            ix[x + k] = mirror(start_x + x - 4 + k, level_x);
+            ix[x + k] = mirror(start_x + x - left + k, level_x);
     }
     size_t ys[tiley + 8];
     for (int j = 0; j < tiley + 8; j++)
         ys[j] = stridey * mirror(start_y + j - 4, level_y);
-    auto produce = [&](int t) {
-        const int z = FuseZ ? mirror(start_z + t - 4, level_z) : start_z;
-        const T* base = src + stridez * z;
-        for (int x = 0; x < pitch; x += simd_width) {
-            auto save = [&](int j, simdvec<T> a, simdvec<T> b) {
-                store_vector(rows + j * pitch + x, a);
-                store_vector(rows + (j + 1) * pitch + x, b);
-            };
+
+    // The first Z window includes both halos. Each following window reuses eight XY planes.
+    for (int t = 0; t < nz; t += tilez) {
+        for (int k = t ? 8 : 0; k < (FuseZ ? depth : 1); ++k) {
+            const int z = FuseZ ? mirror(start_z + t + k - 4, level_z) : start_z;
+            const T* base = src + stridez * z;
+
+            // Y lifting across adjacent columns.
+            for (int x = 0; x < pitch; x += simd_width) {
+                auto save = [&](int j, simdvec<T> a, simdvec<T> b) {
+                    store_vector(rows + j * pitch + x, a);
+                    store_vector(rows + (j + 1) * pitch + x, b);
+                };
 #ifdef __AVX2__
-            if (start_x + x >= 4 && start_x + x - 4 + simd_width <= level_x)
-                lifting<T, false>(tiley, [&](int j) { return load_vector(base + ys[j] + start_x + x - 4); }, save);
-            else
-                lifting<T, false>(tiley, [&](int j) { return gather_edge(base + ys[j], ix + x); }, save);
+                if (start_x + x >= left && start_x + x - left + simd_width <= level_x)
+                    lifting<T, false>(tiley,
+                                      [&](int j) { return load_vector(base + ys[j] + start_x + x - left); }, save);
+                else
+                    lifting<T, false>(tiley, [&](int j) { return gather_edge(base + ys[j], ix + x); }, save);
 #else
-            lifting<T, false>(tiley, [&](int j) { return base[ys[j] + ix[x]]; }, save);
+                lifting<T, false>(tiley, [&](int j) { return base[ys[j] + ix[x]]; }, save);
 #endif
-        }
-        if constexpr (FuseZ) {
-            for (int j = 0; j < tiley; ++j)
-                lifting_x<T, false>(rows + j * pitch, buf + (t % depth) * area + j * X, X);
-        } else {
-            // Direct XY output for complete vectors. A partial final
-            // vector must not overwrite its neighbor's coefficients.
-            for (int j = 0; j < ny; ++j) {
-                int row = start_y + j;
-                size_t offset = at(start_x / 2, band(row, level_y), start_z);
-                T* l = (low && !(row & 1) ? low : dst) + offset;
-                T* d = dst + offset + half(level_x);
-                if (nx == X) {
-                    lifting_x<T, false>(rows + j * pitch, l, X, nullptr, d);
-                } else {
-                    lifting_x<T, false>(rows + j * pitch, buf, X);
-                    memcpy(l, buf, half(nx) * sizeof(T));
-                    if (nx > 1) memcpy(d, buf + X / 2, (nx / 2) * sizeof(T));
+            }
+
+            // Write X bands directly to the Z ring or to their final positions.
+            if constexpr (FuseZ) {
+                T* plane = buf + ((t + k) % depth) * area;
+                for (int j = 0; j < ny; ++j)
+                    lifting_x<T, false>(rows + j * pitch, plane + j * nx, nx);
+            } else {
+                for (int j = 0; j < ny; ++j) {
+                    const int row = start_y + j;
+                    const size_t offset = start_z * stridez + band(row, level_y) * stridey + start_x / 2;
+                    T* low_row = (low && !(row & 1) ? low : dst) + offset;
+                    T* high_row = dst + offset + half(level_x);
+                    lifting_x<T, false>(rows + j * pitch, low_row, nx, nullptr, high_row);
                 }
             }
         }
-    };
-    auto consume = [&](int y, int t) {
-        int oy = band(start_y + y, level_y);
-        for (int side = 0; side < 2; side++) {
-            int x0 = start_x / 2 + side * half(level_x), w = (nx + 1 - side) / 2;
-            auto base = buf + X * y + side * (X / 2);
-            auto low_dst = low && !side && !((start_y + y) & 1) ? low : dst;
-            for (int x = 0; x < w; x += simd_width) {
-                auto p = base + x;
-                lifting<T, false>(tilez,
-                    [&](int j) { return load_vector(p + ((t + j) % depth) * area); },
-                    [&](int j, simdvec<T> a, simdvec<T> b) {
-                        int z = start_z + t + j;
-                        if (z >= level_z) return;
-                        store_partial(low_dst + at(x0 + x, oy, z / 2), a, w - x);
-                        if (z + 1 < level_z)
-                            store_partial(dst + at(x0 + x, oy, z / 2 + half(level_z)), b, w - x);
-                    });
+        if constexpr (!FuseZ) return;
+
+        // Z lifting reads the completed XY planes in window order.
+        for (int y = 0; y < ny; ++y) {
+            const int row = start_y + y;
+            for (int side = 0; side < 2; ++side) {
+                const int w = (nx + 1 - side) / 2;
+                const T* base = buf + nx * y + side * half(nx);
+                T* low_dst = low && !side && !(row & 1) ? low : dst;
+                const size_t offset = band(row, level_y) * stridey + start_x / 2 + side * half(level_x);
+                for (int x = 0; x < w; x += simd_width) {
+                    lifting<T, false>(tilez,
+                        [&](int j) { return load_vector(base + ((t + j) % depth) * area + x); },
+                        [&](int j, simdvec<T> a, simdvec<T> b) {
+                            const int z = start_z + t + j;
+                            const size_t pos = (z / 2) * stridez + offset + x;
+                            if (z < level_z) store_partial(low_dst + pos, a, w - x);
+                            if (z + 1 < level_z)
+                                store_partial(dst + pos + half(level_z) * stridez, b, w - x);
+                        });
+                }
             }
         }
-    };
-    if constexpr (FuseZ) {
-        // The first window needs both halos. Later ones retain the overlapping planes.
-        for (int t = 0; t < nz; t += tilez) {
-            for (int j = t ? 8 : 0; j < depth; ++j)
-                produce(t + j);
-            for (int y = 0; y < ny; ++y)
-                consume(y, t);
-        }
-    } else {
-        produce(0);
     }
 }
 
@@ -838,9 +878,8 @@ uint64_t transform_work_bytes(const WaltzConfig& c, bool dyadic, size_t& stride)
         constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
         constexpr int width = 2 * cache_width;
         const int bz = dyadic ? tilez : 1;
-        constexpr size_t rows = tiley * (width + x_padding<T>);
-        const size_t forward = rows + (dyadic ? (width * tiley + 64 / sizeof(T)) * (bz + 8)
-                                              : width + 64 / sizeof(T));
+        constexpr size_t rows = tiley * (width + std::max(8, simd_width));
+        const size_t forward = rows + (dyadic ? (width * tiley + 64 / sizeof(T)) * (bz + 8) : 0);
         size_t inverse;
         if (dyadic)
             inverse = size_t((tiley + 4) * bx + tiley * x_padding<T> + 2 * simd_width)

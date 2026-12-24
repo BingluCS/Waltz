@@ -298,15 +298,13 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
             vf = fn;
         }
     } else {
-        // Four lifting steps delay output by four pairs. Prime the last four
-        // lanes so the next vector starts at output pair zero.
-        constexpr int x_prefix = std::max(8, simd_width);
+        // Prime the last four pairs with p[-4..3]. The first output starts at p[0].
         simdvec<T> e{}, o{}, a{}, b{}, g{};
         simdvec<T> x{}, y;
-        std::memcpy(&y, p + x_prefix - simd_width, sizeof(y));
-        if constexpr (simd_width < 8) std::memcpy(&x, p, sizeof(x));
+        std::memcpy(&y, p + 4 - simd_width, sizeof(y));
+        if constexpr (simd_width < 8) std::memcpy(&x, p - 4, sizeof(x));
         lifting_x_step<T>(x, y, e, o, a, b, g);
-        p += x_prefix;
+        p += 4;
 
         int i = 0;
         for (; i + simd_width <= high_count; i += simd_width) {
@@ -332,7 +330,7 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
     // Scalar X uses adjacent pairs. Its endpoints round the scale products before adding.
     lifting<T, Inverse>(2 * low_count,
         [&](int j) {
-            if constexpr (!Inverse) return p[j];
+            if constexpr (!Inverse) return p[j - 4];
             if (!(j & 1)) return p[j / 2];
             return OnlyLow ? T(0) : hi[j / 2];
         },
@@ -348,20 +346,17 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
 #endif
 }
 
-// level_x/y/z bound reflection. nx/ny/nz are the extents of this output region.
+// Each Y strip spans the full X axis of this level.
 template <class T, bool FuseZ>
 void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, size_t stridez,
-            int level_x, int level_y, int level_z, int start_x, int start_y, int start_z,
-            int nx, int ny, int nz) {
+            int level_y, int level_z, int start_y, int start_z, int nx, int ny, int nz) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-    // The prefix ends with four left neighbors and the first four samples.
-    // Extra leading lanes align the next load and cannot affect the output.
-    constexpr int x_prefix = std::max(8, simd_width);
-    constexpr int x_offset = x_prefix - 4;
-    const int row_stride = (nx + simd_width - 1) / simd_width * simd_width + x_prefix;
+    constexpr int margin = std::max(4, simd_width);
+    const int padded_x = (nx + simd_width - 1) / simd_width * simd_width;
+    const int row_stride = padded_x + 2 * margin;
     constexpr int z_window = tilez + 8;
-    const int plane_stride = nx * tiley + 64 / sizeof(T);
-    T* y_output = FuseZ ? scratch + z_window * plane_stride : scratch;
+    const size_t plane_stride = size_t(nx) * tiley + 64 / sizeof(T);
+    T* y_output = (FuseZ ? scratch + z_window * plane_stride : scratch) + margin;
     if constexpr (FuseZ && simd_width > 1) {
         // The last Z vector may read past the final row into the reserved cache line.
         if (nx % (2 * simd_width)) {
@@ -369,11 +364,11 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
                 std::memset(scratch + slot * plane_stride + ny * nx, 0, sizeof(simdvec<T>));
         }
     }
-    int x_indices[2 * cache_width + std::max(8, 2 * simd_width)];
-    for (int x = 0; x < row_stride; x += simd_width) {
-        if (simd_width > 1 && start_x + x >= x_offset && start_x + x - x_offset + simd_width <= level_x) continue;
-        for (int lane = 0; lane < simd_width; lane++)
-            x_indices[x + lane] = mirror(start_x + x - x_offset + lane, level_x);
+    // Unused SIMD lanes in X's first and last inputs stay initialized.
+    for (int y = 0; y < ny; ++y) {
+        T* row = y_output + y * row_stride;
+        if constexpr (margin > 8) std::memset(row + 4 - margin, 0, (margin - 8) * sizeof(T));
+        if (padded_x != nx) std::memset(row + padded_x, 0, 4 * sizeof(T));
     }
     size_t y_offsets[tiley + 8];
     for (int y = 0; y < tiley + 8; y++)
@@ -385,28 +380,48 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
             const int input_z = FuseZ ? mirror(start_z + z_offset + window_z - 4, level_z) : start_z;
             const T* input_plane = input + stridez * input_z;
 
-            // Y lifting across adjacent columns.
-            for (int x = 0; x < row_stride; x += simd_width) {
-                auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
-                    std::memcpy(y_output + y * row_stride + x, &low_y, sizeof(low_y));
-                    std::memcpy(y_output + (y + 1) * row_stride + x, &high_y, sizeof(high_y));
-                };
-#ifdef __AVX2__
-                if (start_x + x >= x_offset && start_x + x - x_offset + simd_width <= level_x)
-                    lifting<T, false>(tiley, [&](int y) {
-                        simdvec<T> values;
-                        std::memcpy(&values, input_plane + y_offsets[y] + start_x + x - x_offset, sizeof(values));
-                        return values;
-                    }, save_y);
-                else
-                    lifting<T, false>(tiley, [&](int y) {
-                        return gather_edge(input_plane + y_offsets[y], x_indices + x);
-                    }, save_y);
-#else
-                lifting<T, false>(tiley, [&](int y) { return input_plane[y_offsets[y] + x_indices[x]]; }, save_y);
-#endif
+            // Y reads only real columns. Mask the final load when the row is short.
+            int x = 0;
+            auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
+                std::memcpy(y_output + y * row_stride + x, &low_y, sizeof(low_y));
+                std::memcpy(y_output + (y + 1) * row_stride + x, &high_y, sizeof(high_y));
+            };
+            for (; x + simd_width <= nx; x += simd_width) {
+                lifting<T, false>(tiley, [&](int y) {
+                    simdvec<T> values;
+                    std::memcpy(&values, input_plane + y_offsets[y] + x, sizeof(values));
+                    return values;
+                }, save_y);
             }
-
+#ifdef __AVX2__
+            if (x < nx) {
+                const int valid = nx - x;
+                lifting<T, false>(tiley, [&](int y) {
+                    const T* p = input_plane + y_offsets[y] + x;
+#ifdef __AVX512F__
+                    if constexpr (std::is_same_v<T, float>)
+                        return _mm512_maskz_loadu_ps((1u << valid) - 1, p);
+                    else
+                        return _mm512_maskz_loadu_pd((1u << valid) - 1, p);
+#else
+                    if constexpr (std::is_same_v<T, float>)
+                        return _mm256_maskload_ps(p, _mm256_cmpgt_epi32(
+                            _mm256_set1_epi32(valid), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+                    else
+                        return _mm256_maskload_pd(p, _mm256_cmpgt_epi64(
+                            _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
+#endif
+                }, save_y);
+            }
+#endif
+            // Reflect the Y results once before lifting X. Every active row has nx > 8.
+            for (int y = 0; y < ny; ++y) {
+                T* row = y_output + y * row_stride;
+                for (int j = 1; j <= 4; ++j) {
+                    row[-j] = row[j];
+                    row[nx - 1 + j] = row[nx - 1 - j];
+                }
+            }
             // Write X bands directly to the Z ring or to their final positions.
             if constexpr (FuseZ) {
                 T* xy_plane = scratch + ((z_offset + window_z) % z_window) * plane_stride;
@@ -415,9 +430,9 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
             } else {
                 for (int y = 0; y < ny; ++y) {
                     const int global_y = start_y + y;
-                    const size_t row_offset = start_z * stridez + band(global_y, level_y) * stridey + start_x / 2;
+                    const size_t row_offset = start_z * stridez + band(global_y, level_y) * stridey;
                     T* low_x_row = (next_low && !(global_y & 1) ? next_low : output) + row_offset;
-                    T* high_x_row = output + row_offset + half(level_x);
+                    T* high_x_row = output + row_offset + half(nx);
                     lifting_x<T, false>(y_output + y * row_stride, low_x_row, nx, nullptr, high_x_row);
                 }
             }
@@ -431,7 +446,7 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
                 const int band_width = (nx + 1 - x_band) / 2;
                 const T* band_row = scratch + nx * y + x_band * half(nx);
                 T* low_z_output = next_low && !x_band && !(global_y & 1) ? next_low : output;
-                const size_t band_offset = band(global_y, level_y) * stridey + start_x / 2 + x_band * half(level_x);
+                const size_t band_offset = band(global_y, level_y) * stridey + x_band * half(nx);
                 for (int x = 0; x < band_width; x += simd_width) {
                     lifting<T, false>(tilez,
                         [&](int window_z) {
@@ -905,10 +920,10 @@ uint64_t transform_work_bytes(const WaltzConfig& c, bool dyadic, size_t& thread_
         // Forward and inverse share the same per-thread storage.
         constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
         constexpr int x_padding = std::max(8, 2 * simd_width);
-        constexpr int tilex = 2 * cache_width;
         const int tile_depth = dyadic ? tilez : 1;
-        constexpr size_t rows = tiley * (tilex + std::max(8, simd_width));
-        const size_t forward = rows + (dyadic ? (tilex * tiley + 64 / sizeof(T)) * (tile_depth + 8) : 0);
+        const size_t padded_x = (c.dimx + simd_width - 1) / simd_width * simd_width;
+        const size_t rows = tiley * (padded_x + 2 * std::max(4, simd_width));
+        const size_t forward = rows + (dyadic ? (size_t(c.dimx) * tiley + 64 / sizeof(T)) * (tilez + 8) : 0);
         size_t inverse;
         if (dyadic)
             inverse = size_t((tiley + 4) * inverse_tilex + tiley * x_padding + 2 * simd_width)
@@ -946,11 +961,9 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels,
     }
     const size_t stridey = c.dimx;
     const size_t stridez = stridey * c.dimy;
-    constexpr int tilex = 2 * cache_width;
     const int max_threads = omp_get_max_threads();
-    const int gridx = (c.dimx - 1) / tilex + 1;
     const int gridy = (c.dimy - 1) / tiley + 1;
-    [[maybe_unused]] const int thread_count = min(max_threads, gridx * gridy);
+    [[maybe_unused]] const int thread_count = min(max_threads, gridy);
 
 #pragma omp parallel if (thread_count > 1) num_threads(thread_count) firstprivate(input)
     {
@@ -959,11 +972,10 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels,
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
             T* low = nullptr;
             if (level + 1 < levels) low = bands + (level % 2) * half(c.dimx);
-#pragma omp for collapse(2) schedule(static)
+#pragma omp for schedule(static)
             for (int y = 0; y < ny; y += tiley)
-                for (int x = 0; x < nx; x += tilex)
-                    dwt_xy<T, false>(input, data, low, buf, stridey, stridez, nx, ny, 1, x, y, 0,
-                                     min(tilex, nx - x), min(tiley, ny - y), 1);
+                dwt_xy<T, false>(input, data, low, buf, stridey, stridez, ny, 1, y, 0,
+                                 nx, min(tiley, ny - y), 1);
             input = low;
         }
     }
@@ -984,13 +996,10 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
     }
     const size_t stridey = c.dimx;
     const size_t stridez = stridey * c.dimy;
-    constexpr int tilex = 2 * cache_width;
     const int max_threads = omp_get_max_threads();
-    const int max_gridx = (c.dimx - 1) / tilex + 1;
     const int max_gridy = (c.dimy - 1) / tiley + 1;
     const int max_gridz = dyadic ? (c.dimz - 1) / tilez + 1 : c.dimz;
-    const int max_tiles = max_gridx * max_gridy * max_gridz;
-    const int thread_count = min(max_threads, max_tiles);
+    const int thread_count = min(max_threads, max_gridy * max_gridz);
 
 #pragma omp parallel if (thread_count > 1) num_threads(thread_count) firstprivate(input)
     {
@@ -998,10 +1007,9 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
         for (int level = 0; level < lxy; ++level) {
             const int nx = level_size(c.dimx, level), ny = level_size(c.dimy, level);
             const int nz = dyadic ? level_size(c.dimz, level) : c.dimz;
-            const int gridx = (nx - 1) / tilex + 1;
             const int gridy = (ny - 1) / tiley + 1;
             const int gridz = dyadic ? (nz - 1) / tilez + 1 : nz;
-            const int tiles = gridx * gridy * gridz;
+            const int tiles = gridy * gridz;
             // Plane assigns one tile per group. Dyadic groups consecutive tiles for halo reuse.
             const int tile_groups = dyadic ? min(thread_count, tiles) : tiles;
             T* low = nullptr;
@@ -1009,23 +1017,21 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
 #pragma omp for schedule(static)
             for (int group = 0; group < tile_groups; ++group) {
                 if (!dyadic) {
-                    const int x = group % gridx * tilex;
-                    const int y = group / gridx % gridy * tiley;
-                    const int z = group / (gridx * gridy);
-                    dwt_xy<T, false>(input, data, low, buf, stridey, stridez, nx, ny, nz, x, y, z,
-                                     min(tilex, nx - x), min(tiley, ny - y), 1);
+                    const int y = group % gridy * tiley;
+                    const int z = group / gridy;
+                    dwt_xy<T, false>(input, data, low, buf, stridey, stridez, ny, nz, y, z,
+                                     nx, min(tiley, ny - y), 1);
                     continue;
                 }
-                // Keep consecutive Z tiles in one column together to reuse the rolling halo.
+                // Consecutive Z tiles in the same Y strip share their halo.
                 int first = int(int64_t(group) * tiles / tile_groups);
                 const int end = int(int64_t(group + 1) * tiles / tile_groups);
                 while (first < end) {
-                    const int col = first / gridz, stop = min(end, (col + 1) * gridz);
-                    const int x = col % gridx * tilex;
-                    const int y = col / gridx * tiley;
+                    const int tile_y = first / gridz, stop = min(end, (tile_y + 1) * gridz);
+                    const int y = tile_y * tiley;
                     const int z = first % gridz * tilez;
-                    dwt_xy<T, true>(input, data, low, buf, stridey, stridez, nx, ny, nz, x, y, z,
-                                    min(tilex, nx - x), min(tiley, ny - y), min((stop - first) * tilez, nz - z));
+                    dwt_xy<T, true>(input, data, low, buf, stridey, stridez, ny, nz, y, z,
+                                    nx, min(tiley, ny - y), min((stop - first) * tilez, nz - z));
                     first = stop;
                 }
             }

@@ -53,10 +53,21 @@ template <class T> inline simdvec<T> fmadd(T a, simdvec<T> x, simdvec<T> y) {
 #endif
 }
 
+// Rows and subbands can start at unaligned addresses.
+template <class T> inline simdvec<T> load_simd(const T* p) {
+    simdvec<T> v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+template <class T> inline void store_simd(T* p, simdvec<T> v) {
+    std::memcpy(p, &v, sizeof(v));
+}
+
 template <class T> inline void store_partial(T* p, simdvec<T> v, int n) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     if (n >= simd_width) {
-        std::memcpy(p, &v, sizeof(v));
+        store_simd(p, v);
         return;
     }
     if (n <= 0) return;
@@ -75,7 +86,7 @@ template <class T> inline void store_partial(T* p, simdvec<T> v, int n) {
 // dependency is live. Inverse Y/Z endpoints must keep their own FMA rounding.
 template <class T, bool Inverse, class Load, class Save>
 __attribute__((always_inline)) inline void lifting(int n, Load in, Save out,
-                                                  bool fold_left = true, bool fold_right = true) {
+                                                  bool fma_left = true, bool fma_right = true) {
     const int P = n / 2 + 4;
     simdvec<T> e{}, o{}, f{}, r{};
     if constexpr (!Inverse) {
@@ -105,7 +116,7 @@ __attribute__((always_inline)) inline void lifting(int n, Load in, Save out,
     } else {
         o = in(3) * (-CDF97::scale<T>);
         const simdvec<T> left =
-            fold_left ? fmadd(-CDF97::scale<T>, in(1), o) : in(1) * (-CDF97::scale<T>) + o;
+            fma_left ? fmadd(-CDF97::scale<T>, in(1), o) : in(1) * (-CDF97::scale<T>) + o;
         e = fmadd(-CDF97::delta<T>, left, in(2) * CDF97::inv_scale<T>);
         simdvec<T> x = in(5) * (-CDF97::scale<T>);
         simdvec<T> h = fmadd(-CDF97::delta<T>, o + x, in(4) * CDF97::inv_scale<T>);
@@ -122,7 +133,7 @@ __attribute__((always_inline)) inline void lifting(int n, Load in, Save out,
 #pragma GCC unroll 16
         for (int j = 4; j < P; j++) {
             simdvec<T> raw = in(2 * j + 1), on = raw * (-CDF97::scale<T>);
-            simdvec<T> sum = fold_right && j == P - 1 ? fmadd(-CDF97::scale<T>, raw, o) : o + on;
+            simdvec<T> sum = fma_right && j == P - 1 ? fmadd(-CDF97::scale<T>, raw, o) : o + on;
             simdvec<T> en = fmadd(-CDF97::delta<T>, sum, in(2 * j) * CDF97::inv_scale<T>);
             simdvec<T> fn = fmadd(-CDF97::gamma<T>, e + en, o), rn = fmadd(-CDF97::beta<T>, f + fn, e);
             out(2 * j - 8, r, fmadd(-CDF97::alpha<T>, r + rn, f));
@@ -255,10 +266,9 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
     if constexpr (Inverse) {
         simdvec<T> e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
         for (int i = 0; i <= low_count; i += simd_width) {
-            simdvec<T> en, on{}, an, bn, gn, dn, fn;
-            std::memcpy(&en, p + i, sizeof(en));
-            if constexpr (!OnlyLow) std::memcpy(&on, hi + i, sizeof(on));
-            en *= CDF97::inv_scale<T>;
+            simdvec<T> en = load_simd(p + i) * CDF97::inv_scale<T>;
+            simdvec<T> on{}, an, bn, gn, dn, fn;
+            if constexpr (!OnlyLow) on = load_simd(hi + i);
             on *= -CDF97::scale<T>;
             simdvec<T> op = back(o, on);
             an = fmadd(-CDF97::delta<T>, op + on, en);
@@ -286,8 +296,8 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
                 }
 #endif
                 T* dst = q + 2 * (i - simd_width);
-                std::memcpy(dst, &first, sizeof(first));
-                std::memcpy(dst + simd_width, &second, sizeof(second));
+                store_simd(dst, first);
+                store_simd(dst + simd_width, second);
             }
             e = en;
             o = on;
@@ -300,27 +310,23 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
     } else {
         // Prime the last four pairs with p[-4..3]. The first output starts at p[0].
         simdvec<T> e{}, o{}, a{}, b{}, g{};
-        simdvec<T> x{}, y;
-        std::memcpy(&y, p + 4 - simd_width, sizeof(y));
-        if constexpr (simd_width < 8) std::memcpy(&x, p - 4, sizeof(x));
+        simdvec<T> x{}, y = load_simd(p + 4 - simd_width);
+        if constexpr (simd_width < 8) x = load_simd(p - 4);
         lifting_x_step<T>(x, y, e, o, a, b, g);
         p += 4;
 
         int i = 0;
         for (; i + simd_width <= high_count; i += simd_width) {
-            std::memcpy(&x, p + 2 * i, sizeof(x));
-            std::memcpy(&y, p + 2 * i + simd_width, sizeof(y));
+            x = load_simd(p + 2 * i);
+            y = load_simd(p + 2 * i + simd_width);
             const simdvec<T> low = lifting_x_step<T>(x, y, e, o, a, b, g) * CDF97::scale<T>;
             const simdvec<T> high = g * (-CDF97::inv_scale<T>);
-            std::memcpy(q + i, &low, sizeof(low));
-            std::memcpy(detail + i, &high, sizeof(high));
+            store_simd(q + i, low);
+            store_simd(detail + i, high);
         }
         if (i < low_count) {
-            std::memcpy(&x, p + 2 * i, sizeof(x));
-            if (2 * i + simd_width < nx)
-                std::memcpy(&y, p + 2 * i + simd_width, sizeof(y));
-            else
-                y = simdvec<T>{};
+            x = load_simd(p + 2 * i);
+            y = 2 * i + simd_width < nx ? load_simd(p + 2 * i + simd_width) : simdvec<T>{};
             const simdvec<T> d = lifting_x_step<T>(x, y, e, o, a, b, g);
             store_partial(q + i, d * CDF97::scale<T>, low_count - i);
             if (i < high_count) store_partial(detail + i, g * (-CDF97::inv_scale<T>), high_count - i);
@@ -328,21 +334,21 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
     }
 #else
     // Scalar X uses adjacent pairs. Its endpoints round the scale products before adding.
-    lifting<T, Inverse>(2 * low_count,
-        [&](int j) {
-            if constexpr (!Inverse) return p[j - 4];
-            if (!(j & 1)) return p[j / 2];
-            return OnlyLow ? T(0) : hi[j / 2];
-        },
-        [&](int j, T a, T b) {
-            if constexpr (Inverse) {
-                q[j] = a;
-                q[j + 1] = b;
-            } else {
-                q[j / 2] = a;
-                if (j / 2 < high_count) detail[j / 2] = b;
-            }
-        }, false, false);
+    auto load_x = [&](int j) {
+        if constexpr (!Inverse) return p[j - 4];
+        if (!(j & 1)) return p[j / 2];
+        return OnlyLow ? T(0) : hi[j / 2];
+    };
+    auto save_x = [&](int j, T a, T b) {
+        if constexpr (Inverse) {
+            q[j] = a;
+            q[j + 1] = b;
+        } else {
+            q[j / 2] = a;
+            if (j / 2 < high_count) detail[j / 2] = b;
+        }
+    };
+    lifting<T, Inverse>(2 * low_count, load_x, save_x, false, false);
 #endif
 }
 
@@ -382,21 +388,19 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
 
             // Y reads only real columns. Mask the final load when the row is short.
             int x = 0;
-            auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
-                std::memcpy(y_output + y * row_stride + x, &low_y, sizeof(low_y));
-                std::memcpy(y_output + (y + 1) * row_stride + x, &high_y, sizeof(high_y));
+            auto load_y = [&](int y) {
+                return load_simd(input_plane + y_offsets[y] + x);
             };
-            for (; x + simd_width <= nx; x += simd_width) {
-                lifting<T, false>(tiley, [&](int y) {
-                    simdvec<T> values;
-                    std::memcpy(&values, input_plane + y_offsets[y] + x, sizeof(values));
-                    return values;
-                }, save_y);
-            }
+            auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
+                store_simd(y_output + y * row_stride + x, low_y);
+                store_simd(y_output + (y + 1) * row_stride + x, high_y);
+            };
+            for (; x + simd_width <= nx; x += simd_width)
+                lifting<T, false>(tiley, load_y, save_y);
 #ifdef __AVX2__
             if (x < nx) {
                 const int valid = nx - x;
-                lifting<T, false>(tiley, [&](int y) {
+                auto load_y_tail = [&](int y) {
                     const T* p = input_plane + y_offsets[y] + x;
 #ifdef __AVX512F__
                     if constexpr (std::is_same_v<T, float>)
@@ -411,7 +415,8 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
                         return _mm256_maskload_pd(p, _mm256_cmpgt_epi64(
                             _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
 #endif
-                }, save_y);
+                };
+                lifting<T, false>(tiley, load_y_tail, save_y);
             }
 #endif
             // Reflect the Y results once before lifting X. Every active row has nx > 8.
@@ -448,20 +453,17 @@ void dwt_xy(const T* input, T* output, T* next_low, T* scratch, size_t stridey, 
                 T* low_z_output = next_low && !x_band && !(global_y & 1) ? next_low : output;
                 const size_t band_offset = band(global_y, level_y) * stridey + x_band * half(nx);
                 for (int x = 0; x < band_width; x += simd_width) {
-                    lifting<T, false>(tilez,
-                        [&](int window_z) {
-                            simdvec<T> values;
-                            std::memcpy(&values, band_row + ((z_offset + window_z) % z_window) * plane_stride + x,
-                                        sizeof(values));
-                            return values;
-                        },
-                        [&](int local_z, simdvec<T> low_z, simdvec<T> high_z) {
-                            const int global_z = start_z + z_offset + local_z;
-                            const size_t low_z_offset = (global_z / 2) * stridez + band_offset + x;
-                            if (global_z < level_z) store_partial(low_z_output + low_z_offset, low_z, band_width - x);
-                            if (global_z + 1 < level_z)
-                                store_partial(output + low_z_offset + half(level_z) * stridez, high_z, band_width - x);
-                        });
+                    auto load_z = [&](int window_z) {
+                        return load_simd(band_row + ((z_offset + window_z) % z_window) * plane_stride + x);
+                    };
+                    auto save_z = [&](int local_z, simdvec<T> low_z, simdvec<T> high_z) {
+                        const int global_z = start_z + z_offset + local_z;
+                        const size_t low_z_offset = (global_z / 2) * stridez + band_offset + x;
+                        if (global_z < level_z) store_partial(low_z_output + low_z_offset, low_z, band_width - x);
+                        if (global_z + 1 < level_z)
+                            store_partial(output + low_z_offset + half(level_z) * stridez, high_z, band_width - x);
+                    };
+                    lifting<T, false>(tilez, load_z, save_z);
                 }
             }
         }
@@ -573,22 +575,20 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
                 T* edge = state + size_t(t) * (4 * padded_x + simd_width) + x;
 #pragma GCC unroll 4
                 for (int i = 0; i < 4; i++) {
-                    std::memcpy(&raw[i], rows + (2 * i + 1) * padded_x + x, sizeof(raw[i]));
+                    raw[i] = load_simd(rows + (2 * i + 1) * padded_x + x);
                     o[i] = raw[i] * (-CDF97::scale<T>);
                     if (i == 0 && !first) {
                         e[i] = simdvec<T>{};
                     } else {
-                        std::memcpy(&e[i], rows + 2 * i * padded_x + x, sizeof(e[i]));
-                        e[i] *= CDF97::inv_scale<T>;
+                        e[i] = load_simd(rows + 2 * i * padded_x + x) * CDF97::inv_scale<T>;
                     }
                 }
                 const simdvec<T> mid = fmadd(-CDF97::delta<T>, o[1] + o[2], e[2]);
                 if constexpr (!prime.value) {
-                    simdvec<T> lasto, lastd, lastg, lastb;
-                    std::memcpy(&lasto, edge, sizeof(lasto));
-                    std::memcpy(&lastd, edge + padded_x, sizeof(lastd));
-                    std::memcpy(&lastg, edge + 2 * padded_x, sizeof(lastg));
-                    std::memcpy(&lastb, edge + 3 * padded_x, sizeof(lastb));
+                    const simdvec<T> lasto = load_simd(edge);
+                    const simdvec<T> lastd = load_simd(edge + padded_x);
+                    const simdvec<T> lastg = load_simd(edge + 2 * padded_x);
+                    const simdvec<T> lastb = load_simd(edge + 3 * padded_x);
 #pragma GCC unroll 4
                     for (int i = 0; i < 4; i++) {
                         const simdvec<T> os =
@@ -611,10 +611,10 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
                     const simdvec<T> l = fmadd(-CDF97::gamma<T>, left + mid, o[1]);
                     const simdvec<T> h = fmadd(-CDF97::gamma<T>, mid + right, o[2]);
                     const simdvec<T> next_b = fmadd(-CDF97::beta<T>, l + h, mid);
-                    std::memcpy(edge, &o[3], sizeof(o[3]));
-                    std::memcpy(edge + padded_x, &right, sizeof(right));
-                    std::memcpy(edge + 2 * padded_x, &h, sizeof(h));
-                    std::memcpy(edge + 3 * padded_x, &next_b, sizeof(next_b));
+                    store_simd(edge, o[3]);
+                    store_simd(edge + padded_x, right);
+                    store_simd(edge + 2 * padded_x, h);
+                    store_simd(edge + 3 * padded_x, next_b);
                 }
             }
         };
@@ -629,10 +629,10 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
         const int plane_stride = tiley * row_stride + simd_width;
         T* state = scratch + tilez * plane_stride;
         T* bank = state + tilez * (4 * padded_x + simd_width);
-        // The reference folds both ends of each 8-slice FP64 interval.
+        // The reference uses FMA at both ends of each 8-slice FP64 interval.
         // For FP32 the midpoint of a 16-slice interval is an ordinary interior point.
-        const bool fold_left = std::is_same_v<T, double> || start_z % 16 == 0;
-        const bool fold_right = std::is_same_v<T, double> || !fold_left;
+        const bool fma_left = std::is_same_v<T, double> || start_z % 16 == 0;
+        const bool fma_right = std::is_same_v<T, double> || !fma_left;
         size_t off[tilez + 8];
         for (int j = 0; j < tilez + 8; j++)
             off[j] = stridez * band(mirror(start_z + j - 4, level_z), level_z);
@@ -649,19 +649,17 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
                         else
                             qbits = 17;
                     }
-                    auto load = [&](int j) {
-                        auto line = low && !(y & 1) && x < row_stride / 2 && !(j & 1) ? low + y_offsets[y] : p;
+                    T* q = scratch + (y - first) * row_stride + x;
+                    auto load_z = [&](int j) {
+                        const T* line = low && !(y & 1) && x < row_stride / 2 && !(j & 1) ? low + y_offsets[y] : p;
 #ifdef __AVX2__
                         if (!contiguous_x[x]) return gather_edge(line + off[j], x_indices + x);
 #endif
-                        simdvec<T> v;
-                        std::memcpy(&v, line + off[j] + x_indices[x], sizeof(v));
-                        return v;
+                        return load_simd(line + off[j] + x_indices[x]);
                     };
-                    T* q = scratch + (y - first) * row_stride + x;
-                    auto save = [&](int j, simdvec<T> a, simdvec<T> b) {
-                        std::memcpy(q + j * plane_stride, &a, sizeof(a));
-                        std::memcpy(q + (j + 1) * plane_stride, &b, sizeof(b));
+                    auto save_z = [&](int j, simdvec<T> even, simdvec<T> odd) {
+                        store_simd(q + j * plane_stride, even);
+                        store_simd(q + (j + 1) * plane_stride, odd);
                     };
                     if constexpr (Sparse) {
                         if (!qbits) {
@@ -674,13 +672,12 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
                             continue;
                         }
                         if (qbits == 1) {
-                            lifting<T, true>(tilez,
-                                [&](int j) { return (j & 1) ? simdvec<T>{} : load(j); },
-                                save, fold_left, fold_right);
+                            auto load_low_z = [&](int j) { return (j & 1) ? simdvec<T>{} : load_z(j); };
+                            lifting<T, true>(tilez, load_low_z, save_z, fma_left, fma_right);
                             continue;
                         }
                     }
-                    lifting<T, true>(tilez, load, save, fold_left, fold_right);
+                    lifting<T, true>(tilez, load_z, save_z, fma_left, fma_right);
                 }
             }
             for (int t = 0; t < nz; t++) {
@@ -801,20 +798,17 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
         }
         for (int h = 0; h < ny; h += tiley)
             for (int x = 0; x < nx; x += simd_width) {
-                lifting<T, true>(tiley,
-                    [&](int j) {
-                        simdvec<T> v;
-                        std::memcpy(&v, rows + (h + j) * padded_x + x, sizeof(v));
-                        return v;
-                    },
-                    [&](int j, simdvec<T> a, simdvec<T> b) {
-                        int y = start_y + h + j;
-                        if (y >= level_y) return;
-                        store_partial(output + at(start_x + x, y, start_z + t), a, nx - x);
-                        if (y + 1 < level_y)
-                            store_partial(output + at(start_x + x, y + 1, start_z + t), b,
-                                          nx - x);
-                    });
+                auto load_y = [&](int j) {
+                    return load_simd(rows + (h + j) * padded_x + x);
+                };
+                auto save_y = [&](int j, simdvec<T> even, simdvec<T> odd) {
+                    const int y = start_y + h + j;
+                    if (y >= level_y) return;
+                    store_partial(output + at(start_x + x, y, start_z + t), even, nx - x);
+                    if (y + 1 < level_y)
+                        store_partial(output + at(start_x + x, y + 1, start_z + t), odd, nx - x);
+                };
+                lifting<T, true>(tiley, load_y, save_y);
             }
     }
 }
@@ -864,38 +858,35 @@ void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, T* transfor
                                     : next + size_t(z) * columns_per_chunk;
                     }
                     int x = 0;
-                    auto load = [&](int j) {
-                        simdvec<T> v;
-                        std::memcpy(&v, ip[j] + x, sizeof(v));
-                        return v;
+                    auto load_z = [&](int j) {
+                        return load_simd(ip[j] + x);
+                    };
+                    auto save_z = [&](int j, simdvec<T> a, simdvec<T> b) {
+                        store_simd(op[j] + x, a);
+                        store_simd(op[j + 1] + x, b);
                     };
                     if (len == Z)
                         for (; x + simd_width <= w; x += simd_width)
-                            lifting<T, Inverse>(Z, load, [&](int j, simdvec<T> a, simdvec<T> b) {
-                                std::memcpy(op[j] + x, &a, sizeof(a));
-                                std::memcpy(op[j + 1] + x, &b, sizeof(b));
-                            });
+                            lifting<T, Inverse>(Z, load_z, save_z);
+
+                    // Only the last Z block or the last SIMD vector needs partial stores.
+                    simdvec<T> v[Z];
+                    auto save_z_tail = [&](int j, simdvec<T> a, simdvec<T> b) {
+                        v[j] = a;
+                        v[j + 1] = b;
+                    };
                     for (; x + simd_width <= w; x += simd_width) {
-                        simdvec<T> v[Z];
-                        lifting<T, Inverse>(Z, load, [&](int j, simdvec<T> a, simdvec<T> b) {
-                            v[j] = a;
-                            v[j + 1] = b;
-                        });
+                        lifting<T, Inverse>(Z, load_z, save_z_tail);
                         for (int j = 0; j < len; j++)
-                            std::memcpy(op[j] + x, &v[j], sizeof(v[j]));
+                            store_simd(op[j] + x, v[j]);
                     }
-                    for (; x < w; x += simd_width) {
-                        simdvec<T> v[Z];
-                        lifting<T, Inverse>(Z,
-                            [&](int j) {
-                                simdvec<T> a{};
-                                memcpy(&a, ip[j] + x, sizeof(T) * min(simd_width, w - x));
-                                return a;
-                            },
-                            [&](int j, simdvec<T> a, simdvec<T> b) {
-                                v[j] = a;
-                                v[j + 1] = b;
-                            });
+                    if (x < w) {
+                        auto load_z_tail = [&](int j) {
+                            simdvec<T> a{};
+                            std::memcpy(&a, ip[j] + x, (w - x) * sizeof(T));
+                            return a;
+                        };
+                        lifting<T, Inverse>(Z, load_z_tail, save_z_tail);
                         for (int j = 0; j < len; j++)
                             store_partial(op[j] + x, v[j], w - x);
                     }

@@ -353,9 +353,11 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx, const T* h
 #endif
 }
 
-// One XY plane at a time. The caller supplies reflected Y offsets for the strip.
-template <class T>
-inline void dwt_y(const T* input_plane, const size_t* y_offsets, T* y_output, int row_stride, int nx) {
+// Transform one strip in a single plane. Dyadic keeps Y bands interleaved for Z lifting.
+template <class T, bool SplitY>
+inline void dwt_xy(const T* input_plane, T* output, T* y_output, const size_t* y_offsets,
+                   int row_stride, int nx, int ny, T* next_low = nullptr,
+                   size_t stridey = 0, int start_y = 0, int level_y = 0) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     // Y reads only real columns. Mask the final load when the row is short.
     int x = 0;
@@ -390,12 +392,8 @@ inline void dwt_y(const T* input_plane, const size_t* y_offsets, T* y_output, in
         lifting<T, false>(tiley, load_y_tail, save_y);
     }
 #endif
-}
 
-template <class T, bool SplitY>
-inline void dwt_x(T* y_output, int row_stride, int nx, int ny, T* output,
-                  T* next_low = nullptr, size_t stridey = 0, int start_y = 0, int level_y = 0) {
-    // Mirror the whole strip before the first vector load reads the left halo.
+    // Mirror the completed Y rows before lifting along X.
     for (int y = 0; y < ny; ++y) {
         T* row = y_output + y * row_stride;
         std::reverse_copy(row + 1, row + 5, row - 4);
@@ -955,9 +953,8 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels,
                 size_t y_offsets[tiley + 8];
                 for (int y = 0; y < tiley + 8; ++y)
                     y_offsets[y] = stridey * mirror(start_y + y - 4, ny);
-                dwt_y(input, y_offsets, y_output, row_stride, nx);
-                dwt_x<T, true>(y_output, row_stride, nx, min(tiley, ny - start_y),
-                               data, low, stridey, start_y, ny);
+                dwt_xy<T, true>(input, data, y_output, y_offsets, row_stride, nx,
+                                min(tiley, ny - start_y), low, stridey, start_y, ny);
             }
             input = low;
         }
@@ -1013,10 +1010,9 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
                         for (int y = 0; y < tiley + 8; ++y)
                             y_offsets[y] = stridey * mirror(start_y + y - 4, ny);
                         const size_t plane_offset = z * stridez;
-                        dwt_y(input + plane_offset, y_offsets, y_output, row_stride, nx);
-                        dwt_x<T, true>(y_output, row_stride, nx, min(tiley, ny - start_y),
-                                       data + plane_offset, low ? low + plane_offset : nullptr,
-                                       stridey, start_y, ny);
+                        dwt_xy<T, true>(input + plane_offset, data + plane_offset, y_output, y_offsets,
+                                        row_stride, nx, min(tiley, ny - start_y),
+                                        low ? low + plane_offset : nullptr, stridey, start_y, ny);
                     }
                 }
                 input = low;
@@ -1047,8 +1043,8 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, 
                 for (int window_z = new_window ? 0 : z_window - tilez; window_z < z_window; ++window_z) {
                     const int input_z = mirror(start_z + window_z - 4, nz);
                     T* xy_plane = buf + ((start_z + window_z) % z_window) * plane_stride;
-                    dwt_y(input + stridez * input_z, y_offsets, y_output, row_stride, nx);
-                    dwt_x<T, false>(y_output, row_stride, nx, rows, xy_plane);
+                    dwt_xy<T, false>(input + stridez * input_z, xy_plane, y_output, y_offsets,
+                                     row_stride, nx, rows);
                 }
 
                 dwt_z_window(buf, data, low, plane_stride, stridey, stridez, nx, ny, nz, start_y, start_z);

@@ -34,28 +34,28 @@ __device__ __forceinline__ void synthesize_x(float& even, float& odd) {
 static __global__ void inverse_zpairs(const float* input, dim3 n, float* stage) {
     const unsigned x = 2u * (blockIdx.x * blockDim.x + threadIdx.x);
     if (x >= n.x) return;
-    const unsigned index = (blockIdx.y * n.x + x) / 2;
-    const unsigned stride = n.x * n.y / 2;
-    const auto* in = reinterpret_cast<const float2*>(input) + index;
-    auto* out = reinterpret_cast<float2*>(stage) + index;
-    const int z0 = int(blockIdx.z) * 16 - 4;
+    const unsigned pair_index = (blockIdx.y * n.x + x) / 2;
+    const unsigned pair_plane_stride = n.x * n.y / 2;
+    const auto* in = reinterpret_cast<const float2*>(input) + pair_index;
+    auto* out = reinterpret_cast<float2*>(stage) + pair_index;
+    const int halo_z = int(blockIdx.z) * 16 - 4;
     float even[12], odd[12], next_even[12], next_odd[12];
 #pragma unroll
     for (int j = 0; j < 12; ++j) {
-        const float2 a = in[synthesis_index(z0 + 2 * j, n.z) * stride];
-        const float2 b = in[synthesis_index(z0 + 2 * j + 1, n.z) * stride];
-        even[j] = a.x;
-        next_even[j] = a.y;
-        odd[j] = b.x;
-        next_odd[j] = b.y;
+        const float2 even_pair = in[synthesis_index(halo_z + 2 * j, n.z) * pair_plane_stride];
+        const float2 odd_pair = in[synthesis_index(halo_z + 2 * j + 1, n.z) * pair_plane_stride];
+        even[j] = even_pair.x;
+        next_even[j] = even_pair.y;
+        odd[j] = odd_pair.x;
+        next_odd[j] = odd_pair.y;
     }
     warp97::lift_inverse(even, odd);
     warp97::lift_inverse(next_even, next_odd);
 #pragma unroll
     for (int j = 2; j < 10; ++j) {
-        const unsigned z = unsigned(z0 + 2 * j);
-        if (z < n.z) out[z * stride] = make_float2(even[j], next_even[j]);
-        if (z + 1 < n.z) out[(z + 1) * stride] = make_float2(odd[j], next_odd[j]);
+        const unsigned z = unsigned(halo_z + 2 * j);
+        if (z < n.z) out[z * pair_plane_stride] = make_float2(even[j], next_even[j]);
+        if (z + 1 < n.z) out[(z + 1) * pair_plane_stride] = make_float2(odd[j], next_odd[j]);
     }
 }
 
@@ -66,18 +66,18 @@ template <class Emit> __global__ void inverse_xy_pairs(const float* input, dim3 
     const unsigned z = blockIdx.z * 4 + threadIdx.x / 64;
     if (z >= n.z) return;
     const int x = int(blockIdx.x) * 120 - 4 + 2 * int(lane);
-    const int y0 = int(blockIdx.y) * 8 - 4;
-    const unsigned lo = synthesis_index(x, n.x), hi = synthesis_index(x + 1, n.x);
-    const unsigned plane = z * n.y * n.x;
+    const int halo_y = int(blockIdx.y) * 8 - 4;
+    const unsigned low_x = synthesis_index(x, n.x), high_x = synthesis_index(x + 1, n.x);
+    const unsigned plane_offset = z * n.y * n.x;
     float even[8], odd[8], next_even[8], next_odd[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float* a = input + plane + synthesis_index(y0 + 2 * j, n.y) * n.x;
-        const float* b = input + plane + synthesis_index(y0 + 2 * j + 1, n.y) * n.x;
-        even[j] = a[lo];
-        next_even[j] = a[hi];
-        odd[j] = b[lo];
-        next_odd[j] = b[hi];
+        const float* even_row = input + plane_offset + synthesis_index(halo_y + 2 * j, n.y) * n.x;
+        const float* odd_row = input + plane_offset + synthesis_index(halo_y + 2 * j + 1, n.y) * n.x;
+        even[j] = even_row[low_x];
+        next_even[j] = even_row[high_x];
+        odd[j] = odd_row[low_x];
+        next_odd[j] = odd_row[high_x];
         synthesize_x(even[j], next_even[j]);
         synthesize_x(odd[j], next_odd[j]);
     }
@@ -85,9 +85,9 @@ template <class Emit> __global__ void inverse_xy_pairs(const float* input, dim3 
     warp97::lift_inverse(next_even, next_odd);
 #pragma unroll
     for (int j = 2; j < 6; ++j) {
-        const unsigned y = unsigned(y0 + 2 * j);
+        const unsigned y = unsigned(halo_y + 2 * j);
         if (lane >= 2 && lane < 62 && unsigned(x) < n.x && y < n.y) {
-            const unsigned at = plane + y * n.x + unsigned(x);
+            const unsigned at = plane_offset + y * n.x + unsigned(x);
             emit.pair(even[j], next_even[j], at);
             if (y + 1 < n.y) emit.pair(odd[j], next_odd[j], at + n.x);
         }
@@ -125,7 +125,7 @@ inline bool use_pipeline(dim3 n, int levels) {
 // detail and feed the low sample to the next level without storing it.
 template <int Level, class T>
 __device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], T sample, int t, int n, int levels,
-                                               T* dst, size_t pitch) {
+                                               T* dst, size_t plane_stride) {
     auto& [even, odd, a, b, g] = state[Level];
     using warp97::madd;
     if (t & 1) {
@@ -150,29 +150,30 @@ __device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], 
         b = bn;
         g = gn;
         if (i < 0) return;
-        if (i < n / 2) dst[(i + lo) * pitch] = gn * (-CDF97::inv_scale<T>);
+        if (i < n / 2) dst[(i + lo) * plane_stride] = gn * (-CDF97::inv_scale<T>);
         if (levels == 1) {
-            dst[i * pitch] = low;
+            dst[i * plane_stride] = low;
             return;
         }
     }
     // Continue the clock past the last real sample to drain coarser levels.
     if constexpr (Level + 1 < CDF97_MAX_LEVELS) {
-        if (levels > 1) forward_z_step<Level + 1>(state, low, i, lo, levels - 1, dst, pitch);
+        if (levels > 1) forward_z_step<Level + 1>(state, low, i, lo, levels - 1, dst, plane_stride);
     }
 }
 
 template <class T> __global__ void forward(const T* src, dim3 shape, int levels, T* dst) {
-    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t pitch = size_t(shape.x) * shape.y;
-    if (col >= pitch) return;
+    const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t plane_stride = size_t(shape.x) * shape.y;
+    if (column >= plane_stride) return;
     T state[CDF97_MAX_LEVELS][5]{};
     const int n = shape.z;
     // Compose t -> 2t+4 starting from the last low index at the coarsest level.
     const int end = (((n - 1) >> levels) << levels) + 4 * ((1 << levels) - 1);
 #pragma unroll 1
     for (int t = 0; t <= end; ++t)
-        forward_z_step<0>(state, t < n ? src[t * pitch + col] : T(0), t, n, levels, dst + col, pitch);
+        forward_z_step<0>(state, t < n ? src[t * plane_stride + column] : T(0), t, n, levels,
+                          dst + column, plane_stride);
 }
 
 // Pull only two levels at a time to bound live register state. Each call
@@ -242,17 +243,17 @@ __device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 5 + 4], const Load
 }
 
 template <class T, class Emit> __global__ void inverse_pair(const T* bands, const T* low, dim3 shape, Emit emit) {
-    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t pitch = size_t(shape.x) * shape.y;
-    if (col >= pitch) return;
+    const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t plane_stride = size_t(shape.x) * shape.y;
+    if (column >= plane_stride) return;
     // Read the coarsest low band from low and both detail bands from bands.
     const int low_end = (shape.z + 3) / 4;
-    const auto load = [bands = bands + col, low = low + col, low_end, pitch](int z) {
-        return (z < low_end ? low : bands)[z * pitch];
+    const auto load = [bands = bands + column, low = low + column, low_end, plane_stride](int z) {
+        return (z < low_end ? low : bands)[z * plane_stride];
     };
     T state[2][4 + 5 + 4]{};
 #pragma unroll 1
-    for (int i = 0; i < int(shape.z); ++i) emit(inverse_z_step<0>(state, load, shape.z, i), i * pitch + col);
+    for (int i = 0; i < int(shape.z); ++i) emit(inverse_z_step<0>(state, load, shape.z, i), i * plane_stride + column);
 }
 
 } // namespace WALTZ::allhalo::plane_z
@@ -263,23 +264,24 @@ namespace WALTZ::allhalo {
 // count exceeds the grid.y limit, keeping the usual 3D warp mapping intact.
 template <bool Inverse, class T, class Emit>
 inline void dwt_xy(Read<T> source, dim3 n, Emit emit, hipStream_t stream) {
-    const unsigned columns = (n.x + 55) / 56, rows = (n.y + 7) / 8;
+    const unsigned tiles_x = (n.x + 55) / 56, tiles_y = (n.y + 7) / 8;
 #if WALTZ_DCU_TUNED
     if (n.z == 1) {
-        const unsigned pairs = (columns + 1) / 2;
-        if (rows > 65535)
-            xy<T, Inverse, Emit, true><<<pairs * rows, 64, 0, stream>>>(source, n, emit);
+        const unsigned tile_pairs = (tiles_x + 1) / 2;
+        if (tiles_y > 65535)
+            xy<T, Inverse, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(source, n, emit);
         else
-            xy<T, Inverse><<<dim3(pairs, rows), 64, 0, stream>>>(source, n, emit);
+            xy<T, Inverse><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(source, n, emit);
         return;
     }
 #endif
-    if (n.z == 1 && rows > 65535) {
-        xy<T, Inverse, Emit, true><<<columns * rows, 32, 0, stream>>>(source, n, emit);
+    if (n.z == 1 && tiles_y > 65535) {
+        xy<T, Inverse, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(source, n, emit);
         return;
     }
-    const unsigned warps = n.z == 1 ? 1 : 4;
-    xy<T, Inverse><<<dim3(columns, rows, (n.z + warps - 1) / warps), 32 * warps, 0, stream>>>(source, n, emit);
+    const unsigned warps_per_block = n.z == 1 ? 1 : 4;
+    xy<T, Inverse><<<dim3(tiles_x, tiles_y, (n.z + warps_per_block - 1) / warps_per_block),
+                      32 * warps_per_block, 0, stream>>>(source, n, emit);
 }
 
 // The split Z and XY passes exchange their intermediate values through
@@ -298,60 +300,60 @@ template <bool Rev> __device__ __forceinline__ int idx(int p, int n) {
 
 template <class T, bool Rev, class Emit>
 __global__ void depth(const T* __restrict__ input, dim3 n, Emit dst, int steps) {
-    constexpr int Z = (std::is_same_v<T, float> ? 8 : 4) * (Rev ? 2 : 1);
-    constexpr int P = Z / 2 + 4;
-    constexpr int Width = 1;
+    constexpr int tilez = (std::is_same_v<T, float> ? 8 : 4) * (Rev ? 2 : 1);
+    constexpr int z_pairs = tilez / 2 + 4;
+    constexpr int columns_per_thread = 1;
     U i = blockIdx.x * blockDim.x + threadIdx.x;
-    U plane = n.x * n.y;
-    if (i * Width >= plane) return;
-    U x = (i * Width) % n.x, y = (i * Width) / n.x;
-    T keepE[Width][4], keepO[Width][4];
+    U plane_stride = n.x * n.y;
+    if (i * columns_per_thread >= plane_stride) return;
+    U x = (i * columns_per_thread) % n.x, y = (i * columns_per_thread) / n.x;
+    T prev_even[columns_per_thread][4], prev_odd[columns_per_thread][4];
 #pragma unroll 1
-    for (int slice = 0; slice < steps; slice++) {
-        const int z0 = (int(blockIdx.y) * steps + slice) * Z - 4;
-        if (z0 + 4 >= int(n.z)) break;
-        T e[Width][P], o[Width][P];
+    for (int step = 0; step < steps; step++) {
+        const int halo_z = (int(blockIdx.y) * steps + step) * tilez - 4;
+        if (halo_z + 4 >= int(n.z)) break;
+        T even_z[columns_per_thread][z_pairs], odd_z[columns_per_thread][z_pairs];
 #pragma unroll
-        for (int j = 0; j < P; j++) {
-            if (j < 4 && slice) {
+        for (int j = 0; j < z_pairs; j++) {
+            if (j < 4 && step) {
 #pragma unroll
-                for (int b = 0; b < Width; b++) {
-                    e[b][j] = keepE[b][j];
-                    o[b][j] = keepO[b][j];
+                for (int column = 0; column < columns_per_thread; column++) {
+                    even_z[column][j] = prev_even[column][j];
+                    odd_z[column][j] = prev_odd[column][j];
                 }
             } else {
-                const U a = idx<Rev>(z0 + 2 * j, n.z) * plane + i * Width;
-                const U b = idx<Rev>(z0 + 2 * j + 1, n.z) * plane + i * Width;
-                e[0][j] = input[a];
-                o[0][j] = input[b];
+                const U even_offset = idx<Rev>(halo_z + 2 * j, n.z) * plane_stride + i * columns_per_thread;
+                const U odd_offset = idx<Rev>(halo_z + 2 * j + 1, n.z) * plane_stride + i * columns_per_thread;
+                even_z[0][j] = input[even_offset];
+                odd_z[0][j] = input[odd_offset];
             }
         }
 #pragma unroll
-        for (int b = 0; b < Width; b++) {
+        for (int column = 0; column < columns_per_thread; column++) {
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                keepE[b][j] = e[b][P - 4 + j];
-                keepO[b][j] = o[b][P - 4 + j];
+                prev_even[column][j] = even_z[column][z_pairs - 4 + j];
+                prev_odd[column][j] = odd_z[column][z_pairs - 4 + j];
             }
             if constexpr (Rev)
-                warp97::lift_inverse(e[b], o[b]);
+                warp97::lift_inverse(even_z[column], odd_z[column]);
             else
-                warp97::analysis_z(e[b], o[b]);
+                warp97::analysis_z(even_z[column], odd_z[column]);
         }
 #pragma unroll
-        for (int j = 2; j < P - 2; j++) {
-            const U z = z0 + 2 * j;
+        for (int j = 2; j < z_pairs - 2; j++) {
+            const U z = halo_z + 2 * j;
             {
 #pragma unroll
-                for (int b = 0; b < Width; b++) {
-                    const U at = i * Width + b;
+                for (int column = 0; column < columns_per_thread; column++) {
+                    const U at = i * columns_per_thread + column;
                     if constexpr (Rev) {
-                        if (z < n.z) dst(e[b][j], z * plane + at);
-                        if (z + 1 < n.z) dst(o[b][j], (z + 1) * plane + at);
+                        if (z < n.z) dst(even_z[column][j], z * plane_stride + at);
+                        if (z + 1 < n.z) dst(odd_z[column][j], (z + 1) * plane_stride + at);
                     } else {
-                        const U a = z / 2, h = a + (n.z + 1) / 2;
-                        if (z < n.z) dst(e[b][j], a * plane + at, x + b, y, a);
-                        if (z + 1 < n.z) dst(o[b][j], h * plane + at, x + b, y, h);
+                        const U low_z = z / 2, high_z = low_z + (n.z + 1) / 2;
+                        if (z < n.z) dst(even_z[column][j], low_z * plane_stride + at, x + column, y, low_z);
+                        if (z + 1 < n.z) dst(odd_z[column][j], high_z * plane_stride + at, x + column, y, high_z);
                     }
                 }
             }
@@ -409,75 +411,75 @@ template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horiz
 }
 
 template <class T, bool Rev, class Emit> __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
-    constexpr int W = 64, M = 1;
-    constexpr int Core = 2 * M * W - 8;
-    U lane = threadIdx.x % W;
-    int x = int(blockIdx.x) * Core + int(lane) * 2 * M - 4;
-    int y0 = int(blockIdx.y) * 8 - 4;
-    U z = blockIdx.z * (blockDim.x / W) + threadIdx.x / W;
+    constexpr int wave_width = 64, pairs_per_lane = 1;
+    constexpr int tilex = 2 * pairs_per_lane * wave_width - 8;
+    U lane = threadIdx.x % wave_width;
+    int x = int(blockIdx.x) * tilex + int(lane) * 2 * pairs_per_lane - 4;
+    int halo_y = int(blockIdx.y) * 8 - 4;
+    U z = blockIdx.z * (blockDim.x / wave_width) + threadIdx.x / wave_width;
     if (z >= n.z) return;
-    U base = z * n.x * n.y;
-    T e[2 * M][8], o[2 * M][8];
-    U columns[2 * M];
+    U plane_offset = z * n.x * n.y;
+    T even_y[2 * pairs_per_lane][8], odd_y[2 * pairs_per_lane][8];
+    U x_indices[2 * pairs_per_lane];
 #pragma unroll
-    for (int k = 0; k < 2 * M; k++) columns[k] = idx<Rev>(x + k, n.x);
+    for (int k = 0; k < 2 * pairs_per_lane; k++) x_indices[k] = idx<Rev>(x + k, n.x);
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        T ev[2 * M], od[2 * M];
-        const T* lo = in + base + idx<Rev>(y0 + 2 * j, n.y) * n.x;
-        const T* hi = in + base + idx<Rev>(y0 + 2 * j + 1, n.y) * n.x;
+        T ev[2 * pairs_per_lane], od[2 * pairs_per_lane];
+        const T* even_row = in + plane_offset + idx<Rev>(halo_y + 2 * j, n.y) * n.x;
+        const T* odd_row = in + plane_offset + idx<Rev>(halo_y + 2 * j + 1, n.y) * n.x;
 #pragma unroll
-        for (int k = 0; k < 2 * M; k++) {
-            ev[k] = j == 0 && Rev ? T(0) : lo[columns[k]];
-            od[k] = hi[columns[k]];
+        for (int k = 0; k < 2 * pairs_per_lane; k++) {
+            ev[k] = j == 0 && Rev ? T(0) : even_row[x_indices[k]];
+            od[k] = odd_row[x_indices[k]];
         }
         if constexpr (Rev) {
-            if (j) horizontal<W, true, M>(ev);
-            horizontal<W, true, M>(od);
+            if (j) horizontal<wave_width, true, pairs_per_lane>(ev);
+            horizontal<wave_width, true, pairs_per_lane>(od);
         }
 #pragma unroll
-        for (int k = 0; k < 2 * M; k++) {
-            e[k][j] = ev[k];
-            o[k][j] = od[k];
+        for (int k = 0; k < 2 * pairs_per_lane; k++) {
+            even_y[k][j] = ev[k];
+            odd_y[k][j] = od[k];
         }
     }
 #pragma unroll
-    for (int k = 0; k < 2 * M; k++) {
+    for (int k = 0; k < 2 * pairs_per_lane; k++) {
         if constexpr (Rev)
-            warp97::lift_inverse(e[k], o[k]);
+            warp97::lift_inverse(even_y[k], odd_y[k]);
         else
-            lift_forward(e[k], o[k]);
+            lift_forward(even_y[k], odd_y[k]);
     }
 #pragma unroll
     for (int j = 2; j < 6; j++) {
-        U y = y0 + 2 * j;
+        U y = halo_y + 2 * j;
         if constexpr (Rev) {
-            if (lane >= 2 / M && lane < W - 2 / M && y < n.y) {
+            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < n.y) {
 #pragma unroll
-                for (int k = 0; k < 2 * M; k++)
+                for (int k = 0; k < 2 * pairs_per_lane; k++)
                     if (U(x + k) < n.x) {
-                        U off = base + y * n.x + x + k;
-                        emit(e[k][j], off);
-                        if (y + 1 < n.y) emit(o[k][j], off + n.x);
+                        U output_offset = plane_offset + y * n.x + x + k;
+                        emit(even_y[k][j], output_offset);
+                        if (y + 1 < n.y) emit(odd_y[k][j], output_offset + n.x);
                     }
             }
         } else {
-            T ev[2 * M], od[2 * M];
+            T ev[2 * pairs_per_lane], od[2 * pairs_per_lane];
 #pragma unroll
-            for (int k = 0; k < 2 * M; k++) {
-                ev[k] = e[k][j] * CDF97::scale<T>;
-                od[k] = o[k][j] * (-CDF97::inv_scale<T>);
+            for (int k = 0; k < 2 * pairs_per_lane; k++) {
+                ev[k] = even_y[k][j] * CDF97::scale<T>;
+                od[k] = odd_y[k][j] * (-CDF97::inv_scale<T>);
             }
-            horizontal<W, false, M>(ev);
-            horizontal<W, false, M>(od);
-            if (lane >= 2 / M && lane < W - 2 / M && y < n.y) {
-                U a = base + (y / 2) * n.x, b = a + ((n.y + 1) / 2) * n.x;
+            horizontal<wave_width, false, pairs_per_lane>(ev);
+            horizontal<wave_width, false, pairs_per_lane>(od);
+            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < n.y) {
+                U low_y_offset = plane_offset + (y / 2) * n.x, high_y_offset = low_y_offset + ((n.y + 1) / 2) * n.x;
 #pragma unroll
-                for (int k = 0; k < 2 * M; k++)
+                for (int k = 0; k < 2 * pairs_per_lane; k++)
                     if (U(x + k) < n.x) {
-                        U col = (x + k) / 2 + (k & 1 ? (n.x + 1) / 2 : 0);
-                        emit(ev[k], a + col);
-                        if (y + 1 < n.y) emit(od[k], b + col);
+                        U band_x = (x + k) / 2 + (k & 1 ? (n.x + 1) / 2 : 0);
+                        emit(ev[k], low_y_offset + band_x);
+                        if (y + 1 < n.y) emit(od[k], high_y_offset + band_x);
                     }
             }
         }
@@ -490,17 +492,17 @@ template <class T> inline bool valid(dim3 n, const T* src, T* tmp) {
 }
 
 template <class T, bool Rev, class Emit>
-inline void split(const T* src, T* tmp, dim3 n, Emit out, Stream st, int steps) {
-    constexpr int Z = (std::is_same_v<T, float> ? 8 : 4) * (Rev ? 2 : 1);
+inline void split(const T* src, T* scratch, dim3 n, Emit out, Stream stream, int steps) {
+    constexpr int tilez = (std::is_same_v<T, float> ? 8 : 4) * (Rev ? 2 : 1);
     constexpr int threads = 128;
-    dim3 zg((n.x * n.y + threads - 1) / threads, (n.z + steps * Z - 1) / (steps * Z));
-    dim3 grid((n.x + 119) / 120, (n.y + 7) / 8, (n.z + 3) / 4);
+    dim3 z_grid((n.x * n.y + threads - 1) / threads, (n.z + steps * tilez - 1) / (steps * tilez));
+    dim3 xy_grid((n.x + 119) / 120, (n.y + 7) / 8, (n.z + 3) / 4);
     if constexpr (Rev) {
-        depth<T, true><<<zg, threads, 0, st>>>(src, n, Store<T>{tmp}, steps);
-        strip<T, true><<<grid, 256, 0, st>>>(tmp, n, out);
+        depth<T, true><<<z_grid, threads, 0, stream>>>(src, n, Store<T>{scratch}, steps);
+        strip<T, true><<<xy_grid, 256, 0, stream>>>(scratch, n, out);
     } else {
-        strip<T, false><<<grid, 256, 0, st>>>(src, n, Store<T>{tmp});
-        depth<T, false><<<zg, threads, 0, st>>>(tmp, n, out, steps);
+        strip<T, false><<<xy_grid, 256, 0, stream>>>(src, n, Store<T>{scratch});
+        depth<T, false><<<z_grid, threads, 0, stream>>>(scratch, n, out, steps);
     }
 }
 } // namespace split_wave

@@ -28,7 +28,7 @@ inline uint8_t wavelet_levels(uint32_t length) {
     return levels;
 }
 
-// Depth of a 16 x 16 Morton brick in the coefficient array.
+// Depth of a 16 x 16 Morton block in the coefficient array.
 inline uint32_t morton_depth(const WaltzConfig& c, bool dyadic, uint8_t levels_z) {
     if (dyadic) {
         const uint32_t depth = ((c.dimz - 1) >> levels_z) + 1;
@@ -36,13 +36,13 @@ inline uint32_t morton_depth(const WaltzConfig& c, bool dyadic, uint8_t levels_z
     }
     if (c.dimz < 4) return c.dimz;
 
-    // Plane uses four slices when at least 1/32 of XY bricks are clipped.
+    // Plane uses four slices when at least 1/32 of XY blocks are clipped.
     const uint64_t blocks = ((uint64_t(c.dimx) + 15) / 16) * ((uint64_t(c.dimy) + 15) / 16);
     const uint64_t full = uint64_t(c.dimx / 16) * (c.dimy / 16);
     return (blocks - full) * 32 >= blocks ? 4u : 2u;
 }
 
-// A clipped brick has at most 16 x 16 x 16 entries. Low halves round up.
+// A clipped block has at most 16 x 16 x 16 entries. Low halves round up.
 // Count the octants preceding each child in X-fastest order.
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__

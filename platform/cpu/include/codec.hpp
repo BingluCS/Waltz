@@ -52,7 +52,7 @@ inline bool environment_ok() noexcept {
 template<class T>
 bool quantize(T* data, uint32_t n, T q, T inv_q, int32_t* codes) noexcept;
 
-// Decode one brick. A false return leaves the output untouched for the scalar fallback.
+// Decode one Morton block. A false return leaves the output untouched for the scalar fallback.
 // sign_base is a coefficient index. Row and plane strides count output elements.
 bool morton_decode(const uint16_t* rank, const uint16_t* mag, const uint32_t* sign,
                    size_t sign_base, float* output, size_t row_stride, size_t plane_stride,
@@ -71,32 +71,34 @@ template<class T> bool all_finite(const T* values, uint32_t n) noexcept;
 template<class T> double value_range(const T *input, size_t n);
 template<class T> bool all_equal(const T *input, size_t n, T value);
 
-// The allocation is in bytes, the distance between worker slices is in T elements.
+// Returns the total bytes. Each thread's scratch starts thread_stride elements after the previous one.
 template<class T>
-uint64_t transform_work_bytes(const WaltzConfig& c, bool dyadic, size_t& stride);
+uint64_t transform_work_bytes(const WaltzConfig& c, bool dyadic, size_t& thread_stride);
 template<class T>
-void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels, T* work, size_t stride);
+void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& c, int levels,
+           T* transform_scratch, size_t thread_stride);
 template<class T>
-void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lx, int lz, bool dyadic,
-           T* work, size_t stride);
+void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& c, int lxy, int lz, bool dyadic,
+           T* transform_scratch, size_t thread_stride);
 template<class T>
-uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& c, uint32_t bz, T q, T inv_q,
+uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& c, uint32_t block_depth, T q, T inv_q,
                          const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
-                         uint32_t* qval, uint32_t* counts, uint8_t* live);
+                         uint32_t* qval, uint32_t* counts, uint8_t* active_blocks);
 template<class T>
-void dequantize_morton(T* data, const WaltzConfig& c, uint32_t bz, T q, const uint16_t* rank,
-                       const uint16_t* mag, const uint32_t* signs, uint8_t* live);
+void dequantize_morton(T* data, const WaltzConfig& c, uint32_t block_depth, T q, const uint16_t* rank,
+                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks);
 
 // A null destination keeps synthesis in the workspace.
 template<class T>
-T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active, const WaltzConfig& c, int levels,
-          T* work, size_t stride, T* output = nullptr);
+T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const WaltzConfig& c, int levels,
+          T* transform_scratch, size_t thread_stride, T* output = nullptr);
 template<class T>
-T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active, int brick_depth,
-          const WaltzConfig& c, int lx, int lz, bool dyadic, T* work, size_t stride, T* output = nullptr);
+T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, int block_depth,
+          const WaltzConfig& c, int lxy, int lz, bool dyadic,
+          T* transform_scratch, size_t thread_stride, T* output = nullptr);
 template<class T>
 uint32_t collect_pwe(const T* input, const T* reconstructed, uint32_t n, double bound,
-                     uint32_t* pidx, T* errors, uint8_t* seen);
+                     uint32_t* pidx, T* errors, uint8_t* outlier_flags);
 
 // WZP uses one sign bit per nonzero magnitude. The input sign bitmap
 // contains ceil(n / 32) words, including a possible partial last word.

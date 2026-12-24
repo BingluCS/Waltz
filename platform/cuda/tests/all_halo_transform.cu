@@ -40,7 +40,7 @@ template<class T>void check(dim3 d,int ndims){
  for(size_t i=0;i<count;++i)input[i]=T(.5*std::sin(i*.071)+.3*std::cos(i*.013)+(i%37==0?2.0:0.0));
  cpu=input;T *a,*b,*work;ck(cudaMalloc(&a,bytes));ck(cudaMalloc(&b,bytes));ck(cudaMalloc(&work,bytes));
  ck(cudaMemcpy(a,input.data(),bytes,cudaMemcpyHostToDevice));
- const int lx=levels(std::min(d.x,d.y)),lz=levels(d.z);const bool dyadic=lx==lz;
+ const int lxy=levels(std::min(d.x,d.y)),lz=levels(d.z);const bool dyadic=lxy==lz;
  const auto step=[&](dim3 active,int axes){
   // Untimed reference fixture preserves every untouched high band explicitly.
   ck(cudaMemcpy(b,a,bytes,cudaMemcpyDeviceToDevice));
@@ -60,10 +60,10 @@ template<class T>void check(dim3 d,int ndims){
   ck(cudaGetLastError());ck(cudaDeviceSynchronize());std::swap(a,b);
  };
  dim3 active=d;
- if(dyadic)for(int l=0;l<lx;++l){step(active,3);active=shrink(active,3);}
+ if(dyadic)for(int l=0;l<lxy;++l){step(active,3);active=shrink(active,3);}
  else{
   for(int l=0;l<lz;++l){step(active,1);active=shrink(active,1);}
-  active=d;for(int l=0;l<lx;++l){step(active,2);active=shrink(active,2);}
+  active=d;for(int l=0;l<lxy;++l){step(active,2);active=shrink(active,2);}
  }
  ck(cudaMemcpy(gpu.data(),a,bytes,cudaMemcpyDeviceToHost));
  double max_coeff=0,scale=0;
@@ -71,13 +71,13 @@ template<class T>void check(dim3 d,int ndims){
  const double tol=std::is_same_v<T, float>?2e-5:2e-13;
  if(max_coeff>tol*(1+scale))throw std::runtime_error("independent lifting coefficient mismatch");
  ck(cudaMemset(b,0xff,bytes));ck(cudaMemset(work,0xff,bytes));
- if(ndims==2) idwt2d<CoefficientLayout::Contiguous>(a,work,b,d,lx,Store<T>{b},0);
- else idwt3d<CoefficientLayout::Contiguous>(a,work,b,d,lx,lz,dyadic,Store<T>{b},0);
+ if(ndims==2) idwt2d<CoefficientLayout::Contiguous>(a,work,b,d,lxy,Store<T>{b},0);
+ else idwt3d<CoefficientLayout::Contiguous>(a,work,b,d,lxy,lz,dyadic,Store<T>{b},0);
  ck(cudaDeviceSynchronize());
  ck(cudaMemcpy(back.data(),b,bytes,cudaMemcpyDeviceToHost));double worst=0;
  for(size_t i=0;i<count;++i){if(!std::isfinite(back[i]))throw std::runtime_error("nonfinite inverse");worst=std::max(worst,std::abs(double(back[i])-double(input[i])));}
  if(worst>(std::is_same_v<T, float>?3e-5:3e-13))throw std::runtime_error("unquantized roundtrip mismatch");
- std::cout<<"PASS bytes="<<sizeof(T)<<" ndims="<<ndims<<" shape="<<d.x<<","<<d.y<<","<<d.z<<" levels="<<lx<<","<<lz
+ std::cout<<"PASS bytes="<<sizeof(T)<<" ndims="<<ndims<<" shape="<<d.x<<","<<d.y<<","<<d.z<<" levels="<<lxy<<","<<lz
   <<" coeff_error="<<max_coeff<<" roundtrip_error="<<worst<<"\n";
  ck(cudaFree(a));ck(cudaFree(b));ck(cudaFree(work));
 }

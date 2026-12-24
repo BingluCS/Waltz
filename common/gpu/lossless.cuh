@@ -26,7 +26,7 @@ template <class T> __device__ __forceinline__ T* dyadic_coefficient(T* fine, T* 
 }
 
 // Slot 0 is regular. Bits 0, 1 and 2 select clipped X, Y and Z extents.
-// The table stride is always the size of a complete brick.
+// The table stride is always the size of a complete Morton block.
 // Forward maps a local position to a 16-bit rank. Inverse maps that rank
 // to a 32-bit offset in the full field.
 template <bool Inverse>
@@ -82,7 +82,7 @@ __device__ __forceinline__ uint32_t decode_sign_bytes(uint32_t meta) {
     return mag_code == 0 ? 0u : (sign_code == 0 ? SIGN_SLOT_BYTES : sign_code);
 }
 
-// In a 16x16x2 brick the recursive octants put the four interleaved XY bits in
+// In a 16x16x2 Morton block the recursive octants put the four interleaved XY bits in
 // rank bits [0,7] and the single Z bit in bit 8.
 __device__ __forceinline__ uint32_t rank_16x16x2(uint32_t natural) {
     // Interleave packed X/Y nibbles by swapping two-bit groups, then
@@ -95,7 +95,7 @@ __device__ __forceinline__ uint32_t rank_16x16x2(uint32_t natural) {
 }
 
 // Row-major local index -> recursive Morton rank for a complete 16x16xBz
-// brick, where Bz is a power of two no greater than 16.  Z participates only
+// Morton block, where Bz is a power of two no greater than 16.  Z participates only
 // in the coarsest log2(Bz) octree levels, matching the recursive ceil-half Z-order exactly.
 __device__ __forceinline__ uint32_t rank_16x16_power2_z(uint32_t natural, uint32_t block_z) {
     const uint32_t x = natural & 15U;
@@ -143,13 +143,13 @@ __device__ __forceinline__ ReorderWarp reorder_run(uint32_t zpos, uint32_t nx, u
     const uint32_t shape = uint32_t(bdx != BX) | (uint32_t(bdy != BY) << 1U) | (uint32_t(bdz != block_z) << 2U);
     uint32_t span = bdx * bdy * bdz - rank;
     if constexpr (Zero) {
-        // Only complete regular bricks inside a zero chunk can be cleared in row-major order.
+        // Only complete regular Morton blocks inside a zero chunk can be cleared in row-major order.
         if (shape == 0U && rank <= i && span <= elements - i) span |= 0x80000000U;
     }
     return {origin, shape * 256U * block_z + rank, span};
 }
 
-__device__ __forceinline__ size_t full_brick_origin(uint32_t bi, uint32_t nx, uint32_t ny, uint32_t block_z) {
+__device__ __forceinline__ size_t full_morton_block_origin(uint32_t bi, uint32_t nx, uint32_t ny, uint32_t block_z) {
     const uint32_t nbx = nx / 16U;
     const uint32_t nby = ny / 16U;
     const uint32_t bx = bi % nbx;
@@ -184,7 +184,7 @@ __device__ __forceinline__ size_t reordered_warp_index(ReorderWarp run, uint32_t
     if (lane >= valid) return 0;
     const uint32_t span = Zero ? run.span & 0x7fffffffU : run.span;
     if (valid > span) {
-        // A clipped brick ends inside this warp. Resolve each lane separately.
+        // A clipped Morton block ends inside this warp. Resolve each lane separately.
         const uint32_t pos = warp_pos + lane;
         run = reorder_run<Zero>(pos, nx, ny, nz, block_z, pos - chunk_base, elements);
         lane = 0;
@@ -197,7 +197,7 @@ __device__ __forceinline__ size_t reordered_warp_index(ReorderWarp run, uint32_t
     return run.origin + table[rank];
 }
 
-enum class LowRouting { Linear, PerElement, PerBrick };
+enum class LowRouting { Linear, PerElement, PerMortonBlock };
 
 template <class T> struct CoefficientTarget {
     T* fine;
@@ -206,7 +206,7 @@ template <class T> struct CoefficientTarget {
     LowRouting route;
 
     __device__ __forceinline__ size_t origin(uint32_t bi, uint32_t nx, uint32_t ny, uint32_t bz) const {
-        if (route != LowRouting::PerBrick) return full_brick_origin(bi, nx, ny, bz);
+        if (route != LowRouting::PerMortonBlock) return full_morton_block_origin(bi, nx, ny, bz);
         const uint32_t nbx = nx / 16U, nby = ny / 16U;
         const uint32_t yz = bi / nbx, bx = bi - yz * nbx, iz = yz / nby, by = yz - iz * nby;
         const size_t logical = bx * 16U + size_t(by * 16U) * nx + size_t(iz * bz) * nx * ny;

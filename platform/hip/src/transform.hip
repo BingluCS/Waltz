@@ -673,13 +673,13 @@ void idwt2d(T* coefficients, T* data, T* scratch, dim3 full, int levels, Final f
 }
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lx, int lz, bool dyadic, gpu::Stream stream) {
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lxy, int lz, bool dyadic, gpu::Stream stream) {
     // Plane finishes Z first. Dyadic applies Z inside each XYZ level.
     if (!dyadic && lz) {
         dwt_z(input, data, scratch, coefficients, full, lz, stream);
         input = data;
     }
-    if (!lx) {
+    if (!lxy) {
         identity<T, true><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
             Read<T>{input, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
         return;
@@ -687,12 +687,12 @@ void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int 
 
     if (dyadic) {
         dim3 active = full;
-        for (int level = 0; level < lx; ++level) {
+        for (int level = 0; level < lxy; ++level) {
             T* next = (level & 1) ? scratch : data;
             constexpr int Z = std::is_same_v<T, float> ? 8 : 4;
             const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
-            const Quant<T, Regular> emit{next, full, active, true, level + 1 == lx};
-            if (level == 0 && lx > 1) {
+            const Quant<T, Regular> emit{next, full, active, true, level + 1 == lxy};
+            if (level == 0 && lxy > 1) {
                 // Fine detail coefficients and the working low band occupy disjoint octants.
                 const Quant<T, Regular, true> fine{data, full, active, true, false};
                 // Scalar columns avoid strided paired operations in Z. Each lane
@@ -716,10 +716,10 @@ void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int 
     }
 
     dim3 active = full;
-    for (int level = 0; level < lx; ++level) {
+    for (int level = 0; level < lxy; ++level) {
         T* next = (level & 1) ? data : scratch;
         dwt_xy<false>(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-                      Quant<T, Regular>{next, full, active, false, level + 1 == lx}, stream);
+                      Quant<T, Regular>{next, full, active, false, level + 1 == lxy}, stream);
         input = next;
         active = shrink(active, 2);
     }
@@ -727,8 +727,8 @@ void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int 
 
 // The last level writes the output or checks it against the input for PWE.
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, bool dyadic, Final final, gpu::Stream stream) {
-    if (!lx && !lz) {
+void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lxy, int lz, bool dyadic, Final final, gpu::Stream stream) {
+    if (!lxy && !lz) {
         identity<T, false><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
             Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
         return;
@@ -736,7 +736,7 @@ void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, boo
 
     dim3 sizes[CDF97_MAX_LEVELS];
     dim3 active = full;
-    for (int level = 0; level < lx; ++level) {
+    for (int level = 0; level < lxy; ++level) {
         sizes[level] = active;
         active = shrink(active, dyadic ? 3 : 2);
     }
@@ -745,12 +745,12 @@ void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, boo
         // Quantization and fused WZP decode place the fine details and the
         // coarser coefficients in separate existing workspaces. The penultimate
         // level can now write its full result directly to the fine low octant.
-        T* fine = (Layout == CoefficientLayout::Compression && lx > 1) ? data : coefficients;
+        T* fine = (Layout == CoefficientLayout::Compression && lxy > 1) ? data : coefficients;
         const T* coarse = Layout == CoefficientLayout::Compression ? coefficients : data;
         if constexpr (Layout == CoefficientLayout::Contiguous) {
             // A standalone transform may receive a single conventional coefficient
             // array. Stage its coarse octant before any synthesis writes to it.
-            if (lx > 1) {
+            if (lxy > 1) {
                 const dim3 low = sizes[1];
                 const size_t row_bytes = size_t(full.x) * sizeof(T);
                 hipMemcpy3DParms copy{};
@@ -762,8 +762,8 @@ void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, boo
                 if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
             }
         }
-        for (int level = lx - 1; level >= 1; --level) {
-            const Read<T> read{coarse, previous, full, level + 1 < lx ? sizes[level + 1] : dim3(0, 0, 0)};
+        for (int level = lxy - 1; level >= 1; --level) {
+            const Read<T> read{coarse, previous, full, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
             T* dst = (level & 1) ? fine : scratch;
             idwt_xyz(read, sizes[level], Store<T>{dst}, stream);
             previous = dst;
@@ -772,8 +772,8 @@ void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, boo
         return;
     }
 
-    for (int level = lx - 1; level >= 0; --level) {
-        const Read<T> read{coefficients, previous, full, level + 1 < lx ? sizes[level + 1] : dim3(0, 0, 0)};
+    for (int level = lxy - 1; level >= 0; --level) {
+        const Read<T> read{coefficients, previous, full, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
         // When Z follows, keep its immutable full-volume input in data.
         T* dst = lz ? ((level & 1) ? scratch : data) : ((level & 1) ? data : scratch);
         const dim3 n = sizes[level];
@@ -784,7 +784,7 @@ void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, boo
         previous = dst;
     }
     if (lz)
-        idwt_z(lx ? data : coefficients, lx ? coefficients : data, scratch, full, lz, final, stream);
+        idwt_z(lxy ? data : coefficients, lxy ? coefficients : data, scratch, full, lz, final, stream);
 }
 
 template void dwt2d<float, true>(const float*, float*, float*, dim3, int, gpu::Stream);

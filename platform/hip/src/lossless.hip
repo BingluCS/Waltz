@@ -268,8 +268,8 @@ void encode_kernel(const byte* __restrict__ input,
     }
 }
 
-// A native XY plane has a single Z sample per brick. Whole 16x16
-// bricks can be written in row order. Partial bricks retain their exact rank.
+// A native XY plane has a single Z sample per Morton block. Whole 16x16
+// Morton blocks can be written in row order. Partial Morton blocks retain their exact rank.
 template<bool Zero,class T> __device__ __forceinline__ void store_plane_chunks(
     T* output,const uint32_t* offsets,unsigned nx,unsigned first,unsigned count,
     const uint16_t* mag,const uint16_t* signs,T q) {
@@ -364,15 +364,15 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                 constexpr uint32_t BN = 16U * 16U * 2U;
                 const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
                 const uint32_t first_bi = elem_base / BN;
-                const uint32_t bricks = elements / BN;
+                const uint32_t morton_block_count = elements / BN;
                 auto* const origins = reinterpret_cast<size_t*>(expanded);
-                if (threadIdx.x < bricks)
+                if (threadIdx.x < morton_block_count)
                     origins[threadIdx.x] = target.origin(
                         first_bi + threadIdx.x, direct_nx, direct_ny, 2U);
                 __syncthreads();
-                // The layout contract guarantees complete 16x16x2 bricks.
+                // The layout contract guarantees complete 16x16x2 Morton blocks.
                 // A zero chunk needs no Morton permutation; store 16 bytes
-                // per lane, with each brick origin evaluated only once.
+                // per lane, with each Morton block origin evaluated only once.
                 constexpr uint32_t width = sizeof(uint4) / sizeof(DirectT);
                 if ((reinterpret_cast<uintptr_t>(direct_coeff) & 15U) == 0U) {
                     for (uint32_t i = threadIdx.x * width; i < elements;
@@ -417,8 +417,8 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                     if ((ELEMS_PER_CHUNK % block_n) == 0U) {
                         auto* const origins = reinterpret_cast<size_t*>(expanded);
                         const uint32_t first_bi = elem_base / block_n;
-                        const uint32_t bricks = (elements + block_n - 1U) / block_n;
-                        if (threadIdx.x < bricks)
+                        const uint32_t morton_block_count = (elements + block_n - 1U) / block_n;
+                        if (threadIdx.x < morton_block_count)
                             origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
                                 direct_nx, direct_ny, direct_block_z);
                         __syncthreads();
@@ -513,7 +513,7 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
         } else {
             const uint32_t elem_base = base / sizeof(uint16_t);
             if (store_layout == 2) {
-                // A 16x16x2 brick has exactly one thread per natural element.
+                // A 16x16x2 Morton block has exactly one thread per natural element.
                 // Invert the access direction so stores are row-major for every
                 // aligned volume, independent of its global dimensions.
                 auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
@@ -533,28 +533,30 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                 uint32_t bx = first_bi % nbx;
                 const uint32_t byz = first_bi / nbx;
                 uint32_t by = byz % nby;
-                size_t brick_origin = static_cast<size_t>(bx * 16U) +
-                                      static_cast<size_t>(by * 16U) * direct_nx +
-                                      static_cast<size_t>(byz / nby * 2U) * nxy;
+                size_t morton_block_origin = static_cast<size_t>(bx * 16U) +
+                                             static_cast<size_t>(by * 16U) * direct_nx +
+                                             static_cast<size_t>(byz / nby * 2U) * nxy;
                 for (uint32_t i = threadIdx.x; i < elements;
                      i += blockDim.x, source_i += BN) {
                     const uint32_t source_word = negative_words[source_i >> 4U];
                     const bool negative = ((source_word >> (source_i & 15U)) & 1U) != 0U;
-                    const size_t destination = (route == LowRouting::PerBrick ? target.origin((elem_base+i)/BN,direct_nx,direct_ny,2U) : brick_origin) + natural_offset;
+                    const size_t destination = (route == LowRouting::PerMortonBlock
+                        ? target.origin((elem_base + i) / BN, direct_nx, direct_ny, 2U)
+                        : morton_block_origin) + natural_offset;
                     const DirectT value = static_cast<DirectT>(mag[source_i]) * direct_q;
                     target[destination] = negative ? -value : value;
                     if (++bx < nbx) {
-                        brick_origin += 16U;
+                        morton_block_origin += 16U;
                     } else {
                         bx = 0U;
                         if (++by < nby) {
-                            brick_origin += static_cast<size_t>(16U) * direct_nx -
-                                            static_cast<size_t>(nbx - 1U) * 16U;
+                            morton_block_origin += static_cast<size_t>(16U) * direct_nx -
+                                                   static_cast<size_t>(nbx - 1U) * 16U;
                         } else {
                             by = 0U;
-                            brick_origin += 2U * nxy -
-                                            static_cast<size_t>(nby - 1U) * 16U * direct_nx -
-                                            static_cast<size_t>(nbx - 1U) * 16U;
+                            morton_block_origin += 2U * nxy -
+                                                   static_cast<size_t>(nby - 1U) * 16U * direct_nx -
+                                                   static_cast<size_t>(nbx - 1U) * 16U;
                         }
                     }
                 }
@@ -563,7 +565,7 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                 // Re-index the shared-memory reads instead so each warp writes
                 // row-major XYZ coefficients.  This trades a few integer bit
                 // operations for fully coalesced output stores and removes the
-                // global rank->offset table read on complete deep bricks.
+                // global rank->offset table read on complete deep Morton blocks.
                 auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
                 const size_t nxy = static_cast<size_t>(direct_nx) * direct_ny;
                 const uint32_t first_bi = elem_base >> 12U;
@@ -590,13 +592,13 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                                          direct_nz % direct_block_z == 0U;
                 if (full_layout) {
                     // Adjacent lanes handle adjacent Morton ranks. Cache each
-                    // brick origin once, independently of the rank-offset table.
+                    // Morton block origin once, independently of the rank-offset table.
                     auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
                     const uint32_t block_n = 16U * 16U * direct_block_z;
                     auto* const origins = reinterpret_cast<size_t*>(expanded);
                     const uint32_t first_bi = elem_base / block_n;
-                    const uint32_t bricks = (elem_base + elements - 1U) / block_n - first_bi + 1U;
-                    if (threadIdx.x < bricks)
+                    const uint32_t morton_block_count = (elem_base + elements - 1U) / block_n - first_bi + 1U;
+                    if (threadIdx.x < morton_block_count)
                         origins[threadIdx.x] = target.origin(first_bi + threadIdx.x,
                             direct_nx, direct_ny, direct_block_z);
                     __syncthreads();
@@ -612,7 +614,7 @@ __global__ __launch_bounds__(TPB) void decode_kernel(
                     }
                 } else {
                     // Unpack signs locally, then redistribute stores so adjacent
-                    // lanes own adjacent ranks, for regular and short edge bricks.
+                    // lanes own adjacent ranks, for regular and short edge Morton blocks.
                     auto* const negative_words = reinterpret_cast<uint16_t*>(temp);
                     const uint32_t lane = threadIdx.x & 31U;
                     auto* const runs = reinterpret_cast<ReorderWarp*>(expanded);
@@ -665,7 +667,7 @@ void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t*
     gpu::check(hipGetLastError());
 }
 
-// Route the low octant per brick only when no brick straddles its boundary.
+// Route the low octant per Morton block only when its boundary aligns with the blocks.
 template<class T>
 void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
                 dim3 dims, uint32_t bz, T* coarse, gpu::Stream stream) {
@@ -681,7 +683,7 @@ void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offs
     }
     const bool whole = dims.x % 32 == 0 && dims.y % 32 == 0 && dims.z % (2 * bz) == 0;
     const LowRouting route = !coarse ? LowRouting::Linear
-                             : whole ? LowRouting::PerBrick : LowRouting::PerElement;
+                             : whole ? LowRouting::PerMortonBlock : LowRouting::PerElement;
     const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % bz == 0;
     const unsigned layout = full && bz == 2 ? 2 : (full && bz == 16 && std::is_same_v<T, float> ? 3 : 1);
     decode_kernel<false, T><<<chunks, TPB, 0, stream>>>(

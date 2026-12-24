@@ -66,7 +66,7 @@ template<class T> void sx(T* e,T* o) {
 // Independent per-axis oracle for both scalar and SIMD production builds.
 // Work on a snapshot of each axis so a reflected read never sees a prior write.
 template<class T, bool Inverse>
-void reference_transform(T* data, T* original, const WaltzConfig& full, int lx, int lz, bool dyadic) {
+void reference_transform(T* data, T* original, const WaltzConfig& full, int lxy, int lz, bool dyadic) {
     constexpr int depth = std::is_same_v<T, float> ? 16 : 8;
     auto axis = [&](int a, int xy, int z, int tile) {
         int dims[] = {int(full.dimx), int(full.dimy), int(full.dimz)};
@@ -107,8 +107,8 @@ void reference_transform(T* data, T* original, const WaltzConfig& full, int lx, 
     };
     if (!dyadic && !Inverse)
         for (int l = 0; l < lz; ++l) axis(2, 0, l, depth);
-    for (int i = 0; i < lx; ++i) {
-        const int l = Inverse ? lx - 1 - i : i, z = dyadic ? l : 0;
+    for (int i = 0; i < lxy; ++i) {
+        const int l = Inverse ? lxy - 1 - i : i, z = dyadic ? l : 0;
         if (dyadic && Inverse) axis(2, l, l, depth);
         axis(Inverse ? 0 : 1, l, z, Inverse ? 56 : 8);
         axis(Inverse ? 1 : 0, l, z, Inverse ? 8 : 56);
@@ -241,22 +241,22 @@ template<class T> void test_type() {
         if (!work) throw std::bad_alloc();
 
         // Exercise the production transform at every valid pyramid depth.
-        // Without quantization, all bricks must be treated as potentially live.
+        // Without quantization, all Morton blocks must be treated as active.
         const uint32_t depth = WALTZ::morton_depth(s, dyadic, z);
         std::vector<uint8_t> active(((s.dimx + 15) / 16) * ((s.dimy + 15) / 16) *
                                     ((s.dimz + depth - 1) / depth), 1);
         for (unsigned l = 0; l <= std::max(xy, z); ++l) {
-            const unsigned lx = std::min(xy, l), lz = std::min(z, l);
+            const unsigned lxy = std::min(xy, l), lz = std::min(z, l);
             auto reference = original;
-            reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, dyadic);
-            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lx, work, stride);
-            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, dyadic, work, stride);
-            equal(reference, actual, "production forward", s, lx, lz);
-            reference_transform<T, true>(reference.data(), scratch.data(), s, lx, lz, dyadic);
+            reference_transform<T, false>(reference.data(), scratch.data(), s, lxy, lz, dyadic);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lxy, work, stride);
+            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lxy, lz, dyadic, work, stride);
+            equal(reference, actual, "production forward", s, lxy, lz);
+            reference_transform<T, true>(reference.data(), scratch.data(), s, lxy, lz, dyadic);
             const T* inverse = s.ndims == 2
-                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lx, work, stride)
-                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lx, lz, dyadic, work, stride);
-            equal(reference, {inverse, inverse + s.num}, "production inverse", s, lx, lz);
+                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lxy, work, stride)
+                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lxy, lz, dyadic, work, stride);
+            equal(reference, {inverse, inverse + s.num}, "production inverse", s, lxy, lz);
         }
 
         std::free(work);
@@ -267,19 +267,19 @@ template<class T> void test_type() {
         // Compare Plane synthesis of arbitrary coefficients, including pure Z or XY.
         const unsigned schedules[][2] = {{0,0}, {0,3}, {2,0}, {1,2}, {3,1}, {5,5}, {xy,z}};
         for (const auto& schedule : schedules) {
-            const unsigned lx = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
+            const unsigned lxy = std::min(schedule[0], xy), lz = std::min(schedule[1], z);
             auto reference = original;
-            reference_transform<T, false>(reference.data(), scratch.data(), s, lx, lz, false);
-            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lx, work, stride);
-            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lx, lz, false, work, stride);
-            equal(reference, actual, "production plane forward", s, lx, lz);
+            reference_transform<T, false>(reference.data(), scratch.data(), s, lxy, lz, false);
+            if (s.ndims == 2) dwt2d(original.data(), actual.data(), bands.data(), s, lxy, work, stride);
+            else dwt3d(original.data(), actual.data(), scratch.data(), bands.data(), s, lxy, lz, false, work, stride);
+            equal(reference, actual, "production plane forward", s, lxy, lz);
             reference = original;
             std::copy(original.begin(), original.end(), actual.data());
-            reference_transform<T, true>(reference.data(), scratch.data(), s, lx, lz, false);
+            reference_transform<T, true>(reference.data(), scratch.data(), s, lxy, lz, false);
             const T* inverse = s.ndims == 2
-                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lx, work, stride)
-                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lx, lz, false, work, stride);
-            equal(reference, {inverse, inverse + s.num}, "production plane inverse", s, lx, lz);
+                ? idwt2d(actual.data(), scratch.data(), bands.data(), active.data(), s, lxy, work, stride)
+                : idwt3d(actual.data(), scratch.data(), bands.data(), active.data(), depth, s, lxy, lz, false, work, stride);
+            equal(reference, {inverse, inverse + s.num}, "production plane inverse", s, lxy, lz);
         }
 
         std::free(work);

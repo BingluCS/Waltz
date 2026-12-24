@@ -79,7 +79,7 @@ __device__ __forceinline__ bool quantization(
     const bool neg = rll < 0;
     const int32_t mag = (rll > INT32_MAX || rll < -INT32_MAX) ? INT32_MAX : int32_t(neg ? -rll : rll);
 
-    // Regular and clipped bricks differ only in how they address the Morton table.
+    // Regular and clipped blocks differ only in how they address the Morton table.
     constexpr uint32_t Bx = 16U, By = 16U;
     const uint32_t Bz = p->q_bz;
     size_t outpos;

@@ -70,7 +70,7 @@ the same sequence of operations.
 | [lossless.cpp](src/lossless.cpp) | WZP lossless coding and decoding of coefficient magnitudes and signs. |
 
 The quantizer produces integer codes and writes back the coefficients for
-the verification IDWT in the same loop. Vector builds pack each row of bricks
+the verification IDWT in the same loop. Vector builds pack each row of blocks
 in Morton order before processing the next row. PWE collection starts after
 the IDWT and preserves input order across threads.
 

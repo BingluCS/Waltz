@@ -159,11 +159,11 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (uintptr_t(d_comp_data) % 8 || hdr.wzp_bytes < groups * sizeof(uint32_t) ||
         hdr.wzp_bytes > lossless::wzp_maxsize(n))
         throw std::runtime_error("Invalid GPU archive alignment or magnitude size");
-    const uint8_t lx = wavelet_levels(std::min(config.dimx, config.dimy));
+    const uint8_t lxy = wavelet_levels(std::min(config.dimx, config.dimy));
     const uint8_t lz = wavelet_levels(config.dimz);
-    const bool dyadic = lx == lz;
+    const bool dyadic = lxy == lz;
     const uint32_t bz = morton_depth(config, dyadic, lz);
-    if (hdr.levels_xy != lx || hdr.levels_z != lz ||
+    if (hdr.levels_xy != lxy || hdr.levels_z != lz ||
         hdr.dyadic() != dyadic || hdr.reorder_bz != bz)
         throw std::runtime_error("Waltz: archive metadata does not match the shape");
     const uint8_t *d_wzp_data, *d_pwe_index, *d_pwe_error, *d_quant_index, *d_quant_value;
@@ -181,7 +181,7 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
 #if !WALTZ_HIP
     // Quantization exceptions can put a nonzero outside the WZP activity map.
     const unsigned bx = (dims.x + 15) / 16, by = (dims.y + 15) / 16;
-    if (!hdr.num_quant_outliers && hdr.wzp_bytes < (size_t(n) + 7) / 8 && lx >= 2 &&
+    if (!hdr.num_quant_outliers && hdr.wzp_bytes < (size_t(n) + 7) / 8 && lxy >= 2 &&
         dims.x >= 64 && dims.y >= 16 && (!dyadic || dims.z >= 64) && dims.y <= 8 * 65535 &&
         dims.z <= 65535 && dims.x <= 0x3fffffffu)
         mask_bytes = size_t(bx) * by * ((dims.z + bz - 1) / bz) * sizeof(unsigned);
@@ -211,7 +211,7 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     sparse::ScopedMap map({active, dims.x, dims.y, bx, by, bz});
 #endif
     // WZP fuses sign expansion, inverse Morton and dequantization.
-    T* low = dyadic && lx > 1 ? scratch : nullptr;
+    T* low = dyadic && lxy > 1 ? scratch : nullptr;
     if (Waltz_report_enabled) wzp_timer.start(stream);
     lossless::wzp_decode(d_wzp_data, n, data, offsets, T(hdr.q), dims, bz, low, stream);
     if (Waltz_report_enabled) wzp_timer.record_stop(stream);
@@ -230,10 +230,10 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (Waltz_report_enabled) idwt_timer.start(stream);
     if (config.ndims == 2)
         allhalo::idwt2d<allhalo::CoefficientLayout::Decode>(
-            data, scratch, d_decomp_data, dims, lx, allhalo::Store<T>{d_decomp_data}, stream);
+            data, scratch, d_decomp_data, dims, lxy, allhalo::Store<T>{d_decomp_data}, stream);
     else
         allhalo::idwt3d<allhalo::CoefficientLayout::Decode>(
-            data, scratch, d_decomp_data, dims, lx, lz, dyadic,
+            data, scratch, d_decomp_data, dims, lxy, lz, dyadic,
             allhalo::Store<T>{d_decomp_data}, stream);
     gpu::check(WALTZ_GPU(GetLastError)());
     if (Waltz_report_enabled) idwt_timer.record_stop(stream);

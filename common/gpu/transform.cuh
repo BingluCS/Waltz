@@ -22,13 +22,13 @@ template <class T, bool Regular>
 void dwt2d(const T* input, T* data, T* scratch, dim3 full, int levels, gpu::Stream stream);
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lx, int lz, bool dyadic, gpu::Stream stream);
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lxy, int lz, bool dyadic, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
 void idwt2d(T* coefficients, T* data, T* scratch, dim3 full, int levels, Final final, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lx, int lz, bool dyadic, Final final, gpu::Stream stream);
+void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lxy, int lz, bool dyadic, Final final, gpu::Stream stream);
 
 template <class T> struct Read {
     const T* base;
@@ -859,7 +859,7 @@ inline dim3 shrink(dim3 d, int axes) {
 } // namespace WALTZ::allhalo
 
 #if !WALTZ_HIP
-// CUDA lossless decoding marks active bricks for sparse synthesis.
+// CUDA lossless decoding marks active Morton blocks for sparse synthesis.
 namespace WALTZ::sparse {
 using U = unsigned;
 
@@ -867,9 +867,9 @@ struct Map {
     U* live;
     U nx, ny, bx, by, bz;
 
-    // For a clipped brick the linear origin includes the last slab/row
-    // extents. A 256-symbol subchunk can straddle multiple such bricks.
-    __device__ __forceinline__ U brick(U p, U nz) const {
+    // For a clipped Morton block the linear origin includes the last slab/row
+    // extents. A 256-symbol subchunk can straddle multiple such Morton blocks.
+    __device__ __forceinline__ U morton_block_index(U p, U nz) const {
         U plane = nx * ny, zb = (p / plane) / bz, dz = min(bz, nz - zb * bz);
         p -= zb * bz * plane;
         U yb = (p / (nx * dz)) / 16, dy = min(16u, ny - yb * 16);
@@ -883,7 +883,7 @@ struct Map {
             atomicOr(live + i, 1u);
             return;
         }
-        U a = brick(p, nz), b = brick(end, nz);
+        U a = morton_block_index(p, nz), b = morton_block_index(end, nz);
         for (U i = a; i <= b; i++) atomicOr(live + i, 1u);
     }
 };

@@ -137,7 +137,7 @@ template<class T> void roundtrip(dim3 dims, bool constant, double offset, bool p
 int main(int argc, char** argv) try {
     check(WALTZ_GPU(SetDevice)(0));WALTZ::Waltz_report_enabled=false;
     if (argc == 2 && std::string(argv[1]) == "--halo") {
-        // Short or odd axes, partial tiles and non-power-of-two Morton brick depths.
+        // Short or odd axes, partial tiles and non-power-of-two Morton block depths.
         for (dim3 d : {dim3(65,65,65), dim3(65,67,33), dim3(64,64,64), dim3(128,128,128),
                        dim3(192,192,192), dim3(48,48,48), dim3(32,32,3), dim3(32,32,12),
                        dim3(17,19,8193), dim3(9,9,9), dim3(7,7,7), dim3(2,2,32), dim3(32,32,2),

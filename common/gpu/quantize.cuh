@@ -29,7 +29,7 @@ static __constant__ DwtQuantParams<float> float_quant_params;
 
 template <typename T>
 WALTZ::gpu::Error set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquant,
-                                 const uint16_t* rank_table, dim3 dims, uint32_t q_bz,
+                                 const uint16_t* rank_table, const dim3& dims, uint32_t q_bz,
                                  double q, uint32_t* qout_idx, int32_t* qout_val,
                                  unsigned int* qout_cnt, uint32_t qout_cap,
                                  WALTZ::gpu::Stream stream) {
@@ -50,15 +50,15 @@ WALTZ::gpu::Error set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquan
 }
 
 template WALTZ::gpu::Error set_quant_params<float>(
-    uint16_t*, uint32_t*, float*, const uint16_t*, dim3, uint32_t, double,
+    uint16_t*, uint32_t*, float*, const uint16_t*, const dim3&, uint32_t, double,
     uint32_t*, int32_t*, unsigned*, uint32_t, WALTZ::gpu::Stream);
 template WALTZ::gpu::Error set_quant_params<double>(
-    uint16_t*, uint32_t*, double*, const uint16_t*, dim3, uint32_t, double,
+    uint16_t*, uint32_t*, double*, const uint16_t*, const dim3&, uint32_t, double,
     uint32_t*, int32_t*, unsigned*, uint32_t, WALTZ::gpu::Stream);
 
 template <bool RegularBlocks, typename T, bool ExplicitTarget = false>
 __device__ __forceinline__ bool quantization(
-    T value, size_t s, uint32_t x, uint32_t y, uint32_t z, dim3 data_dims, T* destination = nullptr) {
+    T value, size_t s, uint32_t x, uint32_t y, uint32_t z, const dim3& data_dims, T* destination = nullptr) {
     const DwtQuantParams<T>* p;
     if constexpr (std::is_same_v<T, float>)
         p = &float_quant_params;

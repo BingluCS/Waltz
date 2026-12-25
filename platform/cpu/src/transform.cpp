@@ -50,13 +50,11 @@ template <class T> inline simdvec<T> fmadd(T a, simdvec<T> x, simdvec<T> y) {
 }
 
 // Rows and subbands can start at unaligned addresses.
-template <class T> inline simdvec<T> load_simd(const T* p) {
-    simdvec<T> v;
+template <class T> inline void load_simd(const T* p, simdvec<T>& v) {
     std::memcpy(&v, p, sizeof(v));
-    return v;
 }
 
-template <class T> inline void store_simd(T* p, simdvec<T> v) {
+template <class T> inline void store_simd(T* p, const simdvec<T>& v) {
     std::memcpy(p, &v, sizeof(v));
 }
 
@@ -90,10 +88,10 @@ __attribute__((always_inline)) inline void lifting(int n, Load in, Save out,
         simdvec<T> even, alpha_state, beta_state, gamma_state;
         // State positions relative to the first output: even +2, alpha +1, beta 0, gamma -1.
         if (reuse_y) {
-            even = load_simd(y_state);
-            alpha_state = load_simd(y_state + simd_width);
-            beta_state = load_simd(y_state + 2 * simd_width);
-            gamma_state = load_simd(y_state + 3 * simd_width);
+            load_simd(y_state, even);
+            load_simd(y_state + simd_width, alpha_state);
+            load_simd(y_state + 2 * simd_width, beta_state);
+            load_simd(y_state + 3 * simd_width, gamma_state);
         } else {
             // Subscripts refer to input positions, including the left halo.
             even = in(0);
@@ -310,8 +308,8 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
                 if constexpr (!OnlyLow) next_high = gather_edge(high_band, indices + 3 * simd_width);
             } else {
                 const int offset = edges ? i - 2 : i;
-                next_low = load_simd(p + offset);
-                if constexpr (!OnlyLow) next_high = load_simd(high_band + offset);
+                load_simd(p + offset, next_low);
+                if constexpr (!OnlyLow) load_simd(high_band + offset, next_high);
             }
             next_low *= CDF97::inv_scale<T>;
             next_high *= -CDF97::scale<T>;
@@ -355,15 +353,16 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
     } else {
         // Prime the last four pairs with p[-4..3]. The first output starts at p[0].
         simdvec<T> even{}, odd{}, alpha_state{}, beta_state{}, gamma_state{};
-        simdvec<T> x{}, y = load_simd(p + 4 - simd_width);
-        if constexpr (simd_width < 8) x = load_simd(p - 4);
+        simdvec<T> x{}, y;
+        if constexpr (simd_width < 8) load_simd(p - 4, x);
+        load_simd(p + 4 - simd_width, y);
         lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state);
         p += 4;
 
         int i = 0;
         for (; i + simd_width <= high_count; i += simd_width) {
-            x = load_simd(p + 2 * i);
-            y = load_simd(p + 2 * i + simd_width);
+            load_simd(p + 2 * i, x);
+            load_simd(p + 2 * i + simd_width, y);
             const simdvec<T> low =
                 lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state) * CDF97::scale<T>;
             const simdvec<T> high = gamma_state * (-CDF97::inv_scale<T>);
@@ -371,8 +370,11 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
             store_simd(high_band + i, high);
         }
         if (i < low_count) {
-            x = load_simd(p + 2 * i);
-            y = 2 * i + simd_width < nx ? load_simd(p + 2 * i + simd_width) : simdvec<T>{};
+            load_simd(p + 2 * i, x);
+            if (2 * i + simd_width < nx)
+                load_simd(p + 2 * i + simd_width, y);
+            else
+                y = simdvec<T>{};
             const simdvec<T> next_delta = lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state);
             store_partial(q + i, next_delta * CDF97::scale<T>, low_count - i);
             if (i < high_count) store_partial(high_band + i, gamma_state * (-CDF97::inv_scale<T>), high_count - i);
@@ -403,14 +405,16 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
 // Transform one strip in a single plane. Dyadic keeps Y bands interleaved for Z lifting.
 template <class T, bool SplitY>
 inline void dwt_xy(const T* input_plane, T* output, T* y_output, const size_t* y_offsets,
-                   int buffery_stride, int nx, int ny, T* next_low = nullptr,
-                   size_t stridey = 0, int start_y = 0, int level_y = 0,
+                   const int& buffery_stride, const int& nx, const int& ny, T* next_low = nullptr,
+                   const size_t& stridey = 0, const int& start_y = 0, const int& level_y = 0,
                    T* y_state = nullptr, bool reuse_y = false) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     // Y reads only real columns. Mask the final load when the row is short.
     int x = 0;
     auto load_y = [&](int y) {
-        return load_simd(input_plane + y_offsets[y] + x);
+        simdvec<T> values;
+        load_simd(input_plane + y_offsets[y] + x, values);
+        return values;
     };
     auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
         store_simd(y_output + y * buffery_stride + x, low_y);
@@ -466,8 +470,8 @@ inline void dwt_xy(const T* input_plane, T* output, T* y_output, const size_t* y
 
 // Lift each X band across the completed XY planes in this Dyadic window.
 template <class T>
-inline void dwt_z_window(const T* xy_planes, T* data, T* low, size_t bufferz_stride, size_t stridey, size_t stridez,
-                         int nx, int ny, int nz, int start_y, int start_z) {
+inline void dwt_z_window(const T* xy_planes, T* data, T* low, const size_t& bufferz_stride, const size_t& stridey, const size_t& stridez,
+                         const int& nx, const int& ny, const int& nz, const int& start_y, const int& start_z) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     const T* planes[z_window];
     for (int z = 0; z < z_window; ++z)
@@ -483,7 +487,9 @@ inline void dwt_z_window(const T* xy_planes, T* data, T* low, size_t bufferz_str
             T* high_z = data + offset + ((nz + 1) / 2) * stridez;
             for (int x = 0; x < band_width; x += simd_width) {
                 auto load_z = [&](int z) {
-                    return load_simd(planes[z] + band_offset + x);
+                    simdvec<T> values;
+                    load_simd(planes[z] + band_offset + x, values);
+                    return values;
                 };
                 auto save_z = [&](int z, simdvec<T> low_value, simdvec<T> high_value) {
                     const int global_z = start_z + z;
@@ -522,14 +528,167 @@ inline bool has_active_block(const uint8_t* active_blocks, int block_depth, int 
 }
 
 // Dyadic fuses the inverse Z step before X and Y.
+// Keep the Y loop out of the fused Z/X kernel. The initial strip only seeds the next eight outputs.
+template <class T>
+__attribute__((noinline)) void lifting_y(const T* rows, T* state, T* output, const size_t& stridey, const size_t& stridez,
+                                         const int& nx, const int& padded_x, const int& level_y,
+                                         const int& start_y, const int& start_z, int first, int z) {
+    constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
+    auto advance = [&](auto prime, auto finish) {
+        for (int x = 0; x < nx; x += simd_width) {
+            simdvec<T> scaled_low[4], scaled_high[4], raw_high[4], delta[4], gamma[4], beta[4];
+            T* edge = state + size_t(z) * (4 * padded_x + simd_width) + x;
+#pragma GCC unroll 4
+            for (int i = 0; i < 4; i++) {
+                load_simd(rows + (2 * i + 1) * padded_x + x, raw_high[i]);
+                scaled_high[i] = raw_high[i] * (-CDF97::scale<T>);
+                if (i == 0 && !first) {
+                    scaled_low[i] = simdvec<T>{};
+                } else {
+                    load_simd(rows + 2 * i * padded_x + x, scaled_low[i]);
+                    scaled_low[i] *= CDF97::inv_scale<T>;
+                }
+            }
+            const simdvec<T> mid_delta =
+                fmadd(-CDF97::delta<T>, scaled_high[1] + scaled_high[2], scaled_low[2]);
+            if constexpr (!prime.value) {
+                simdvec<T> high_state, delta_state, gamma_state, beta_state;
+                load_simd(edge, high_state);
+                load_simd(edge + padded_x, delta_state);
+                load_simd(edge + 2 * padded_x, gamma_state);
+                load_simd(edge + 3 * padded_x, beta_state);
+#pragma GCC unroll 4
+                for (int i = 0; i < 4; i++) {
+                    const simdvec<T> high_sum = i == 3
+                        ? fmadd(-CDF97::scale<T>, raw_high[3], scaled_high[2])
+                        : (i ? scaled_high[i - 1] : high_state) + scaled_high[i];
+                    delta[i] = i == 2 ? mid_delta : fmadd(-CDF97::delta<T>, high_sum, scaled_low[i]);
+                    gamma[i] =
+                        fmadd(-CDF97::gamma<T>, (i ? delta[i - 1] : delta_state) + delta[i], i ? scaled_high[i - 1] : high_state);
+                    beta[i] =
+                        fmadd(-CDF97::beta<T>, (i ? gamma[i - 1] : gamma_state) + gamma[i], i ? delta[i - 1] : delta_state);
+                    const simdvec<T> even = i ? beta[i - 1] : beta_state;
+                    const simdvec<T> odd =
+                        fmadd(-CDF97::alpha<T>, even + beta[i], i ? gamma[i - 1] : gamma_state);
+                    const int y = start_y + first - tiley + 2 * i;
+                    const size_t offset = (start_z + z) * stridez + y * stridey + x;
+                    if (y < level_y) store_partial(output + offset, even, nx - x);
+                    if (y + 1 < level_y) store_partial(output + offset + stridey, odd, nx - x);
+                }
+            }
+            if constexpr (!finish.value) {
+                // Recreate both receiving endpoints. Reusing an already rounded
+                // scale product here can perturb b-1, b and b+1 at the seam.
+                const simdvec<T> left_delta =
+                    fmadd(-CDF97::delta<T>, fmadd(-CDF97::scale<T>, raw_high[0], scaled_high[1]),
+                          scaled_low[1]);
+                const simdvec<T> right_delta =
+                    fmadd(-CDF97::delta<T>, scaled_high[2] + scaled_high[3], scaled_low[3]);
+                const simdvec<T> left_gamma =
+                    fmadd(-CDF97::gamma<T>, left_delta + mid_delta, scaled_high[1]);
+                const simdvec<T> right_gamma =
+                    fmadd(-CDF97::gamma<T>, mid_delta + right_delta, scaled_high[2]);
+                const simdvec<T> next_beta =
+                    fmadd(-CDF97::beta<T>, left_gamma + right_gamma, mid_delta);
+                store_simd(edge, scaled_high[3]);
+                store_simd(edge + padded_x, right_delta);
+                store_simd(edge + 2 * padded_x, right_gamma);
+                store_simd(edge + 3 * padded_x, next_beta);
+            }
+        }
+    };
+    if (!first)
+        advance(std::true_type{}, std::false_type{});
+    else if (start_y + tiley >= level_y)
+        advance(std::false_type{}, std::true_type{});
+    else
+        advance(std::false_type{}, std::false_type{});
+}
+
+// Synthesize Z into separate X bands, including the X halo needed by lifting_x.
+template <class T, bool Sparse>
+inline void idwt_z_window(const T* input, const T* low, T* scratch, const size_t* y_offsets,
+                          const size_t* z_offsets, const int* edges, int nx, int start_z,
+                          int band_stride, int bufferz_stride, bool prime, unsigned active_band_mask) {
+    constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
+    const int low_count = (nx + 1) / 2;
+    const int buffery_stride = 2 * band_stride;
+    // The reference uses FMA at both ends of each 8-slice FP64 interval.
+    // For FP32 the midpoint of a 16-slice interval is an ordinary interior point.
+    const bool fma_left = std::is_same_v<T, double> || start_z % 16 == 0;
+    const bool fma_right = std::is_same_v<T, double> || !fma_left;
+    for (int y = prime ? 1 : 0; y < tiley; ++y) {
+        const T* p = input + y_offsets[y];
+        for (int x = 0; x < buffery_stride; x += simd_width) {
+            const bool high_x = x >= band_stride;
+            const int index = high_x ? x - band_stride : x;
+            const unsigned key = 2 * (y & 1) + high_x;
+            // Bits 0 and 4 select the low and high Z bands for this XY pair.
+            const unsigned z_bands = (active_band_mask >> key) & 0x11u;
+            T* q = scratch + y * buffery_stride + x;
+            auto load_z = [&](int j) {
+                const T* line = low && !(y & 1) && !high_x && !(j & 1) ? low + y_offsets[y] : p;
+#ifdef __AVX2__
+                const T* band_row = line + z_offsets[j] + (high_x ? low_count : 0);
+                const int* indices = edges + (high_x ? 3 * simd_width : 0);
+                if (!index) return gather_edge(band_row, indices);
+                if (index - 2 + simd_width > (high_x ? nx / 2 : low_count))
+                    return gather_edge(band_row, indices + (3 * simd_width - band_stride + index));
+                simdvec<T> values;
+                load_simd(band_row + index - 2, values);
+                return values;
+#else
+                return line[z_offsets[j] + band(mirror(2 * index - 4 + high_x, nx), nx)];
+#endif
+            };
+            auto save_z = [&](int j, simdvec<T> even, simdvec<T> odd) {
+                store_simd(q + j * bufferz_stride, even);
+                store_simd(q + (j + 1) * bufferz_stride, odd);
+            };
+            if (Sparse && !z_bands) {
+                // Only an absent low band paired with a live high band needs zeros.
+                const unsigned high = 2 * (y & 1) + 1;
+                if (!high_x && ((active_band_mask >> high) & 0x11u)) {
+                    for (int u = 0; u < tilez; u++)
+                        std::memset(q + u * bufferz_stride, 0, sizeof(simdvec<T>));
+                }
+            } else if (Sparse && z_bands == 1) {
+                auto load_low_z = [&](int j) { return (j & 1) ? simdvec<T>{} : load_z(j); };
+                lifting<T, true>(tilez, load_low_z, save_z, fma_left, fma_right);
+            } else {
+                lifting<T, true>(tilez, load_z, save_z, fma_left, fma_right);
+            }
+        }
+    }
+}
+
+// X reads the Z window in Dyadic mode, or the original subbands in 2D and Plane mode.
+template <class T, bool FromZ, bool Sparse>
+inline void idwt_x(const T* input, T* rows, int nx, int padded_x, int band_stride, bool prime,
+                   unsigned bands, const T* low = nullptr, const size_t* y_offsets = nullptr,
+                   const int* edges = nullptr) {
+    const int width = FromZ ? padded_x : nx;
+    for (int y = prime ? 1 : 0; y < tiley; ++y) {
+        const size_t offset = FromZ ? 2 * y * band_stride : y_offsets[y];
+        const T* low_x = (low && !(y & 1) ? low : input) + offset;
+        const T* high_x = input + offset + band_stride;
+        T* row = rows + y * padded_x;
+        const unsigned x_bands = bands >> (2 * (y & 1));
+        if (Sparse && !(x_bands & 3))
+            std::fill_n(row, padded_x, T{});
+        else if (Sparse && !(x_bands & 2))
+            lifting_x<T, true, true>(low_x, row, width, nullptr, edges);
+        else
+            lifting_x<T, true>(low_x, row, width, high_x, edges);
+    }
+}
+
 template <class T, bool FuseZ, bool Sparse>
 void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* output, const T* low, T* scratch,
              size_t stridey, size_t stridez, int nx, int level_y, int level_z,
              int start_y, int start_z, bool reuse_y, const int* edges) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     const int padded_x = (nx + 2 * simd_width - 1) / (2 * simd_width) * (2 * simd_width);
-    const int low_count = (nx + 1) / 2;
-    const int band_stride = padded_x / 2 + std::max(4, simd_width);
     size_t y_offsets[tiley + 8];
     int ymin[2] = {level_y, level_y}, ymax[2] = {};
     for (int j = 0; j < tiley + 8; ++j) {
@@ -540,201 +699,60 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
             ymax[j & 1] = std::max(ymax[j & 1], y);
         }
     }
-    unsigned active_band_mask = 0;
-    if constexpr (Sparse) {
-        // Only the finest level uses the activity map, so nx and level_y are the full dimensions.
-        const int blocks_x = (nx + 15) / 16, blocks_y = (level_y + 15) / 16;
-        active_band_mask = 1; // the overwritten low block must always be read
-        for (int d = 0; d < (FuseZ ? 2 : 1); d++) {
-            int zmin = start_z, zmax = zmin;
-            if constexpr (FuseZ) {
-                zmin = level_z;
-                zmax = 0;
-                for (int j = d; j < tilez + 8; j += 2) {
-                    const int z = band(mirror(start_z - 4 + j, level_z), level_z);
-                    zmin = min(zmin, z);
-                    zmax = std::max(zmax, z);
-                }
+    size_t z_offsets[tilez + 8];
+    int zmin[2] = {start_z, start_z}, zmax[2] = {start_z, start_z};
+    if constexpr (FuseZ) {
+        zmin[0] = zmin[1] = level_z;
+        zmax[0] = zmax[1] = 0;
+        for (int j = 0; j < tilez + 8; ++j) {
+            const int z = band(mirror(start_z + j - 4, level_z), level_z);
+            z_offsets[j] = stridez * z;
+            if constexpr (Sparse) {
+                zmin[j & 1] = min(zmin[j & 1], z);
+                zmax[j & 1] = std::max(zmax[j & 1], z);
             }
-            for (int b = 0; b < 2; b++)
-                for (int a = 0; a < 2; a++) {
-                    int key = 4 * d + 2 * b + a;
-                    if (key && has_active_block(active_blocks, block_depth, blocks_x, blocks_y,
-                                                a ? low_count : 0, a ? nx - 1 : low_count - 1,
-                                                ymin[b], ymax[b], zmin, zmax))
-                        active_band_mask |= 1u << key;
-                }
         }
     }
-    // The last pair in each strip is n=1 mod 4 relative to its next
-    // output group. At this cut only the scaled high, delta, gamma and beta states remain live.
-    // Evaluating the two edge FMAs for their own consumers is essential.
-    // Avoid inlining three large Y lifting loops into the Z/X kernel.
-    auto retire = [&](int first, int t, T* state, const T* rows) __attribute__((noinline)) {
-        auto advance = [&](auto prime, auto finish) {
-            for (int x = 0; x < nx; x += simd_width) {
-                simdvec<T> scaled_low[4], scaled_high[4], raw_high[4], delta[4], gamma[4], beta[4];
-                T* edge = state + size_t(t) * (4 * padded_x + simd_width) + x;
-#pragma GCC unroll 4
-                for (int i = 0; i < 4; i++) {
-                    raw_high[i] = load_simd(rows + (2 * i + 1) * padded_x + x);
-                    scaled_high[i] = raw_high[i] * (-CDF97::scale<T>);
-                    if (i == 0 && !first) {
-                        scaled_low[i] = simdvec<T>{};
-                    } else {
-                        scaled_low[i] = load_simd(rows + 2 * i * padded_x + x) * CDF97::inv_scale<T>;
-                    }
-                }
-                const simdvec<T> mid_delta =
-                    fmadd(-CDF97::delta<T>, scaled_high[1] + scaled_high[2], scaled_low[2]);
-                if constexpr (!prime.value) {
-                    const simdvec<T> high_state = load_simd(edge);
-                    const simdvec<T> delta_state = load_simd(edge + padded_x);
-                    const simdvec<T> gamma_state = load_simd(edge + 2 * padded_x);
-                    const simdvec<T> beta_state = load_simd(edge + 3 * padded_x);
-#pragma GCC unroll 4
-                    for (int i = 0; i < 4; i++) {
-                        const simdvec<T> high_sum = i == 3
-                            ? fmadd(-CDF97::scale<T>, raw_high[3], scaled_high[2])
-                            : (i ? scaled_high[i - 1] : high_state) + scaled_high[i];
-                        delta[i] = i == 2 ? mid_delta : fmadd(-CDF97::delta<T>, high_sum, scaled_low[i]);
-                        gamma[i] =
-                            fmadd(-CDF97::gamma<T>, (i ? delta[i - 1] : delta_state) + delta[i], i ? scaled_high[i - 1] : high_state);
-                        beta[i] =
-                            fmadd(-CDF97::beta<T>, (i ? gamma[i - 1] : gamma_state) + gamma[i], i ? delta[i - 1] : delta_state);
-                        const simdvec<T> even = i ? beta[i - 1] : beta_state;
-                        const simdvec<T> odd =
-                            fmadd(-CDF97::alpha<T>, even + beta[i], i ? gamma[i - 1] : gamma_state);
-                        const int y = start_y + first - tiley + 2 * i;
-                        const size_t offset = (start_z + t) * stridez + y * stridey + x;
-                        if (y < level_y) store_partial(output + offset, even, nx - x);
-                        if (y + 1 < level_y) store_partial(output + offset + stridey, odd, nx - x);
-                    }
-                }
-                if constexpr (!finish.value) {
-                    // Recreate both receiving endpoints. Reusing an already rounded
-                    // scale product here can perturb b-1, b and b+1 at the seam.
-                    const simdvec<T> left_delta =
-                        fmadd(-CDF97::delta<T>, fmadd(-CDF97::scale<T>, raw_high[0], scaled_high[1]),
-                              scaled_low[1]);
-                    const simdvec<T> right_delta =
-                        fmadd(-CDF97::delta<T>, scaled_high[2] + scaled_high[3], scaled_low[3]);
-                    const simdvec<T> left_gamma =
-                        fmadd(-CDF97::gamma<T>, left_delta + mid_delta, scaled_high[1]);
-                    const simdvec<T> right_gamma =
-                        fmadd(-CDF97::gamma<T>, mid_delta + right_delta, scaled_high[2]);
-                    const simdvec<T> next_beta =
-                        fmadd(-CDF97::beta<T>, left_gamma + right_gamma, mid_delta);
-                    store_simd(edge, scaled_high[3]);
-                    store_simd(edge + padded_x, right_delta);
-                    store_simd(edge + 2 * padded_x, right_gamma);
-                    store_simd(edge + 3 * padded_x, next_beta);
-                }
-            }
-        };
-        if (!first)
-            advance(std::true_type{}, std::false_type{});
-        else if (start_y + tiley >= level_y)
-            advance(std::false_type{}, std::true_type{});
-        else
-            advance(std::false_type{}, std::false_type{});
-    };
+
+    // The lowest band may have been rewritten by a coarser level.
+    unsigned active_band_mask = 1;
+    const int low_count = (nx + 1) / 2;
+    if constexpr (Sparse) {
+        const int blocks_x = (nx + 15) / 16, blocks_y = (level_y + 15) / 16;
+        for (int band_id = 1; band_id < (FuseZ ? 8 : 4); ++band_id) {
+            const int high_x = band_id & 1, high_y = (band_id >> 1) & 1, high_z = band_id >> 2;
+            if (has_active_block(active_blocks, block_depth, blocks_x, blocks_y,
+                                 high_x ? low_count : 0, high_x ? nx - 1 : low_count - 1,
+                                 ymin[high_y], ymax[high_y], zmin[high_z], zmax[high_z]))
+                active_band_mask |= 1u << band_id;
+        }
+    }
+
+    const int state_stride = 4 * padded_x + simd_width;
     if constexpr (FuseZ) {
+        const int band_stride = padded_x / 2 + std::max(4, simd_width);
         const int nz = min(tilez, level_z - start_z);
-        const int buffery_stride = 2 * band_stride;
-        const int bufferz_stride = tiley * buffery_stride + simd_width;
+        const int bufferz_stride = tiley * 2 * band_stride + simd_width;
         T* state = scratch + tilez * bufferz_stride;
-        T* bank = state + tilez * (4 * padded_x + simd_width);
-        // The reference uses FMA at both ends of each 8-slice FP64 interval.
-        // For FP32 the midpoint of a 16-slice interval is an ordinary interior point.
-        const bool fma_left = std::is_same_v<T, double> || start_z % 16 == 0;
-        const bool fma_right = std::is_same_v<T, double> || !fma_left;
-        size_t off[tilez + 8];
-        for (int j = 0; j < tilez + 8; j++)
-            off[j] = stridez * band(mirror(start_z + j - 4, level_z), level_z);
+        T* rows = state + tilez * state_stride;
         const unsigned bands = (active_band_mask | (active_band_mask >> 4)) & 15;
         for (int first = reuse_y ? tiley : 0; first <= tiley; first += tiley) {
-            for (int y = std::max(1, first); y < first + tiley; ++y) {
-                const T* p = input + y_offsets[y];
-                for (int x = 0; x < buffery_stride; x += simd_width) {
-                    const bool high_x = x >= band_stride;
-                    const int index = high_x ? x - band_stride : x;
-                    const unsigned key = 2 * (y & 1) + high_x;
-                    const unsigned qbits = (active_band_mask >> key) & 17;
-                    T* q = scratch + (y - first) * buffery_stride + x;
-                    auto load_z = [&](int j) {
-                        const T* line = low && !(y & 1) && !high_x && !(j & 1) ? low + y_offsets[y] : p;
-#ifdef __AVX2__
-                        const T* band_row = line + off[j] + (high_x ? low_count : 0);
-                        const int* indices = edges + (high_x ? 3 * simd_width : 0);
-                        if (!index) return gather_edge(band_row, indices);
-                        if (index - 2 + simd_width > (high_x ? nx / 2 : low_count))
-                            return gather_edge(band_row, indices + (3 * simd_width - band_stride + index));
-                        return load_simd(band_row + index - 2);
-#else
-                        return line[off[j] + band(mirror(2 * index - 4 + high_x, nx), nx)];
-#endif
-                    };
-                    auto save_z = [&](int j, simdvec<T> even, simdvec<T> odd) {
-                        store_simd(q + j * bufferz_stride, even);
-                        store_simd(q + (j + 1) * bufferz_stride, odd);
-                    };
-                    if (Sparse && !qbits) {
-                        // Only an absent low band paired with a live high band needs zeros.
-                        const unsigned high = 2 * (y & 1) + 1;
-                        if (!high_x && ((active_band_mask >> high) & 17)) {
-                            for (int u = 0; u < tilez; u++)
-                                std::memset(q + u * bufferz_stride, 0, sizeof(simdvec<T>));
-                        }
-                    } else if (Sparse && qbits == 1) {
-                        auto load_low_z = [&](int j) { return (j & 1) ? simdvec<T>{} : load_z(j); };
-                        lifting<T, true>(tilez, load_low_z, save_z, fma_left, fma_right);
-                    } else {
-                        lifting<T, true>(tilez, load_z, save_z, fma_left, fma_right);
-                    }
-                }
-            }
-            for (int t = 0; t < nz; t++) {
-                T* rows = bank;
-                for (int y = first ? 0 : 1; y < tiley; y++) {
-                    const unsigned x_bands = bands >> (2 * (y & 1));
-                    const T* low_x = scratch + t * bufferz_stride + y * buffery_stride;
-                    T* row = rows + y * padded_x;
-                    if (Sparse && !(x_bands & 3)) {
-                        std::memset(row, 0, sizeof(T) * padded_x);
-                    } else if (Sparse && !(x_bands & 2)) {
-                        lifting_x<T, true, true>(low_x, row, padded_x, low_x + band_stride);
-                    } else {
-                        lifting_x<T, true>(low_x, row, padded_x, low_x + band_stride);
-                    }
-                }
-                // Pair index in the fresh stripe: i = 2..5 relative to the outgoing
-                // 8-pixel tile; in the receiving tile it is -2..1.
-                // Keep only the four values crossing the vertical lifting frontier.
-                retire(first, t, state, rows);
+            idwt_z_window<T, Sparse>(input, low, scratch, y_offsets + first, z_offsets, edges, nx, start_z,
+                                     band_stride, bufferz_stride, first == 0, active_band_mask);
+            for (int z = 0; z < nz; ++z) {
+                idwt_x<T, true, Sparse>(scratch + z * bufferz_stride, rows, nx, padded_x,
+                                        band_stride, first == 0, bands);
+                lifting_y(rows, state, output, stridey, stridez, nx, padded_x, level_y, start_y, start_z, first, z);
             }
         }
-        return;
-    }
-    // Read 2D and Plane bands directly. Only the Y state and the current strip need scratch.
-    T* rows = scratch + 4 * padded_x + simd_width;
-    const unsigned bands = Sparse ? active_band_mask & 15 : 15;
-    for (int first = reuse_y ? tiley : 0; first <= tiley; first += tiley) {
-        for (int y = std::max(first, 1); y < first + tiley; ++y) {
-            const size_t offset = stridez * start_z + y_offsets[y];
-            const T* low_x = (low && !(y & 1) ? low : input) + offset;
-            const T* high_x = input + offset + low_count;
-            const unsigned x_bands = bands >> (2 * (y & 1));
-            T* row = rows + (y - first) * padded_x;
-            if (!(x_bands & 3)) {
-                std::fill_n(row, padded_x, T{});
-            } else if (x_bands & 2) {
-                lifting_x<T, true>(low_x, row, nx, high_x, edges);
-            } else {
-                lifting_x<T, true, true>(low_x, row, nx, nullptr, edges);
-            }
+    } else {
+        const size_t z_offset = start_z * stridez;
+        T* rows = scratch + state_stride;
+        for (int first = reuse_y ? tiley : 0; first <= tiley; first += tiley) {
+            idwt_x<T, false, Sparse>(input + z_offset, rows, nx, padded_x, low_count, first == 0,
+                                     active_band_mask, low ? low + z_offset : nullptr, y_offsets + first, edges);
+            lifting_y(rows, scratch, output, stridey, stridez, nx, padded_x, level_y, start_y, start_z, first, 0);
         }
-        retire(first, 0, scratch, rows);
     }
 }
 
@@ -783,7 +801,9 @@ void dwt_z(const T* src, T* dst, const WaltzConfig& cfg, int levels, T* transfor
                     }
                     int x = 0;
                     auto load_z = [&](int j) {
-                        return load_simd(ip[j] + x);
+                        simdvec<T> values;
+                        load_simd(ip[j] + x, values);
+                        return values;
                     };
                     auto save_z = [&](int j, simdvec<T> a, simdvec<T> b) {
                         store_simd(op[j] + x, a);

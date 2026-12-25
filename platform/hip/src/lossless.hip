@@ -670,7 +670,7 @@ void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t*
 // Route the low octant per Morton block only when its boundary aligns with the blocks.
 template<class T>
 void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
-                dim3 dims, uint32_t bz, T* coarse, gpu::Stream stream) {
+                const dim3& dims, uint32_t bz, T* coarse, gpu::Stream stream) {
     const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
     const byte* input = static_cast<const byte*>(archive);
@@ -692,8 +692,8 @@ void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offs
 }
 
 template void wzp_decode<float>(const void*, uint32_t, float*, const uint32_t*, float,
-                                dim3, uint32_t, float*, gpu::Stream);
+                                const dim3&, uint32_t, float*, gpu::Stream);
 template void wzp_decode<double>(const void*, uint32_t, double*, const uint32_t*, double,
-                                 dim3, uint32_t, double*, gpu::Stream);
+                                 const dim3&, uint32_t, double*, gpu::Stream);
 
 } // namespace WALTZ::lossless

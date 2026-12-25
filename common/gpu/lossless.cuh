@@ -15,11 +15,11 @@ void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t*
 
 template<class T>
 void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
-                dim3 dims, uint32_t bz, T* coarse, gpu::Stream stream);
+                const dim3& dims, uint32_t bz, T* coarse, gpu::Stream stream);
 
 // Select the original coefficient workspace for the low octant. Keeping the
 // remaining details in the fine buffer permits out-of-place coarse synthesis.
-template <class T> __device__ __forceinline__ T* dyadic_coefficient(T* fine, T* coarse, dim3 n, uint32_t pos) {
+template <class T> __device__ __forceinline__ T* dyadic_coefficient(T* fine, T* coarse, const dim3& n, uint32_t pos) {
     const uint32_t row = pos / n.x, z = row / n.y;
     const bool low = pos - row * n.x < n.x - n.x / 2 && row - z * n.y < n.y - n.y / 2 && z < n.z - n.z / 2;
     return (low ? coarse : fine) + pos;

@@ -10,7 +10,7 @@
 namespace CDF97 {
 template <typename T>
 WALTZ::gpu::Error set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquant, const uint16_t* rank_table,
-                                   dim3 dims, uint32_t q_bz, double q, uint32_t* qout_idx, int32_t* qout_val,
+                                   const dim3& dims, uint32_t q_bz, double q, uint32_t* qout_idx, int32_t* qout_val,
                                    unsigned int* qout_cnt, uint32_t qout_cap, WALTZ::gpu::Stream stream);
 } // namespace CDF97
 
@@ -19,16 +19,16 @@ namespace WALTZ::allhalo {
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template <class T, bool Regular>
-void dwt2d(const T* input, T* data, T* scratch, dim3 full, int levels, gpu::Stream stream);
+void dwt2d(const T* input, T* data, T* scratch, const dim3& full, int levels, gpu::Stream stream);
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* data, T* scratch, T* coefficients, dim3 full, int lxy, int lz, bool dyadic, gpu::Stream stream);
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& full, int lxy, int lz, bool dyadic, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt2d(T* coefficients, T* data, T* scratch, dim3 full, int levels, Final final, gpu::Stream stream);
+void idwt2d(T* coefficients, T* data, T* scratch, const dim3& full, int levels, const Final& final, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* data, T* scratch, dim3 full, int lxy, int lz, bool dyadic, Final final, gpu::Stream stream);
+void idwt3d(T* coefficients, T* data, T* scratch, const dim3& full, int lxy, int lz, bool dyadic, const Final& final, gpu::Stream stream);
 
 template <class T> struct Read {
     const T* base;
@@ -905,7 +905,7 @@ struct Map {
 inline thread_local Map input{};
 
 struct ScopedMap {
-    explicit ScopedMap(Map map) { input = map; }
+    explicit ScopedMap(const Map& map) { input = map; }
 
     ~ScopedMap() { input = {}; }
 };

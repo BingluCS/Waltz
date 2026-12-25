@@ -83,76 +83,84 @@ template <class T> inline void store_partial(T* p, simdvec<T> v, int n) {
 template <class T, bool Inverse, class Load, class Save>
 __attribute__((always_inline)) inline void lifting(int n, Load in, Save out,
                                                   bool fma_left = true, bool fma_right = true,
-                                                  T* state = nullptr, bool reuse_y = false) {
-    const int P = n / 2 + 4;
-    simdvec<T> e{}, o{}, f{}, r{};
+                                                  T* y_state = nullptr, bool reuse_y = false) {
+    const int pair_count = n / 2 + 4;
     if constexpr (!Inverse) {
         constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-        // The last even input and the alpha, beta, gamma updates prime the next Y tile.
+        simdvec<T> even, alpha_state, beta_state, gamma_state;
+        // State positions relative to the first output: even +2, alpha +1, beta 0, gamma -1.
         if (reuse_y) {
-            e = load_simd(state);
-            o = load_simd(state + simd_width);
-            f = load_simd(state + 2 * simd_width);
-            r = load_simd(state + 3 * simd_width);
+            even = load_simd(y_state);
+            alpha_state = load_simd(y_state + simd_width);
+            beta_state = load_simd(y_state + 2 * simd_width);
+            gamma_state = load_simd(y_state + 3 * simd_width);
         } else {
-            e = in(0);
-            o = fmadd(CDF97::alpha<T>, e + in(2), in(1));
-            e = in(2);
-            simdvec<T> x = fmadd(CDF97::alpha<T>, e + in(4), in(3));
-            f = fmadd(CDF97::beta<T>, o + x, e);
-            e = in(4);
-            o = x;
-            simdvec<T> y = fmadd(CDF97::alpha<T>, e + in(6), in(5));
-            simdvec<T> h = fmadd(CDF97::beta<T>, o + y, e);
-            r = fmadd(CDF97::gamma<T>, f + h, o);
-            e = in(6);
-            o = y;
-            f = h;
+            // Subscripts refer to input positions, including the left halo.
+            even = in(0);
+            alpha_state = fmadd(CDF97::alpha<T>, even + in(2), in(1));
+            even = in(2);
+            const simdvec<T> alpha_3 = fmadd(CDF97::alpha<T>, even + in(4), in(3));
+            beta_state = fmadd(CDF97::beta<T>, alpha_state + alpha_3, even);
+            even = in(4);
+            alpha_state = alpha_3;
+            const simdvec<T> alpha_5 = fmadd(CDF97::alpha<T>, even + in(6), in(5));
+            const simdvec<T> beta_4 = fmadd(CDF97::beta<T>, alpha_state + alpha_5, even);
+            gamma_state = fmadd(CDF97::gamma<T>, beta_state + beta_4, alpha_state);
+            even = in(6);
+            alpha_state = alpha_5;
+            beta_state = beta_4;
         }
 #pragma GCC unroll 16
-        for (int j = 3; j < P - 1; j++) {
-            simdvec<T> en = in(2 * j + 2), on = fmadd(CDF97::alpha<T>, e + en, in(2 * j + 1));
-            simdvec<T> fn = fmadd(CDF97::beta<T>, o + on, e), rn = fmadd(CDF97::gamma<T>, f + fn, o);
-            out(2 * j - 6, fmadd(CDF97::delta<T>, r + rn, f) * CDF97::scale<T>, rn * (-CDF97::inv_scale<T>));
-            e = en;
-            o = on;
-            f = fn;
-            r = rn;
+        for (int j = 3; j < pair_count - 1; j++) {
+            const simdvec<T> next_even = in(2 * j + 2);
+            const simdvec<T> next_alpha = fmadd(CDF97::alpha<T>, even + next_even, in(2 * j + 1));
+            const simdvec<T> next_beta = fmadd(CDF97::beta<T>, alpha_state + next_alpha, even);
+            const simdvec<T> next_gamma = fmadd(CDF97::gamma<T>, beta_state + next_beta, alpha_state);
+            out(2 * j - 6, fmadd(CDF97::delta<T>, gamma_state + next_gamma, beta_state) * CDF97::scale<T>,
+                next_gamma * (-CDF97::inv_scale<T>));
+            even = next_even;
+            alpha_state = next_alpha;
+            beta_state = next_beta;
+            gamma_state = next_gamma;
         }
-        if (state) {
-            store_simd(state, e);
-            store_simd(state + simd_width, o);
-            store_simd(state + 2 * simd_width, f);
-            store_simd(state + 3 * simd_width, r);
+        if (y_state) {
+            store_simd(y_state, even);
+            store_simd(y_state + simd_width, alpha_state);
+            store_simd(y_state + 2 * simd_width, beta_state);
+            store_simd(y_state + 3 * simd_width, gamma_state);
         }
     } else {
-        o = in(3) * (-CDF97::scale<T>);
-        const simdvec<T> left =
-            fma_left ? fmadd(-CDF97::scale<T>, in(1), o) : in(1) * (-CDF97::scale<T>) + o;
-        e = fmadd(-CDF97::delta<T>, left, in(2) * CDF97::inv_scale<T>);
-        simdvec<T> x = in(5) * (-CDF97::scale<T>);
-        simdvec<T> h = fmadd(-CDF97::delta<T>, o + x, in(4) * CDF97::inv_scale<T>);
-        f = fmadd(-CDF97::gamma<T>, e + h, o);
-        e = h;
-        o = x;
-        simdvec<T> y = in(7) * (-CDF97::scale<T>);
-        simdvec<T> t = fmadd(-CDF97::delta<T>, o + y, in(6) * CDF97::inv_scale<T>);
-        simdvec<T> u = fmadd(-CDF97::gamma<T>, e + t, o);
-        r = fmadd(-CDF97::beta<T>, f + u, e);
-        e = t;
-        o = y;
-        f = u;
+        simdvec<T> delta_state, scaled_high, gamma_state, beta_state;
+        scaled_high = in(3) * (-CDF97::scale<T>);
+        const simdvec<T> left_sum =
+            fma_left ? fmadd(-CDF97::scale<T>, in(1), scaled_high) : in(1) * (-CDF97::scale<T>) + scaled_high;
+        delta_state = fmadd(-CDF97::delta<T>, left_sum, in(2) * CDF97::inv_scale<T>);
+        const simdvec<T> high_5 = in(5) * (-CDF97::scale<T>);
+        const simdvec<T> delta_4 = fmadd(-CDF97::delta<T>, scaled_high + high_5, in(4) * CDF97::inv_scale<T>);
+        gamma_state = fmadd(-CDF97::gamma<T>, delta_state + delta_4, scaled_high);
+        delta_state = delta_4;
+        scaled_high = high_5;
+        const simdvec<T> high_7 = in(7) * (-CDF97::scale<T>);
+        const simdvec<T> delta_6 = fmadd(-CDF97::delta<T>, scaled_high + high_7, in(6) * CDF97::inv_scale<T>);
+        const simdvec<T> gamma_5 = fmadd(-CDF97::gamma<T>, delta_state + delta_6, scaled_high);
+        beta_state = fmadd(-CDF97::beta<T>, gamma_state + gamma_5, delta_state);
+        delta_state = delta_6;
+        scaled_high = high_7;
+        gamma_state = gamma_5;
 #pragma GCC unroll 16
-        for (int j = 4; j < P; j++) {
-            simdvec<T> raw = in(2 * j + 1), on = raw * (-CDF97::scale<T>);
-            simdvec<T> sum = fma_right && j == P - 1 ? fmadd(-CDF97::scale<T>, raw, o) : o + on;
-            simdvec<T> en = fmadd(-CDF97::delta<T>, sum, in(2 * j) * CDF97::inv_scale<T>);
-            simdvec<T> fn = fmadd(-CDF97::gamma<T>, e + en, o), rn = fmadd(-CDF97::beta<T>, f + fn, e);
-            out(2 * j - 8, r, fmadd(-CDF97::alpha<T>, r + rn, f));
-            e = en;
-            o = on;
-            f = fn;
-            r = rn;
+        for (int j = 4; j < pair_count; j++) {
+            const simdvec<T> raw_high = in(2 * j + 1);
+            const simdvec<T> next_high = raw_high * (-CDF97::scale<T>);
+            const simdvec<T> high_sum = fma_right && j == pair_count - 1
+                ? fmadd(-CDF97::scale<T>, raw_high, scaled_high) : scaled_high + next_high;
+            const simdvec<T> next_delta = fmadd(-CDF97::delta<T>, high_sum, in(2 * j) * CDF97::inv_scale<T>);
+            const simdvec<T> next_gamma = fmadd(-CDF97::gamma<T>, delta_state + next_delta, scaled_high);
+            const simdvec<T> next_beta = fmadd(-CDF97::beta<T>, gamma_state + next_gamma, delta_state);
+            out(2 * j - 8, beta_state, fmadd(-CDF97::alpha<T>, beta_state + next_beta, gamma_state));
+            delta_state = next_delta;
+            scaled_high = next_high;
+            gamma_state = next_gamma;
+            beta_state = next_beta;
         }
     }
 }
@@ -227,39 +235,39 @@ template <class T> static inline simdvec<T> gather_edge(const T* p, const int* i
 }
 
 // Carry the previous even/odd inputs and the first three lifting results.
-// The fourth step returns the unscaled low band. The third (g) holds the high band.
+// The fourth step returns the unscaled low band. The third holds the high band.
 template <class T>
 __attribute__((always_inline)) inline simdvec<T> lifting_x_step(
-    simdvec<T> x, simdvec<T> y, simdvec<T>& e, simdvec<T>& o,
-    simdvec<T>& a, simdvec<T>& b, simdvec<T>& g) {
-    simdvec<T> en, on;
+    simdvec<T> x, simdvec<T> y, simdvec<T>& even, simdvec<T>& odd,
+    simdvec<T>& alpha_state, simdvec<T>& beta_state, simdvec<T>& gamma_state) {
+    simdvec<T> next_even, next_odd;
 #ifdef __AVX512F__
-    en = split<0>(x, y);
-    on = split<1>(x, y);
+    next_even = split<0>(x, y);
+    next_odd = split<1>(x, y);
 #else
     if constexpr (std::is_same_v<T, float>) {
         simdvec<T> l = _mm256_permute2f128_ps(x, y, 0x20), h = _mm256_permute2f128_ps(x, y, 0x31);
-        en = _mm256_shuffle_ps(l, h, 0x88);
-        on = _mm256_shuffle_ps(l, h, 0xdd);
+        next_even = _mm256_shuffle_ps(l, h, 0x88);
+        next_odd = _mm256_shuffle_ps(l, h, 0xdd);
     } else {
         simdvec<T> l = _mm256_permute2f128_pd(x, y, 0x20), h = _mm256_permute2f128_pd(x, y, 0x31);
-        en = _mm256_unpacklo_pd(l, h);
-        on = _mm256_unpackhi_pd(l, h);
+        next_even = _mm256_unpacklo_pd(l, h);
+        next_odd = _mm256_unpackhi_pd(l, h);
     }
 #endif
-    const simdvec<T> ep = back(e, en);
-    const simdvec<T> an = fmadd(CDF97::alpha<T>, ep + en, back(o, on));
-    const simdvec<T> ap = back(a, an);
-    const simdvec<T> bn = fmadd(CDF97::beta<T>, ap + an, ep);
-    const simdvec<T> bp = back(b, bn);
-    const simdvec<T> gn = fmadd(CDF97::gamma<T>, bp + bn, ap);
-    const simdvec<T> dn = fmadd(CDF97::delta<T>, back(g, gn) + gn, bp);
-    e = en;
-    o = on;
-    a = an;
-    b = bn;
-    g = gn;
-    return dn;
+    const simdvec<T> prev_even = back(even, next_even);
+    const simdvec<T> next_alpha = fmadd(CDF97::alpha<T>, prev_even + next_even, back(odd, next_odd));
+    const simdvec<T> prev_alpha = back(alpha_state, next_alpha);
+    const simdvec<T> next_beta = fmadd(CDF97::beta<T>, prev_alpha + next_alpha, prev_even);
+    const simdvec<T> prev_beta = back(beta_state, next_beta);
+    const simdvec<T> next_gamma = fmadd(CDF97::gamma<T>, prev_beta + next_beta, prev_alpha);
+    const simdvec<T> next_delta = fmadd(CDF97::delta<T>, back(gamma_state, next_gamma) + next_gamma, prev_beta);
+    even = next_even;
+    odd = next_odd;
+    alpha_state = next_alpha;
+    beta_state = next_beta;
+    gamma_state = next_gamma;
+    return next_delta;
 }
 #endif
 
@@ -290,43 +298,45 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
 #ifdef __AVX2__
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     if constexpr (Inverse) {
-        simdvec<T> e{}, o{}, va{}, vb{}, vg{}, vd{}, vf{};
+        simdvec<T> high_state{}, delta_state{}, gamma_state{}, beta_state{};
+        simdvec<T> even_state{}, odd_state{};
         const int last = (low_count + simd_width - 1) / simd_width * simd_width;
         for (int i = 0; i <= last; i += simd_width) {
             // Z synthesis already produced both halos. Direct band reads start two pairs earlier.
-            simdvec<T> en, on{}, an, bn, gn, dn, fn;
+            simdvec<T> next_low, next_high{}, next_delta, next_gamma, next_beta, next_even, next_odd;
             if (edges && (i == 0 || i - 2 + simd_width > high_count)) {
                 const int* indices = edges + (i == 0 ? 0 : 2 * simd_width + i - last);
-                en = gather_edge(p, indices);
-                if constexpr (!OnlyLow) on = gather_edge(high_band, indices + 3 * simd_width);
+                next_low = gather_edge(p, indices);
+                if constexpr (!OnlyLow) next_high = gather_edge(high_band, indices + 3 * simd_width);
             } else {
                 const int offset = edges ? i - 2 : i;
-                en = load_simd(p + offset);
-                if constexpr (!OnlyLow) on = load_simd(high_band + offset);
+                next_low = load_simd(p + offset);
+                if constexpr (!OnlyLow) next_high = load_simd(high_band + offset);
             }
-            en *= CDF97::inv_scale<T>;
-            on *= -CDF97::scale<T>;
-            simdvec<T> op = back(o, on);
-            an = fmadd(-CDF97::delta<T>, op + on, en);
-            simdvec<T> ap = back(va, an);
-            bn = fmadd(-CDF97::gamma<T>, ap + an, op);
-            simdvec<T> bp = back(vb, bn);
-            gn = fmadd(-CDF97::beta<T>, bp + bn, ap);
-            dn = back(vg, gn);
-            fn = fmadd(-CDF97::alpha<T>, dn + gn, bp);
+            next_low *= CDF97::inv_scale<T>;
+            next_high *= -CDF97::scale<T>;
+            simdvec<T> prev_high = back(high_state, next_high);
+            next_delta = fmadd(-CDF97::delta<T>, prev_high + next_high, next_low);
+            simdvec<T> prev_delta = back(delta_state, next_delta);
+            next_gamma = fmadd(-CDF97::gamma<T>, prev_delta + next_delta, prev_high);
+            simdvec<T> prev_gamma = back(gamma_state, next_gamma);
+            next_beta = fmadd(-CDF97::beta<T>, prev_gamma + next_gamma, prev_delta);
+            next_even = back(beta_state, next_beta);
+            next_odd = fmadd(-CDF97::alpha<T>, next_even + next_beta, prev_gamma);
             if (i) {
-                simdvec<T> a0 = joined(vd, dn), a1 = joined(vf, fn);
+                simdvec<T> even = joined(even_state, next_even);
+                simdvec<T> odd = joined(odd_state, next_odd);
                 simdvec<T> first, second;
 #ifdef __AVX512F__
-                first = merge<0>(a0, a1);
-                second = merge<1>(a0, a1);
+                first = merge<0>(even, odd);
+                second = merge<1>(even, odd);
 #else
                 if constexpr (std::is_same_v<T, float>) {
-                    simdvec<T> l = _mm256_unpacklo_ps(a0, a1), h = _mm256_unpackhi_ps(a0, a1);
+                    simdvec<T> l = _mm256_unpacklo_ps(even, odd), h = _mm256_unpackhi_ps(even, odd);
                     first = _mm256_permute2f128_ps(l, h, 0x20);
                     second = _mm256_permute2f128_ps(l, h, 0x31);
                 } else {
-                    simdvec<T> l = _mm256_unpacklo_pd(a0, a1), h = _mm256_unpackhi_pd(a0, a1);
+                    simdvec<T> l = _mm256_unpacklo_pd(even, odd), h = _mm256_unpackhi_pd(even, odd);
                     first = _mm256_permute2f128_pd(l, h, 0x20);
                     second = _mm256_permute2f128_pd(l, h, 0x31);
                 }
@@ -335,37 +345,37 @@ inline void lifting_x(const T* __restrict p, T* __restrict q, int nx,
                 store_simd(dst, first);
                 store_simd(dst + simd_width, second);
             }
-            e = en;
-            o = on;
-            va = an;
-            vb = bn;
-            vg = gn;
-            vd = dn;
-            vf = fn;
+            high_state = next_high;
+            delta_state = next_delta;
+            gamma_state = next_gamma;
+            beta_state = next_beta;
+            even_state = next_even;
+            odd_state = next_odd;
         }
     } else {
         // Prime the last four pairs with p[-4..3]. The first output starts at p[0].
-        simdvec<T> e{}, o{}, a{}, b{}, g{};
+        simdvec<T> even{}, odd{}, alpha_state{}, beta_state{}, gamma_state{};
         simdvec<T> x{}, y = load_simd(p + 4 - simd_width);
         if constexpr (simd_width < 8) x = load_simd(p - 4);
-        lifting_x_step<T>(x, y, e, o, a, b, g);
+        lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state);
         p += 4;
 
         int i = 0;
         for (; i + simd_width <= high_count; i += simd_width) {
             x = load_simd(p + 2 * i);
             y = load_simd(p + 2 * i + simd_width);
-            const simdvec<T> low = lifting_x_step<T>(x, y, e, o, a, b, g) * CDF97::scale<T>;
-            const simdvec<T> high = g * (-CDF97::inv_scale<T>);
+            const simdvec<T> low =
+                lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state) * CDF97::scale<T>;
+            const simdvec<T> high = gamma_state * (-CDF97::inv_scale<T>);
             store_simd(q + i, low);
             store_simd(high_band + i, high);
         }
         if (i < low_count) {
             x = load_simd(p + 2 * i);
             y = 2 * i + simd_width < nx ? load_simd(p + 2 * i + simd_width) : simdvec<T>{};
-            const simdvec<T> d = lifting_x_step<T>(x, y, e, o, a, b, g);
-            store_partial(q + i, d * CDF97::scale<T>, low_count - i);
-            if (i < high_count) store_partial(high_band + i, g * (-CDF97::inv_scale<T>), high_count - i);
+            const simdvec<T> next_delta = lifting_x_step<T>(x, y, even, odd, alpha_state, beta_state, gamma_state);
+            store_partial(q + i, next_delta * CDF97::scale<T>, low_count - i);
+            if (i < high_count) store_partial(high_band + i, gamma_state * (-CDF97::inv_scale<T>), high_count - i);
         }
     }
 #else
@@ -557,57 +567,68 @@ void idwt_xy(const T* input, const uint8_t* active_blocks, int block_depth, T* o
         }
     }
     // The last pair in each strip is n=1 mod 4 relative to its next
-    // output group. At this cut only (o_1, d_1, g_0, b_0) remain live.
+    // output group. At this cut only the scaled high, delta, gamma and beta states remain live.
     // Evaluating the two edge FMAs for their own consumers is essential.
     // Avoid inlining three large Y lifting loops into the Z/X kernel.
     auto retire = [&](int first, int t, T* state, const T* rows) __attribute__((noinline)) {
         auto advance = [&](auto prime, auto finish) {
             for (int x = 0; x < nx; x += simd_width) {
-                simdvec<T> e[4], o[4], raw[4], d[4], g[4], b[4];
+                simdvec<T> scaled_low[4], scaled_high[4], raw_high[4], delta[4], gamma[4], beta[4];
                 T* edge = state + size_t(t) * (4 * padded_x + simd_width) + x;
 #pragma GCC unroll 4
                 for (int i = 0; i < 4; i++) {
-                    raw[i] = load_simd(rows + (2 * i + 1) * padded_x + x);
-                    o[i] = raw[i] * (-CDF97::scale<T>);
+                    raw_high[i] = load_simd(rows + (2 * i + 1) * padded_x + x);
+                    scaled_high[i] = raw_high[i] * (-CDF97::scale<T>);
                     if (i == 0 && !first) {
-                        e[i] = simdvec<T>{};
+                        scaled_low[i] = simdvec<T>{};
                     } else {
-                        e[i] = load_simd(rows + 2 * i * padded_x + x) * CDF97::inv_scale<T>;
+                        scaled_low[i] = load_simd(rows + 2 * i * padded_x + x) * CDF97::inv_scale<T>;
                     }
                 }
-                const simdvec<T> mid = fmadd(-CDF97::delta<T>, o[1] + o[2], e[2]);
+                const simdvec<T> mid_delta =
+                    fmadd(-CDF97::delta<T>, scaled_high[1] + scaled_high[2], scaled_low[2]);
                 if constexpr (!prime.value) {
-                    const simdvec<T> lasto = load_simd(edge);
-                    const simdvec<T> lastd = load_simd(edge + padded_x);
-                    const simdvec<T> lastg = load_simd(edge + 2 * padded_x);
-                    const simdvec<T> lastb = load_simd(edge + 3 * padded_x);
+                    const simdvec<T> high_state = load_simd(edge);
+                    const simdvec<T> delta_state = load_simd(edge + padded_x);
+                    const simdvec<T> gamma_state = load_simd(edge + 2 * padded_x);
+                    const simdvec<T> beta_state = load_simd(edge + 3 * padded_x);
 #pragma GCC unroll 4
                     for (int i = 0; i < 4; i++) {
-                        const simdvec<T> os =
-                            i == 3 ? fmadd(-CDF97::scale<T>, raw[3], o[2]) : ((i ? o[i - 1] : lasto) + o[i]);
-                        d[i] = i == 2 ? mid : fmadd(-CDF97::delta<T>, os, e[i]);
-                        g[i] = fmadd(-CDF97::gamma<T>, (i ? d[i - 1] : lastd) + d[i], i ? o[i - 1] : lasto);
-                        b[i] = fmadd(-CDF97::beta<T>, (i ? g[i - 1] : lastg) + g[i], i ? d[i - 1] : lastd);
-                        const simdvec<T> low = i ? b[i - 1] : lastb;
-                        const simdvec<T> high = fmadd(-CDF97::alpha<T>, low + b[i], i ? g[i - 1] : lastg);
+                        const simdvec<T> high_sum = i == 3
+                            ? fmadd(-CDF97::scale<T>, raw_high[3], scaled_high[2])
+                            : (i ? scaled_high[i - 1] : high_state) + scaled_high[i];
+                        delta[i] = i == 2 ? mid_delta : fmadd(-CDF97::delta<T>, high_sum, scaled_low[i]);
+                        gamma[i] =
+                            fmadd(-CDF97::gamma<T>, (i ? delta[i - 1] : delta_state) + delta[i], i ? scaled_high[i - 1] : high_state);
+                        beta[i] =
+                            fmadd(-CDF97::beta<T>, (i ? gamma[i - 1] : gamma_state) + gamma[i], i ? delta[i - 1] : delta_state);
+                        const simdvec<T> even = i ? beta[i - 1] : beta_state;
+                        const simdvec<T> odd =
+                            fmadd(-CDF97::alpha<T>, even + beta[i], i ? gamma[i - 1] : gamma_state);
                         const int y = start_y + first - tiley + 2 * i;
                         const size_t offset = (start_z + t) * stridez + y * stridey + x;
-                        if (y < level_y) store_partial(output + offset, low, nx - x);
-                        if (y + 1 < level_y) store_partial(output + offset + stridey, high, nx - x);
+                        if (y < level_y) store_partial(output + offset, even, nx - x);
+                        if (y + 1 < level_y) store_partial(output + offset + stridey, odd, nx - x);
                     }
                 }
                 if constexpr (!finish.value) {
                     // Recreate both receiving endpoints. Reusing an already rounded
                     // scale product here can perturb b-1, b and b+1 at the seam.
-                    const simdvec<T> left = fmadd(-CDF97::delta<T>, fmadd(-CDF97::scale<T>, raw[0], o[1]), e[1]);
-                    const simdvec<T> right = fmadd(-CDF97::delta<T>, o[2] + o[3], e[3]);
-                    const simdvec<T> l = fmadd(-CDF97::gamma<T>, left + mid, o[1]);
-                    const simdvec<T> h = fmadd(-CDF97::gamma<T>, mid + right, o[2]);
-                    const simdvec<T> next_b = fmadd(-CDF97::beta<T>, l + h, mid);
-                    store_simd(edge, o[3]);
-                    store_simd(edge + padded_x, right);
-                    store_simd(edge + 2 * padded_x, h);
-                    store_simd(edge + 3 * padded_x, next_b);
+                    const simdvec<T> left_delta =
+                        fmadd(-CDF97::delta<T>, fmadd(-CDF97::scale<T>, raw_high[0], scaled_high[1]),
+                              scaled_low[1]);
+                    const simdvec<T> right_delta =
+                        fmadd(-CDF97::delta<T>, scaled_high[2] + scaled_high[3], scaled_low[3]);
+                    const simdvec<T> left_gamma =
+                        fmadd(-CDF97::gamma<T>, left_delta + mid_delta, scaled_high[1]);
+                    const simdvec<T> right_gamma =
+                        fmadd(-CDF97::gamma<T>, mid_delta + right_delta, scaled_high[2]);
+                    const simdvec<T> next_beta =
+                        fmadd(-CDF97::beta<T>, left_gamma + right_gamma, mid_delta);
+                    store_simd(edge, scaled_high[3]);
+                    store_simd(edge + padded_x, right_delta);
+                    store_simd(edge + 2 * padded_x, right_gamma);
+                    store_simd(edge + 3 * padded_x, next_beta);
                 }
             }
         };

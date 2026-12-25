@@ -126,7 +126,7 @@ inline bool use_pipeline(dim3 n, int levels) {
 template <int Level, class T>
 __device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], T sample, int t, int n, int levels,
                                                T* dst, size_t plane_stride) {
-    auto& [even, odd, a, b, g] = state[Level];
+    auto& [even, odd, alpha_state, beta_state, gamma_state] = state[Level];
     using warp97::madd;
     if (t & 1) {
         odd = sample;
@@ -140,17 +140,21 @@ __device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], 
     T low = T(0);
     if (i < lo) {
         // Mirror at the appropriate lifting step for even and odd tails.
-        const T e = t < n ? sample : even;
-        const T an = t == n + 1 ? a : madd(CDF97::alpha<T>, even + e, odd);
-        const T bn = t == n + 2 ? b : madd(CDF97::beta<T>, (t == 2 ? an : a) + an, even);
-        const T gn = t == n + 3 ? g : madd(CDF97::gamma<T>, b + bn, a);
-        low = madd(CDF97::delta<T>, (t == 4 ? gn : g) + gn, b) * CDF97::scale<T>;
-        even = e;
-        a = an;
-        b = bn;
-        g = gn;
+        const T next_even = t < n ? sample : even;
+        const T next_alpha = t == n + 1 ? alpha_state
+            : madd(CDF97::alpha<T>, even + next_even, odd);
+        const T next_beta = t == n + 2 ? beta_state
+            : madd(CDF97::beta<T>, (t == 2 ? next_alpha : alpha_state) + next_alpha, even);
+        const T next_gamma = t == n + 3 ? gamma_state
+            : madd(CDF97::gamma<T>, beta_state + next_beta, alpha_state);
+        low = madd(CDF97::delta<T>, (t == 4 ? next_gamma : gamma_state) + next_gamma, beta_state)
+              * CDF97::scale<T>;
+        even = next_even;
+        alpha_state = next_alpha;
+        beta_state = next_beta;
+        gamma_state = next_gamma;
         if (i < 0) return;
-        if (i < n / 2) dst[(i + lo) * plane_stride] = gn * (-CDF97::inv_scale<T>);
+        if (i < n / 2) dst[(i + lo) * plane_stride] = next_gamma * (-CDF97::inv_scale<T>);
         if (levels == 1) {
             dst[i * plane_stride] = low;
             return;
@@ -181,65 +185,70 @@ template <class T> __global__ void forward(const T* src, dim3 shape, int levels,
 template <int Level, class T, class Load>
 __device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 5 + 4], const Load& load, int n, int i) {
     // Four low samples, five high samples and four values carried between pairs.
-    auto& [l0, l1, l2, l3, h0, h1, h2, h3, h4, even, g, b, odd] = state[Level];
+    auto& [low0, low1, low2, low3, high0, high1, high2, high3, high4,
+           delta_state, gamma_state, beta_state, odd_output] = state[Level];
     using warp97::madd;
-    if (i & 1) return odd;
+    if (i & 1) return odd_output;
     const int j = i / 2, lo = (n + 1) / 2;
     // Window in band coordinates: L[j-1..j+2], H[j-2..j+2].
 #pragma unroll 1
     for (int t = j ? j + 2 : 0; t <= j + 2; ++t) {
-        T l;
+        T next_low;
         if (t < lo) {
             if constexpr (Level == 1)
-                l = load(t);
+                next_low = load(t);
             else
-                l = inverse_z_step<Level + 1>(state, load, lo, t);
+                next_low = inverse_z_step<Level + 1>(state, load, lo, t);
         } else if (t == lo)
-            l = (n & 1) ? l2 : l3;
+            next_low = (n & 1) ? low2 : low3;
         else
-            l = (n & 1) ? l0 : l1;
+            next_low = (n & 1) ? low0 : low1;
         const int u = 2 * t + 1;
-        const T h = load(lo + (u < n ? u : 2 * (n - 1) - u) / 2);
-        l0 = l1;
-        l1 = l2;
-        l2 = l3;
-        l3 = l;
-        h0 = h1;
-        h1 = h2;
-        h2 = h3;
-        h3 = h4;
-        h4 = h;
+        const T next_high = load(lo + (u < n ? u : 2 * (n - 1) - u) / 2);
+        low0 = low1;
+        low1 = low2;
+        low2 = low3;
+        low3 = next_low;
+        high0 = high1;
+        high1 = high2;
+        high2 = high3;
+        high3 = high4;
+        high4 = next_high;
     }
     if (!j) {
-        l0 = l2;
-        h0 = h3;
-        h1 = h2;
+        low0 = low2;
+        high0 = high3;
+        high1 = high2;
     }
 
     // Preserve the two folded endpoint FMAs of lift_inverse. A new
     // numerical tile must rebuild its left edge, even within a column.
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     if (i % Z == 0) {
-        const T em =
-            madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, h0, h1 * (-CDF97::scale<T>)), l0 * CDF97::inv_scale<T>);
-        const T e0 =
-            madd(-CDF97::delta<T>, h1 * (-CDF97::scale<T>) + h2 * (-CDF97::scale<T>), l1 * CDF97::inv_scale<T>);
-        even = madd(-CDF97::delta<T>, h2 * (-CDF97::scale<T>) + h3 * (-CDF97::scale<T>), l2 * CDF97::inv_scale<T>);
-        const T gm = madd(-CDF97::gamma<T>, em + e0, h1 * (-CDF97::scale<T>));
-        g = madd(-CDF97::gamma<T>, e0 + even, h2 * (-CDF97::scale<T>));
-        b = madd(-CDF97::beta<T>, gm + g, e0);
+        const T left_delta =
+            madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, high0, high1 * (-CDF97::scale<T>)),
+                 low0 * CDF97::inv_scale<T>);
+        const T center_delta =
+            madd(-CDF97::delta<T>, high1 * (-CDF97::scale<T>) + high2 * (-CDF97::scale<T>),
+                 low1 * CDF97::inv_scale<T>);
+        delta_state =
+            madd(-CDF97::delta<T>, high2 * (-CDF97::scale<T>) + high3 * (-CDF97::scale<T>),
+                 low2 * CDF97::inv_scale<T>);
+        const T left_gamma = madd(-CDF97::gamma<T>, left_delta + center_delta, high1 * (-CDF97::scale<T>));
+        gamma_state = madd(-CDF97::gamma<T>, center_delta + delta_state, high2 * (-CDF97::scale<T>));
+        beta_state = madd(-CDF97::beta<T>, left_gamma + gamma_state, center_delta);
     }
-    const T sum = i % Z == Z - 2 ? madd(-CDF97::scale<T>, h4, h3 * (-CDF97::scale<T>))
-                                 : h3 * (-CDF97::scale<T>) + h4 * (-CDF97::scale<T>);
-    const T en = madd(-CDF97::delta<T>, sum, l3 * CDF97::inv_scale<T>);
-    const T gn = madd(-CDF97::gamma<T>, even + en, h3 * (-CDF97::scale<T>));
-    const T bn = madd(-CDF97::beta<T>, g + gn, even);
-    const T value = b;
-    odd = madd(-CDF97::alpha<T>, b + bn, g);
-    even = en;
-    g = gn;
-    b = bn;
-    return value;
+    const T high_sum = i % Z == Z - 2 ? madd(-CDF97::scale<T>, high4, high3 * (-CDF97::scale<T>))
+                                      : high3 * (-CDF97::scale<T>) + high4 * (-CDF97::scale<T>);
+    const T next_delta = madd(-CDF97::delta<T>, high_sum, low3 * CDF97::inv_scale<T>);
+    const T next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high3 * (-CDF97::scale<T>));
+    const T next_beta = madd(-CDF97::beta<T>, gamma_state + next_gamma, delta_state);
+    const T even_output = beta_state;
+    odd_output = madd(-CDF97::alpha<T>, beta_state + next_beta, gamma_state);
+    delta_state = next_delta;
+    gamma_state = next_gamma;
+    beta_state = next_beta;
+    return even_output;
 }
 
 template <class T, class Emit> __global__ void inverse_pair(const T* bands, const T* low, dim3 shape, Emit emit) {
@@ -371,41 +380,43 @@ template <int W, bool Up, class T> __device__ __forceinline__ T shift(T x) {
         return __shfl_down(x, 1, W);
 }
 
-template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horizontal(T (&v)[2 * M]) {
+template <int W, bool Rev, int M, class T> __device__ __forceinline__ void horizontal(T (&samples)[2 * M]) {
     if constexpr (Rev) {
 #pragma unroll
         for (int j = 0; j < M; j++) {
-            v[2 * j] *= CDF97::inv_scale<T>;
-            v[2 * j + 1] *= -CDF97::scale<T>;
+            samples[2 * j] *= CDF97::inv_scale<T>;
+            samples[2 * j + 1] *= -CDF97::scale<T>;
         }
     }
 #pragma unroll
     for (int k = 0; k < 4; k++) {
-        const T q = Rev ? (k == 0   ? -CDF97::delta<T>
-                           : k == 1 ? -CDF97::gamma<T>
-                           : k == 2 ? -CDF97::beta<T>
-                                    : -CDF97::alpha<T>)
-                        : (k == 0   ? CDF97::alpha<T>
-                           : k == 1 ? CDF97::beta<T>
-                           : k == 2 ? CDF97::gamma<T>
-                                    : CDF97::delta<T>);
+        const T coefficient = Rev ? (k == 0   ? -CDF97::delta<T>
+                                     : k == 1 ? -CDF97::gamma<T>
+                                     : k == 2 ? -CDF97::beta<T>
+                                              : -CDF97::alpha<T>)
+                                  : (k == 0   ? CDF97::alpha<T>
+                                     : k == 1 ? CDF97::beta<T>
+                                     : k == 2 ? CDF97::gamma<T>
+                                              : CDF97::delta<T>);
         if (((k & 1) == 0) == Rev) {
-            const T prev = shift<W, true>(v[2 * M - 1]);
+            const T prev = shift<W, true>(samples[2 * M - 1]);
 #pragma unroll
             for (int j = 0; j < M; j++)
-                v[2 * j] = madd(q, v[2 * j + 1] + (j ? v[2 * j - 1] : prev), v[2 * j]);
+                samples[2 * j] = madd(coefficient, samples[2 * j + 1] + (j ? samples[2 * j - 1] : prev),
+                                      samples[2 * j]);
         } else {
-            const T next = shift<W, false>(v[0]);
+            const T next = shift<W, false>(samples[0]);
 #pragma unroll
             for (int j = 0; j < M; j++)
-                v[2 * j + 1] = madd(q, v[2 * j] + (j + 1 < M ? v[2 * j + 2] : next), v[2 * j + 1]);
+                samples[2 * j + 1] = madd(coefficient, samples[2 * j] + (j + 1 < M ? samples[2 * j + 2] : next),
+                                          samples[2 * j + 1]);
         }
     }
     if constexpr (!Rev) {
 #pragma unroll
         for (int j = 0; j < M; j++) {
-            v[2 * j] *= CDF97::scale<T>;
-            v[2 * j + 1] *= -CDF97::inv_scale<T>;
+            samples[2 * j] *= CDF97::scale<T>;
+            samples[2 * j + 1] *= -CDF97::inv_scale<T>;
         }
     }
 }

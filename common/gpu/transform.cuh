@@ -134,68 +134,68 @@ template <bool Up, bool Native, class T> __device__ __forceinline__ T neighbor(T
 #endif
 }
 
-template <bool Native = false, class T> __device__ __forceinline__ void analysis_x(T& e, T& o) {
-    o = madd(CDF97::alpha<T>, e + neighbor<false, Native>(e), o);
-    e = madd(CDF97::beta<T>, o + neighbor<true, Native>(o), e);
-    o = madd(CDF97::gamma<T>, e + neighbor<false, Native>(e), o);
-    e = madd(CDF97::delta<T>, o + neighbor<true, Native>(o), e);
-    e *= CDF97::scale<T>;
-    o *= -CDF97::inv_scale<T>; // Waltz high-pass sign, unlike JPEG2000's convention.
+template <bool Native = false, class T> __device__ __forceinline__ void analysis_x(T& even, T& odd) {
+    odd = madd(CDF97::alpha<T>, even + neighbor<false, Native>(even), odd);
+    even = madd(CDF97::beta<T>, odd + neighbor<true, Native>(odd), even);
+    odd = madd(CDF97::gamma<T>, even + neighbor<false, Native>(even), odd);
+    even = madd(CDF97::delta<T>, odd + neighbor<true, Native>(odd), even);
+    even *= CDF97::scale<T>;
+    odd *= -CDF97::inv_scale<T>; // Waltz high-pass sign, unlike JPEG2000's convention.
 }
 
-template <bool Native = false, class T> __device__ __forceinline__ void synthesis_x(T& e, T& o) {
-    e *= CDF97::inv_scale<T>;
-    o *= -CDF97::scale<T>;
-    e = madd(-CDF97::delta<T>, o + neighbor<true, Native>(o), e);
-    o = madd(-CDF97::gamma<T>, e + neighbor<false, Native>(e), o);
-    e = madd(-CDF97::beta<T>, o + neighbor<true, Native>(o), e);
-    o = madd(-CDF97::alpha<T>, e + neighbor<false, Native>(e), o);
+template <bool Native = false, class T> __device__ __forceinline__ void synthesis_x(T& even, T& odd) {
+    even *= CDF97::inv_scale<T>;
+    odd *= -CDF97::scale<T>;
+    even = madd(-CDF97::delta<T>, odd + neighbor<true, Native>(odd), even);
+    odd = madd(-CDF97::gamma<T>, even + neighbor<false, Native>(even), odd);
+    even = madd(-CDF97::beta<T>, odd + neighbor<true, Native>(odd), even);
+    odd = madd(-CDF97::alpha<T>, even + neighbor<false, Native>(even), odd);
 }
 
 // XY applies the Y normalization when forming pairs for X. Z normalizes
 // once the four lifting steps are complete.
-template <int P, class T> __device__ __forceinline__ void lift_forward(T (&e)[P], T (&o)[P]) {
+template <int P, class T> __device__ __forceinline__ void lift_forward(T (&even)[P], T (&odd)[P]) {
 #pragma unroll
-    for (int j = 0; j < P - 1; ++j) o[j] = madd(CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
+    for (int j = 0; j < P - 1; ++j) odd[j] = madd(CDF97::alpha<T>, even[j] + even[j + 1], odd[j]);
 #pragma unroll
-    for (int j = 1; j < P - 1; ++j) e[j] = madd(CDF97::beta<T>, o[j - 1] + o[j], e[j]);
+    for (int j = 1; j < P - 1; ++j) even[j] = madd(CDF97::beta<T>, odd[j - 1] + odd[j], even[j]);
 #pragma unroll
-    for (int j = 1; j < P - 2; ++j) o[j] = madd(CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
+    for (int j = 1; j < P - 2; ++j) odd[j] = madd(CDF97::gamma<T>, even[j] + even[j + 1], odd[j]);
 #pragma unroll
-    for (int j = 2; j < P - 2; ++j) e[j] = madd(CDF97::delta<T>, o[j - 1] + o[j], e[j]);
+    for (int j = 2; j < P - 2; ++j) even[j] = madd(CDF97::delta<T>, odd[j - 1] + odd[j], even[j]);
 }
 
-template <int P, class T> __device__ __forceinline__ void analysis_z(T (&e)[P], T (&o)[P]) {
-    lift_forward(e, o);
+template <int P, class T> __device__ __forceinline__ void analysis_z(T (&even)[P], T (&odd)[P]) {
+    lift_forward(even, odd);
 #pragma unroll
     for (int j = 2; j < P - 2; ++j) {
-        e[j] *= CDF97::scale<T>;
-        o[j] *= -CDF97::inv_scale<T>;
+        even[j] *= CDF97::scale<T>;
+        odd[j] *= -CDF97::inv_scale<T>;
     }
 }
 
 // The first and last sums use the original high samples. Keep the explicit
 // FMA at both numerical tile endpoints to match the CPU rounding order.
-template <int P, class T> __device__ __forceinline__ void lift_inverse(T (&e)[P], T (&o)[P]) {
-    const T first = o[0], last = o[P - 1];
+template <int P, class T> __device__ __forceinline__ void lift_inverse(T (&even)[P], T (&odd)[P]) {
+    const T first_high = odd[0], last_high = odd[P - 1];
 #pragma unroll
     for (int j = 0; j < P; ++j) {
-        e[j] *= CDF97::inv_scale<T>;
-        o[j] *= -CDF97::scale<T>;
+        even[j] *= CDF97::inv_scale<T>;
+        odd[j] *= -CDF97::scale<T>;
     }
 #pragma unroll
     for (int j = 1; j < P; ++j) {
-        const T sum = j == 1       ? madd(first, -CDF97::scale<T>, o[1])
-                      : j == P - 1 ? madd(last, -CDF97::scale<T>, o[P - 2])
-                                   : o[j - 1] + o[j];
-        e[j] = madd(-CDF97::delta<T>, sum, e[j]);
+        const T high_sum = j == 1       ? madd(first_high, -CDF97::scale<T>, odd[1])
+                           : j == P - 1 ? madd(last_high, -CDF97::scale<T>, odd[P - 2])
+                                        : odd[j - 1] + odd[j];
+        even[j] = madd(-CDF97::delta<T>, high_sum, even[j]);
     }
 #pragma unroll
-    for (int j = 1; j < P - 1; ++j) o[j] = madd(-CDF97::gamma<T>, e[j] + e[j + 1], o[j]);
+    for (int j = 1; j < P - 1; ++j) odd[j] = madd(-CDF97::gamma<T>, even[j] + even[j + 1], odd[j]);
 #pragma unroll
-    for (int j = 2; j < P - 1; ++j) e[j] = madd(-CDF97::beta<T>, o[j - 1] + o[j], e[j]);
+    for (int j = 2; j < P - 1; ++j) even[j] = madd(-CDF97::beta<T>, odd[j - 1] + odd[j], even[j]);
 #pragma unroll
-    for (int j = 2; j < P - 2; ++j) o[j] = madd(-CDF97::alpha<T>, e[j] + e[j + 1], o[j]);
+    for (int j = 2; j < P - 2; ++j) odd[j] = madd(-CDF97::alpha<T>, even[j] + even[j + 1], odd[j]);
 }
 
 } // namespace warp97
@@ -372,50 +372,50 @@ void inverse(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
     for (int c = threadIdx.x + 64; c < XY; c += blockDim.x) {
         const int x = inverse_coeff<SingleFold>(halo_x + 2 * (c % 32) + (c % 64) / 32, nx);
         const auto at = y_offsets[c / 64] + x;
-        T e[P], o[P];
+        T even_z[P], odd_z[P];
 #pragma unroll
         for (int j = 0; j < P; ++j) {
-            e[j] = src[plane_offset(2 * j) + at];
-            o[j] = src[plane_offset(2 * j + 1) + at];
+            even_z[j] = src[plane_offset(2 * j) + at];
+            odd_z[j] = src[plane_offset(2 * j + 1) + at];
         }
-        warp97::lift_inverse(e, o);
+        warp97::lift_inverse(even_z, odd_z);
 #pragma unroll
         for (int j = 2; j < P - 2; ++j) {
-            sm[(2 * j - 4) * XY + c] = e[j];
-            sm[(2 * j - 3) * XY + c] = o[j];
+            sm[(2 * j - 4) * XY + c] = even_z[j];
+            sm[(2 * j - 3) * XY + c] = odd_z[j];
         }
     }
     __syncthreads();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int ix = halo_x + 2 * lane;
     for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
-        T e0[8], o0[8], e1[8], o1[8];
+        T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int at = k * XY + 2 * j * 64 + lane;
-            T el = j ? sm[at] : T(0), ol = j ? sm[at + 32] : T(0);
-            T eh = sm[at + 64], oh = sm[at + 96];
-            synthesis_x<true>(el, ol);
-            synthesis_x<true>(eh, oh);
-            e0[j] = el;
-            e1[j] = ol;
-            o0[j] = eh;
-            o1[j] = oh;
+            T low_y0 = j ? sm[at] : T(0), low_y1 = j ? sm[at + 32] : T(0);
+            T high_y0 = sm[at + 64], high_y1 = sm[at + 96];
+            synthesis_x<true>(low_y0, low_y1);
+            synthesis_x<true>(high_y0, high_y1);
+            even_y0[j] = low_y0;
+            even_y1[j] = low_y1;
+            odd_y0[j] = high_y0;
+            odd_y1[j] = high_y1;
         }
-        warp97::lift_inverse(e0, o0);
-        warp97::lift_inverse(e1, o1);
+        warp97::lift_inverse(even_y0, odd_y0);
+        warp97::lift_inverse(even_y1, odd_y1);
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
             const int y = halo_y + 2 * j;
             const size_t at = size_t(halo_z + 4 + k) * plane_stride + size_t(y) * nx + ix;
             if (lane >= 2 && lane < 30 && ix < nx) {
                 if (y < ny) {
-                    emit(e0[j], at);
-                    if (ix + 1 < nx) emit(e1[j], at + 1);
+                    emit(even_y0[j], at);
+                    if (ix + 1 < nx) emit(even_y1[j], at + 1);
                 }
                 if (y + 1 < ny) {
-                    emit(o0[j], at + nx);
-                    if (ix + 1 < nx) emit(o1[j], at + nx + 1);
+                    emit(odd_y0[j], at + nx);
+                    if (ix + 1 < nx) emit(odd_y1[j], at + nx + 1);
                 }
             }
         }
@@ -456,51 +456,51 @@ void slide_i(const T* __restrict__ src, int nx, int ny, int nz, Emit emit, int c
             const int x = inverse_coeff<true>(halo_x + 2 * (nc % 32) + (nc % 64) / 32, nx);
             const unsigned at = y_offsets[8 * r + nc / 64] + x;
             const int c = ((8 * r + nc / 64 - 1) % 15) * 64 + nc % 64;
-            T e[P], o[P];
+            T even_z[P], odd_z[P];
 #pragma unroll
             for (int j = 0; j < P; ++j) {
-                e[j] = src[z_offsets[2 * j] + at];
-                o[j] = src[z_offsets[2 * j + 1] + at];
+                even_z[j] = src[z_offsets[2 * j] + at];
+                odd_z[j] = src[z_offsets[2 * j + 1] + at];
             }
-            warp97::lift_inverse(e, o);
+            warp97::lift_inverse(even_z, odd_z);
 #pragma unroll
             for (int j = 2; j < P - 2; ++j) {
-                sm[(2 * j - 4) * XY + c] = e[j];
-                sm[(2 * j - 3) * XY + c] = o[j];
+                sm[(2 * j - 4) * XY + c] = even_z[j];
+                sm[(2 * j - 3) * XY + c] = odd_z[j];
             }
         }
         __syncthreads();
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
         const int ix = halo_x + 2 * lane;
         for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
-            T e0[8], o0[8], e1[8], o1[8];
+            T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int at = k * XY + ((8 * r + 2 * j + 14) % 15) * 64 + lane;
                 const int odd = k * XY + ((8 * r + 2 * j) % 15) * 64 + lane;
-                T el = j ? sm[at] : T(0), ol = j ? sm[at + 32] : T(0);
-                T eh = sm[odd], oh = sm[odd + 32];
-                synthesis_x<true>(el, ol);
-                synthesis_x<true>(eh, oh);
-                e0[j] = el;
-                e1[j] = ol;
-                o0[j] = eh;
-                o1[j] = oh;
+                T low_y0 = j ? sm[at] : T(0), low_y1 = j ? sm[at + 32] : T(0);
+                T high_y0 = sm[odd], high_y1 = sm[odd + 32];
+                synthesis_x<true>(low_y0, low_y1);
+                synthesis_x<true>(high_y0, high_y1);
+                even_y0[j] = low_y0;
+                even_y1[j] = low_y1;
+                odd_y0[j] = high_y0;
+                odd_y1[j] = high_y1;
             }
-            warp97::lift_inverse(e0, o0);
-            warp97::lift_inverse(e1, o1);
+            warp97::lift_inverse(even_y0, odd_y0);
+            warp97::lift_inverse(even_y1, odd_y1);
 #pragma unroll
             for (int j = 2; j < 6; ++j) {
                 const int y = halo_y + 2 * j;
                 const size_t at = size_t(halo_z + 4 + k) * plane_stride + size_t(y) * nx + ix;
                 if (lane >= 2 && lane < 30 && ix < nx) {
                     if (y < ny) {
-                        emit(e0[j], at);
-                        if (ix + 1 < nx) emit(e1[j], at + 1);
+                        emit(even_y0[j], at);
+                        if (ix + 1 < nx) emit(even_y1[j], at + 1);
                     }
                     if (y + 1 < ny) {
-                        emit(o0[j], at + nx);
-                        if (ix + 1 < nx) emit(o1[j], at + nx + 1);
+                        emit(odd_y0[j], at + nx);
+                        if (ix + 1 < nx) emit(odd_y1[j], at + nx + 1);
                     }
                 }
             }
@@ -609,50 +609,50 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
         const T* low_xy =
             src.low && x < int(src.low_dims.x) && row < size_t(src.low_dims.y) * src.full.x ? src.low : src.base;
         const size_t low_end = size_t(src.low_dims.z) * plane_stride;
-        T e[P], o[P];
+        T even_z[P], odd_z[P];
 #pragma unroll
         for (int j = 0; j < P; ++j) {
             const auto even = plane_offset(2 * j), odd = plane_offset(2 * j + 1);
-            e[j] = (even < low_end ? low_xy : src.base)[even + at];
-            o[j] = (odd < low_end ? low_xy : src.base)[odd + at];
+            even_z[j] = (even < low_end ? low_xy : src.base)[even + at];
+            odd_z[j] = (odd < low_end ? low_xy : src.base)[odd + at];
         }
-        warp97::lift_inverse(e, o);
+        warp97::lift_inverse(even_z, odd_z);
 #pragma unroll
         for (int j = 2; j < P - 2; ++j) {
-            sm[(2 * j - 4) * XY + c] = e[j];
-            sm[(2 * j - 3) * XY + c] = o[j];
+            sm[(2 * j - 4) * XY + c] = even_z[j];
+            sm[(2 * j - 3) * XY + c] = odd_z[j];
         }
     }
     __syncthreads();
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, x = halo_x + 2 * lane;
     for (int k = warp; k < Z && halo_z + 4 + k < n.z; k += blockDim.x / 32) {
         const int z = halo_z + 4 + k;
-        T e0[8], o0[8], e1[8], o1[8];
+        T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int at = k * XY + 2 * j * 64 + lane;
-            T el = j ? sm[at] : T(0), ol = j ? sm[at + 32] : T(0);
-            T eh = sm[at + 64], oh = sm[at + 96];
-            synthesis_x<true>(el, ol);
-            synthesis_x<true>(eh, oh);
-            e0[j] = el;
-            e1[j] = ol;
-            o0[j] = eh;
-            o1[j] = oh;
+            T low_y0 = j ? sm[at] : T(0), low_y1 = j ? sm[at + 32] : T(0);
+            T high_y0 = sm[at + 64], high_y1 = sm[at + 96];
+            synthesis_x<true>(low_y0, low_y1);
+            synthesis_x<true>(high_y0, high_y1);
+            even_y0[j] = low_y0;
+            even_y1[j] = low_y1;
+            odd_y0[j] = high_y0;
+            odd_y1[j] = high_y1;
         }
-        warp97::lift_inverse(e0, o0);
-        warp97::lift_inverse(e1, o1);
+        warp97::lift_inverse(even_y0, odd_y0);
+        warp97::lift_inverse(even_y1, odd_y1);
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
             const int y = halo_y + 2 * j;
             if (lane >= 2 && lane < 30 && x < n.x) {
                 if (y < n.y) {
-                    emit(e0[j], src.index(x, y, z));
-                    if (x + 1 < n.x) emit(e1[j], src.index(x + 1, y, z));
+                    emit(even_y0[j], src.index(x, y, z));
+                    if (x + 1 < n.x) emit(even_y1[j], src.index(x + 1, y, z));
                 }
                 if (y + 1 < n.y) {
-                    emit(o0[j], src.index(x, y + 1, z));
-                    if (x + 1 < n.x) emit(o1[j], src.index(x + 1, y + 1, z));
+                    emit(odd_y0[j], src.index(x, y + 1, z));
+                    if (x + 1 < n.x) emit(odd_y1[j], src.index(x + 1, y + 1, z));
                 }
             }
         }

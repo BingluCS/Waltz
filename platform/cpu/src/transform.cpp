@@ -71,6 +71,13 @@ template <class T> inline void store_partial(T* p, simdvec<T> v, int n) {
         _mm512_mask_storeu_ps(p, mask, v);
     else
         _mm512_mask_storeu_pd(p, mask, v);
+#elif defined(__AVX2__)
+    if constexpr (std::is_same_v<T, float>)
+        _mm256_maskstore_ps(p, _mm256_cmpgt_epi32(
+            _mm256_set1_epi32(n), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), v);
+    else
+        _mm256_maskstore_pd(p, _mm256_cmpgt_epi64(
+            _mm256_set1_epi64x(n), _mm256_setr_epi64x(0, 1, 2, 3)), v);
 #else
     std::memcpy(p, &v, n * sizeof(T));
 #endif

@@ -183,14 +183,14 @@ template <class T> __global__ void forward(const T* src, dim3 shape, int levels,
 // Pull only two levels at a time to bound live register state. Each call
 // consumes the next sample in order, caching the odd output of each pair.
 template <int Level, class T, class Load>
-__device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 5 + 4], const Load& load, int n, int i) {
-    // Four low samples, five high samples and four values carried between pairs.
-    auto& [low0, low1, low2, low3, high0, high1, high2, high3, high4,
+__device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 3 + 4], const Load& load, int n, int i) {
+    // Four low samples, three high samples and four values carried between pairs.
+    auto& [low0, low1, low2, low3, high0, high1, high2,
            delta_state, gamma_state, beta_state, odd_output] = state[Level];
     using warp97::madd;
     if (i & 1) return odd_output;
     const int j = i / 2, lo = (n + 1) / 2;
-    // Window in band coordinates: L[j-1..j+2], H[j-2..j+2].
+    // Window in band coordinates: L[j-1..j+2], H[j..j+2].
 #pragma unroll 1
     for (int t = j ? j + 2 : 0; t <= j + 2; ++t) {
         T next_low;
@@ -211,37 +211,17 @@ __device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 5 + 4], const Load
         low3 = next_low;
         high0 = high1;
         high1 = high2;
-        high2 = high3;
-        high3 = high4;
-        high4 = next_high;
+        high2 = next_high * (-CDF97::scale<T>);
     }
     if (!j) {
-        low0 = low2;
-        high0 = high3;
-        high1 = high2;
+        // At the reflected left boundary the two neighbors of L[0] coincide.
+        const T center_delta = madd(-CDF97::delta<T>, high0 + high0, low1 * CDF97::inv_scale<T>);
+        delta_state = madd(-CDF97::delta<T>, high0 + high1, low2 * CDF97::inv_scale<T>);
+        gamma_state = madd(-CDF97::gamma<T>, center_delta + delta_state, high0);
+        beta_state = madd(-CDF97::beta<T>, gamma_state + gamma_state, center_delta);
     }
-
-    // Preserve the two folded endpoint FMAs of lift_inverse. A new
-    // numerical tile must rebuild its left edge, even within a column.
-    constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
-    if (i % Z == 0) {
-        const T left_delta =
-            madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, high0, high1 * (-CDF97::scale<T>)),
-                 low0 * CDF97::inv_scale<T>);
-        const T center_delta =
-            madd(-CDF97::delta<T>, high1 * (-CDF97::scale<T>) + high2 * (-CDF97::scale<T>),
-                 low1 * CDF97::inv_scale<T>);
-        delta_state =
-            madd(-CDF97::delta<T>, high2 * (-CDF97::scale<T>) + high3 * (-CDF97::scale<T>),
-                 low2 * CDF97::inv_scale<T>);
-        const T left_gamma = madd(-CDF97::gamma<T>, left_delta + center_delta, high1 * (-CDF97::scale<T>));
-        gamma_state = madd(-CDF97::gamma<T>, center_delta + delta_state, high2 * (-CDF97::scale<T>));
-        beta_state = madd(-CDF97::beta<T>, left_gamma + gamma_state, center_delta);
-    }
-    const T high_sum = i % Z == Z - 2 ? madd(-CDF97::scale<T>, high4, high3 * (-CDF97::scale<T>))
-                                      : high3 * (-CDF97::scale<T>) + high4 * (-CDF97::scale<T>);
-    const T next_delta = madd(-CDF97::delta<T>, high_sum, low3 * CDF97::inv_scale<T>);
-    const T next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high3 * (-CDF97::scale<T>));
+    const T next_delta = madd(-CDF97::delta<T>, high1 + high2, low3 * CDF97::inv_scale<T>);
+    const T next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high1);
     const T next_beta = madd(-CDF97::beta<T>, gamma_state + next_gamma, delta_state);
     const T even_output = beta_state;
     odd_output = madd(-CDF97::alpha<T>, beta_state + next_beta, gamma_state);
@@ -260,7 +240,7 @@ template <class T, class Emit> __global__ void inverse_pair(const T* bands, cons
     const auto load = [bands = bands + column, low = low + column, low_end, plane_stride](int z) {
         return (z < low_end ? low : bands)[z * plane_stride];
     };
-    T state[2][4 + 5 + 4]{};
+    T state[2][4 + 3 + 4]{};
 #pragma unroll 1
     for (int i = 0; i < int(shape.z); ++i) emit(inverse_z_step<0>(state, load, shape.z, i), i * plane_stride + column);
 }
@@ -519,7 +499,6 @@ inline void split(const T* src, T* scratch, const dim3& n, const Emit& out, Stre
 } // namespace split_wave
 
 template <class T, class Emit> inline void idwt_halo(const T* src, const dim3& n, const Emit& emit, hipStream_t stream) {
-    // Tile depth is part of the endpoint rounding contract.
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     constexpr unsigned shared_bytes = Z * 16 * 64 * sizeof(T);
     const dim3 grid((n.x + 55) / 56, (n.y + 7) / 8, (n.z + Z - 1) / Z);
@@ -532,7 +511,6 @@ template <class T, class Emit> inline void idwt_halo(const T* src, const dim3& n
 }
 
 template <class T, class Emit> inline void idwt_xyz(const Read<T>& src, const dim3& n, const Emit& emit, hipStream_t stream) {
-    // Tile depth is part of the endpoint rounding contract.
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     constexpr unsigned shared_bytes = Z * 16 * 64 * sizeof(T);
     const dim3 grid((n.x + 55) / 56, (n.y + 7) / 8, (n.z + Z - 1) / Z);

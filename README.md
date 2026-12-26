@@ -25,10 +25,11 @@ scalar, AVX2 and AVX-512 paths and a separate native AMD/DCU HIP backend.
   in groups of 128. If packing saves no bytes after alignment, the encoder
   writes the original indices and residuals directly.
 
-**Format change.** Transform archives use a 32-byte header with
-`(flags & 0xf8) == 0x98`. Readers reject older transform archives.
-To migrate old transform archives, decode them with the matching earlier
-release before recompressing. The [32-byte constant record](#constant-fields)
+**Archive layout.** Transform archives use a 32-byte header with
+`(flags & 0xf8) == 0x98`. Earlier development builds used the same tag
+with different inverse lifting rounding at tile boundaries. Pointwise repairs
+depend on that rounding, so use the matching decoder before recompressing
+those archives. The [32-byte constant record](#constant-fields)
 is unchanged. CPU, CUDA and HIP use the same representation.
 See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 

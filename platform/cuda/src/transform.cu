@@ -109,26 +109,15 @@ __global__ void __launch_bounds__(448, 2) slide_f(const T* __restrict__ src, int
 }
 
 // Each column carries four lifting values across the next eight-row boundary.
-template <int J, class T>
-__device__ __forceinline__ void advance_y(T (&state)[4], T low, T high, T& even, T& odd, T& edge_state) {
+template <class T>
+__device__ __forceinline__ void advance_y(T (&state)[4], T low, T high, T& even, T& odd) {
     auto& [high_state, delta_state, gamma_state, beta_state] = state;
-    T scaled_low = low * CDF97::inv_scale<T>, next_high = high * (-CDF97::scale<T>);
-    T next_delta = madd(-CDF97::delta<T>,
-                        (J == 3 ? madd(-CDF97::scale<T>, high, high_state) : high_state + next_high),
-                        scaled_low);
-    T next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high_state);
-    T next_beta = madd(-CDF97::beta<T>, gamma_state + next_gamma, delta_state);
+    const T next_high = high * (-CDF97::scale<T>);
+    const T next_delta = madd(-CDF97::delta<T>, high_state + next_high, low * CDF97::inv_scale<T>);
+    const T next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high_state);
+    const T next_beta = madd(-CDF97::beta<T>, gamma_state + next_gamma, delta_state);
     even = beta_state;
     odd = madd(-CDF97::alpha<T>, beta_state + next_beta, gamma_state);
-    if constexpr (J == 0) edge_state = high;
-    if constexpr (J == 1)
-        edge_state = madd(-CDF97::delta<T>, madd(-CDF97::scale<T>, edge_state, next_high), scaled_low);
-    if constexpr (J == 2) edge_state = madd(-CDF97::gamma<T>, edge_state + next_delta, high_state);
-    if constexpr (J == 3) {
-        next_delta = madd(-CDF97::delta<T>, high_state + next_high, scaled_low);
-        next_gamma = madd(-CDF97::gamma<T>, delta_state + next_delta, high_state);
-        next_beta = madd(-CDF97::beta<T>, edge_state + next_gamma, delta_state);
-    }
     high_state = next_high;
     delta_state = next_delta;
     gamma_state = next_gamma;
@@ -136,7 +125,7 @@ __device__ __forceinline__ void advance_y(T (&state)[4], T low, T high, T& even,
 }
 
 // One warp per output z. Stage 8 fresh rows, compute X, then advance
-// both interleaved Y columns. The two edge FMAs must remain distinct.
+// both interleaved Y columns.
 template <int Z, int R, class T, class Emit>
 __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
     constexpr int z_pairs = Z / 2 + 4, ROW = 64, SIZE = 8 * ROW;
@@ -173,17 +162,16 @@ __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, i
         }
         __syncthreads();
         if (warp < Z && output_z < nz) {
-            T edge_x0{}, edge_x1{};
-            auto pair = [&](auto jj) {
-                constexpr int j = decltype(jj)::value;
+#pragma unroll 2
+            for (int j = 0; j < 4; ++j) {
                 const int off = warp * SIZE + 2 * j * ROW + lane;
                 T low_y0 = z_output[off], low_y1 = z_output[off + 32];
                 T high_y0 = z_output[off + ROW], high_y1 = z_output[off + ROW + 32];
                 synthesis_x(low_y0, low_y1);
                 synthesis_x(high_y0, high_y1);
                 T even_y0, odd_y0, even_y1, odd_y1;
-                advance_y<j>(state_x0, low_y0, high_y0, even_y0, odd_y0, edge_x0);
-                advance_y<j>(state_x1, low_y1, high_y1, even_y1, odd_y1, edge_x1);
+                advance_y(state_x0, low_y0, high_y0, even_y0, odd_y0);
+                advance_y(state_x1, low_y1, high_y1, even_y1, odd_y1);
                 const int y = halo_y + 8 * r - 4 + 2 * j;
                 if (r && lane >= 2 && lane < 30 && output_x < nx) {
                     const unsigned pos = unsigned(output_z) * plane_stride + unsigned(y) * nx + output_x;
@@ -196,11 +184,7 @@ __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, i
                         if (output_x + 1 < nx) emit(odd_y1, pos + nx + 1);
                     }
                 }
-            };
-            pair(std::integral_constant<int, 0>{});
-            pair(std::integral_constant<int, 1>{});
-            pair(std::integral_constant<int, 2>{});
-            pair(std::integral_constant<int, 3>{});
+            }
         }
     }
 }

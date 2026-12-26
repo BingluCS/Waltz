@@ -174,22 +174,15 @@ template <int P, class T> __device__ __forceinline__ void analysis_z(T (&even)[P
     }
 }
 
-// The first and last sums use the original high samples. Keep the explicit
-// FMA at both numerical tile endpoints to match the CPU rounding order.
+// Round each high-band product before summing, including both halo endpoints.
 template <int P, class T> __device__ __forceinline__ void lift_inverse(T (&even)[P], T (&odd)[P]) {
-    const T first_high = odd[0], last_high = odd[P - 1];
 #pragma unroll
     for (int j = 0; j < P; ++j) {
         even[j] *= CDF97::inv_scale<T>;
         odd[j] *= -CDF97::scale<T>;
     }
 #pragma unroll
-    for (int j = 1; j < P; ++j) {
-        const T high_sum = j == 1       ? madd(first_high, -CDF97::scale<T>, odd[1])
-                           : j == P - 1 ? madd(last_high, -CDF97::scale<T>, odd[P - 2])
-                                        : odd[j - 1] + odd[j];
-        even[j] = madd(-CDF97::delta<T>, high_sum, even[j]);
-    }
+    for (int j = 1; j < P; ++j) even[j] = madd(-CDF97::delta<T>, odd[j - 1] + odd[j], even[j]);
 #pragma unroll
     for (int j = 1; j < P - 1; ++j) odd[j] = madd(-CDF97::gamma<T>, even[j] + even[j + 1], odd[j]);
 #pragma unroll

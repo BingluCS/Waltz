@@ -35,15 +35,8 @@ template<class T> void az(T* e,T* o,int p) {
     for(int j=2;j<p-2;++j) { e[j]*=C<T>::K;o[j]*=-C<T>::IK; }
 }
 template<class T> void sz(T* e,T* o,int p) {
-    const T first=o[0],last=o[p-1];
     for(int j=0;j<p;++j) { e[j]*=C<T>::IK;o[j]*=-C<T>::K; }
-    // Production CUDA13.1 default-fmad PTX contracts the one-use endpoints'
-    // normalization with the subsequent sum; preserve that actual profile.
-    for(int j=1;j<p;++j) {
-        const T sum=j==1?std::fma(first,-C<T>::K,o[1]):
-                    j==p-1?std::fma(last,-C<T>::K,o[p-2]):o[j-1]+o[j];
-        e[j]=std::fma(-C<T>::D,sum,e[j]);
-    }
+    for(int j=1;j<p;++j)e[j]=std::fma(-C<T>::D,o[j-1]+o[j],e[j]);
     for(int j=1;j<p-1;++j)o[j]=std::fma(-C<T>::G,e[j]+e[j+1],o[j]);
     for(int j=2;j<p-1;++j)e[j]=std::fma(-C<T>::B,o[j-1]+o[j],e[j]);
     for(int j=2;j<p-2;++j)o[j]=std::fma(-C<T>::A,e[j]+e[j+1],o[j]);
@@ -55,14 +48,6 @@ template<class T> void ax(T* e,T* o) {
     for(int j=0;j<32;++j)e[j]=std::fma(C<T>::D,o[j]+o[j?j-1:j],e[j]);
     for(int j=0;j<32;++j) { e[j]*=C<T>::K;o[j]*=-C<T>::IK; }
 }
-template<class T> void sx(T* e,T* o) {
-    for(int j=0;j<32;++j) { e[j]*=C<T>::IK;o[j]*=-C<T>::K; }
-    for(int j=0;j<32;++j)e[j]=std::fma(-C<T>::D,o[j]+o[j?j-1:j],e[j]);
-    for(int j=0;j<32;++j)o[j]=std::fma(-C<T>::G,e[j]+e[j==31?j:j+1],o[j]);
-    for(int j=0;j<32;++j)e[j]=std::fma(-C<T>::B,o[j]+o[j?j-1:j],e[j]);
-    for(int j=0;j<32;++j)o[j]=std::fma(-C<T>::A,e[j]+e[j==31?j:j+1],o[j]);
-}
-
 // Independent per-axis oracle for both scalar and SIMD production builds.
 // Work on a snapshot of each axis so a reflected read never sees a prior write.
 template<class T, bool Inverse>
@@ -90,13 +75,9 @@ void reference_transform(T* data, T* original, const WaltzConfig& full, int lxy,
                             even[t] = original[base + stride[a] * (Inverse ? coeff(x,n) : mirror(x,n))];
                             odd[t] = original[base + stride[a] * (Inverse ? coeff(x+1,n) : mirror(x+1,n))];
                         }
-                        if (a == 0) {
-                            if constexpr (Inverse) sx(even, odd);
-                            else ax(even, odd);
-                        } else {
-                            if constexpr (Inverse) sz(even, odd, pairs);
-                            else az(even, odd, pairs);
-                        }
+                        if constexpr (Inverse) sz(even, odd, pairs);
+                        else if (a == 0) ax(even, odd);
+                        else az(even, odd, pairs);
                         for (int t = 0; t < tile && start+t < n; ++t) {
                             const int pos = Inverse ? start+t : coeff(start+t, n);
                             const int pair = 2 + t / 2;
@@ -188,7 +169,7 @@ template<class T> void gpu_inverse_level(std::vector<T>& data,const WaltzConfig&
             for(int row=0;row<16;++row) {
                 T e[32],o[32];
                 for(int lane=0;lane<32;++lane) { e[lane]=shared[k*1024+row*64+2*lane];o[lane]=shared[k*1024+row*64+2*lane+1]; }
-                sx(e,o);
+                sz(e,o,32);
                 for(int lane=0;lane<32;++lane) { xy[row][2*lane]=e[lane];xy[row][2*lane+1]=o[lane]; }
             }
             for(int col=4;col<60&&int(bx)+col-4<int(n.dimx);++col) {

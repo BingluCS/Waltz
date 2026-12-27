@@ -66,30 +66,30 @@ __device__ inline bool within(double a, double b, double bound) {
 
 template <class T>
 struct Emit {
-    const T* original;
+    const T* input;
     double bound;
     T native_bound;
-    unsigned* count;
-    uint32_t* indices;
-    T* errors;
-    unsigned capacity;
+    unsigned* num_pwe;
+    uint32_t* pwe_index;
+    T* pwe_error;
+    unsigned pwe_capacity;
     unsigned* invalid;
 
     __device__ __forceinline__ void operator()(T value, size_t i) const {
-        check(value, original[i], i);
+        check(value, input[i], i);
     }
 
     __device__ __forceinline__ void pair(T left, T right, size_t i) const {
         if constexpr (std::is_same_v<T, float>) {
-            if ((reinterpret_cast<uintptr_t>(original + i) & 7u) == 0) {
-                const float2 refs = *reinterpret_cast<const float2*>(original + i);
+            if ((reinterpret_cast<uintptr_t>(input + i) & 7u) == 0) {
+                const float2 refs = *reinterpret_cast<const float2*>(input + i);
                 check(left, refs.x, i);
                 check(right, refs.y, i + 1);
                 return;
             }
         }
-        check(left, original[i], i);
-        check(right, original[i + 1], i + 1);
+        check(left, input[i], i);
+        check(right, input[i + 1], i + 1);
     }
 
     __device__ __forceinline__ void check(T value, T ref, size_t i) const {
@@ -101,10 +101,10 @@ struct Emit {
             atomicOr(invalid, 1U);
             return;
         }
-        const unsigned slot = atomicAdd(count, 1U);
-        if (slot < capacity) {
-            indices[slot] = uint32_t(i);
-            errors[slot] = err;
+        const unsigned slot = atomicAdd(num_pwe, 1U);
+        if (slot < pwe_capacity) {
+            pwe_index[slot] = uint32_t(i);
+            pwe_error[slot] = err;
         }
     }
 };
@@ -178,10 +178,10 @@ WALTZ::gpu::Error write_pairs(const uint32_t* keys, const T* vals, uint32_t coun
 }
 
 template <typename T>
-__global__ void apply(T* output, const uint32_t* indices, const T* errors, uint32_t n) {
+__global__ void apply(T* output, const uint32_t* pwe_index, const T* pwe_error, uint32_t num_pwe) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-        output[indices[i]] -= errors[i];
+    if (i < num_pwe)
+        output[pwe_index[i]] -= pwe_error[i];
 }
 
 } // namespace WALTZ::native_repairs
@@ -214,12 +214,12 @@ __device__ inline uint32_t packed_word(const U* values, unsigned count, unsigned
 }
 
 template <class T>
-__global__ void encode_groups(const unsigned* keys, const T* values,
-                              unsigned total, uint8_t* slots, unsigned* sizes) {
+__global__ void encode_groups(const unsigned* pwe_index, const T* pwe_error,
+                              unsigned num_pwe, uint8_t* slots, unsigned* sizes) {
     const unsigned group = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const unsigned first = group * block;
-    const unsigned count = min(block, total - first);
+    const unsigned count = min(block, num_pwe - first);
     const unsigned lane = tid % lanes;
     const unsigned warp = tid / lanes;
 
@@ -228,8 +228,8 @@ __global__ void encode_groups(const unsigned* keys, const T* values,
     __shared__ Stats warps[block / lanes];
     __shared__ Desc spec;
 
-    const T sample = tid < count ? values[first + tid] : T(0);
-    const unsigned gap = (tid && tid < count) ? (keys[first + tid] - keys[first + tid - 1] - 1) : 0;
+    const T sample = tid < count ? pwe_error[first + tid] : T(0);
+    const unsigned gap = (tid && tid < count) ? (pwe_index[first + tid] - pwe_index[first + tid - 1] - 1) : 0;
     if (tid) gaps[tid - 1] = gap;
 
     const Word<T> bits = raw(sample);
@@ -254,7 +254,7 @@ __global__ void encode_groups(const unsigned* keys, const T* values,
     __syncthreads();
 
     uint8_t* record = slots + size_t(group) * slot_bytes<T>;
-    if (!tid) header<T>(record, desc, keys[first]);
+    if (!tid) header<T>(record, desc, pwe_index[first]);
     uint8_t* payload = record + 8 + sizeof(T);
     const unsigned gap_bytes = bitbytes(count - 1, desc.gap_width);
     const unsigned value_bytes = bitbytes(count, desc.value_width);
@@ -325,22 +325,22 @@ __global__ void assemble(const uint8_t* slots, const unsigned* offsets, uint8_t*
 }
 
 template <class T>
-__global__ void apply(T* output, const uint8_t* section, unsigned total,
-                      unsigned bytes, unsigned volume) {
+__global__ void apply(T* output, const uint8_t* pwe_section, unsigned num_pwe,
+                      unsigned pwe_bytes, unsigned n) {
     const unsigned group = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid % lanes;
     const unsigned warp = tid / lanes;
-    const unsigned count = min(block, total - group * block);
-    const unsigned num_groups = groups(total);
-    if (bytes < 4 * num_groups) return;
+    const unsigned count = min(block, num_pwe - group * block);
+    const unsigned num_groups = groups(num_pwe);
+    if (pwe_bytes < 4 * num_groups) return;
 
-    const unsigned offset = unsigned(get(section + 4 * group, 4));
-    const unsigned end = group + 1 < num_groups ? unsigned(get(section + 4 * (group + 1), 4)) : bytes;
-    if (offset < 4 * num_groups || end > bytes || offset > end || end - offset < 8 + sizeof(T))
+    const unsigned offset = unsigned(get(pwe_section + 4 * group, 4));
+    const unsigned end = group + 1 < num_groups ? unsigned(get(pwe_section + 4 * (group + 1), 4)) : pwe_bytes;
+    if (offset < 4 * num_groups || end > pwe_bytes || offset > end || end - offset < 8 + sizeof(T))
         return;
 
-    const uint8_t* record = section + offset;
+    const uint8_t* record = pwe_section + offset;
     const Desc desc = descriptor<T>(record);
     if (record[7] || desc.gap_width > 32 || !desc.value_width ||
         desc.value_width + desc.shift > 8 * sizeof(T) ||
@@ -361,7 +361,7 @@ __global__ void apply(T* output, const uint8_t* section, unsigned total,
 
     unsigned idx = unsigned(get(record, 4)) + step;
     for (unsigned w = 0; w < warp; ++w) idx += warp_sums[w];
-    if (tid >= count || idx >= volume) return;
+    if (tid >= count || idx >= n) return;
     output[idx] -= restore<T>(unpack(values, tid, desc.value_width), desc);
 }
 

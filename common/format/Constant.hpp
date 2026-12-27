@@ -29,41 +29,41 @@ WALTZ_CONSTANT_HD inline void put32(unsigned char* dst, uint32_t value) {
 }
 
 template <class T>
-WALTZ_CONSTANT_HD inline void pack(unsigned char* dst, T value, uint32_t nx, uint32_t ny, uint32_t nz) {
+WALTZ_CONSTANT_HD inline void pack(unsigned char* archive, T value, uint32_t nx, uint32_t ny, uint32_t nz) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
-    dst[0] = std::is_same_v<T, float> ? 0xc0 : 0xc4;
-    dst[1] = 'C';
-    dst[2] = 'S';
-    dst[3] = 'T';
-    put32(dst + 4, nx);
-    for (unsigned i = 8; i < 24; ++i) dst[i] = 0;
+    archive[0] = std::is_same_v<T, float> ? 0xc0 : 0xc4;
+    archive[1] = 'C';
+    archive[2] = 'S';
+    archive[3] = 'T';
+    put32(archive + 4, nx);
+    for (unsigned i = 8; i < 24; ++i) archive[i] = 0;
     if constexpr (std::is_same_v<T, float>) {
         uint32_t bits;
         memcpy(&bits, &value, sizeof(T));
-        put32(dst + 16, bits);
+        put32(archive + 16, bits);
     } else {
         uint64_t bits;
         memcpy(&bits, &value, sizeof(T));
-        put32(dst + 16, uint32_t(bits));
-        put32(dst + 20, uint32_t(bits >> 32));
+        put32(archive + 16, uint32_t(bits));
+        put32(archive + 20, uint32_t(bits >> 32));
     }
-    put32(dst + 24, ny);
-    put32(dst + 28, nz);
+    put32(archive + 24, ny);
+    put32(archive + 28, nz);
 }
 
 #undef WALTZ_CONSTANT_HD
 
 template <class T>
-inline T unpack(const unsigned char* src, uint32_t nx, uint32_t ny, uint32_t nz) {
+inline T unpack(const unsigned char* archive, uint32_t nx, uint32_t ny, uint32_t nz) {
     using Word = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
     Word bits = 0;
     for (unsigned i = 0; i < sizeof(T); ++i)
-        bits |= Word(src[16 + i]) << (8 * i);
+        bits |= Word(archive[16 + i]) << (8 * i);
     T value;
     std::memcpy(&value, &bits, sizeof(T));
     unsigned char expected[size];
     pack(expected, value, nx, ny, nz);
-    if (!std::isfinite(value) || std::memcmp(src, expected, size) != 0)
+    if (!std::isfinite(value) || std::memcmp(archive, expected, size) != 0)
         throw std::runtime_error("Waltz: invalid constant archive, type or dimensions");
     return value;
 }

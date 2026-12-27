@@ -37,13 +37,13 @@ __device__ __forceinline__ uint32_t group_lookback(unsigned long long* desc, uin
 }
 
 __device__ __forceinline__ uint32_t morton_block_index(
-    uint32_t pos, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z) {
+    uint32_t pos, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_depth) {
     const uint32_t blocks_x = (nx + 15u) / 16u;
     const uint32_t blocks_y = (ny + 15u) / 16u;
     const uint32_t stridez = nx * ny;
-    const uint32_t zb = (pos / stridez) / block_z;
-    const uint32_t dz = min(block_z, nz - zb * block_z);
-    pos -= zb * block_z * stridez;
+    const uint32_t zb = (pos / stridez) / block_depth;
+    const uint32_t dz = min(block_depth, nz - zb * block_depth);
+    pos -= zb * block_depth * stridez;
 
     const uint32_t yb = (pos / (nx * dz)) / 16u;
     const uint32_t dy = min(16u, ny - yb * 16u);
@@ -53,23 +53,23 @@ __device__ __forceinline__ uint32_t morton_block_index(
 
 __device__ __forceinline__ void mark_active_blocks(
     uint32_t* active_blocks, uint32_t begin, uint32_t end,
-    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z) {
-    if (((nx | ny) & 15u) == 0u && nz % block_z == 0u) {
-        atomicOr(active_blocks + (begin >> 8u) / block_z, 1u);
+    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_depth) {
+    if (((nx | ny) & 15u) == 0u && nz % block_depth == 0u) {
+        atomicOr(active_blocks + (begin >> 8u) / block_depth, 1u);
         return;
     }
-    const uint32_t first = morton_block_index(begin, nx, ny, nz, block_z);
-    const uint32_t last = morton_block_index(end, nx, ny, nz, block_z);
+    const uint32_t first = morton_block_index(begin, nx, ny, nz, block_depth);
+    const uint32_t last = morton_block_index(end, nx, ny, nz, block_depth);
     for (uint32_t idx = first; idx <= last; ++idx)
         atomicOr(active_blocks + idx, 1u);
 }
 
 __global__ __launch_bounds__(TPB, 3) void encode_kernel(
-    const uint8_t* __restrict__ input, uint32_t input_bytes, const uint32_t* __restrict__ sign_bitmap,
+    const uint8_t* __restrict__ mag_data, uint32_t mag_bytes_total, const uint32_t* __restrict__ signs,
     uint8_t* __restrict__ slots, uint8_t* __restrict__ sign_slots, uint8_t* __restrict__ meta,
-    uint8_t* __restrict__ cmpdata, unsigned int* __restrict__ group_done,
-    unsigned long long* __restrict__ group_carry, unsigned long long* ticket, uint32_t* archive_bytes) {
-    const uint32_t chunks = input_bytes / CS + (input_bytes % CS != 0U);
+    uint8_t* __restrict__ wzp_data, unsigned int* __restrict__ group_done,
+    unsigned long long* __restrict__ group_carry, unsigned long long* ticket, uint32_t* wzp_bytes) {
+    const uint32_t chunks = mag_bytes_total / CS + (mag_bytes_total % CS != 0U);
     __shared__ __align__(16) long long storage[(CS + TEMP_BYTES) / sizeof(long long)];
     constexpr int counter_slot = (CS + TEMP_BYTES) / sizeof(long long) - 2 - WS;
     auto* const raw = reinterpret_cast<uint8_t*>(storage);
@@ -85,10 +85,10 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
         if (chunk >= chunks) return;
 
         const uint32_t base = chunk * CS;
-        const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), input_bytes - base);
+        const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), mag_bytes_total - base);
         uint32_t any = 0;
-        if ((reinterpret_cast<uintptr_t>(input) & 15U) == 0U) {
-            const auto* source128 = reinterpret_cast<const uint4*>(input + base);
+        if ((reinterpret_cast<uintptr_t>(mag_data) & 15U) == 0U) {
+            const auto* source128 = reinterpret_cast<const uint4*>(mag_data + base);
             auto* shared128 = reinterpret_cast<uint4*>(raw);
             for (uint32_t i = threadIdx.x; i < raw_bytes / 16u; i += blockDim.x) {
                 const uint4 value = source128[i];
@@ -97,13 +97,13 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
             }
             const uint32_t extra = raw_bytes & 15u;
             if (threadIdx.x < extra) {
-                const uint8_t value = input[base + raw_bytes - extra + threadIdx.x];
+                const uint8_t value = mag_data[base + raw_bytes - extra + threadIdx.x];
                 raw[raw_bytes - extra + threadIdx.x] = value;
                 any |= value;
             }
         } else {
             for (uint32_t i = threadIdx.x; i < raw_bytes; i += blockDim.x) {
-                const uint8_t value = input[base + i];
+                const uint8_t value = mag_data[base + i];
                 raw[i] = value;
                 any |= value;
             }
@@ -135,7 +135,7 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
             nz_mask = (nz_mask & 65535u) | (nz_mask >> 15u);
             local_nnz = __popc(nz_mask);
             if (nz_mask) {
-                uint32_t neg = (sign_bitmap[base / 64u + tid / 2u] >> ((tid % 2u) * 16u)) & nz_mask;
+                uint32_t neg = (signs[base / 64u + tid / 2u] >> ((tid % 2u) * 16u)) & nz_mask;
                 if (nz_mask == 65535u) {
                     local_negative = neg;
                 } else {
@@ -167,7 +167,7 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
             if (stored_bytes >= raw_bytes || stored_bytes >= 16383u) {
                 stored_raw = true;
                 stored_bytes = raw_bytes;
-                encoded = input + base;
+                encoded = mag_data + base;
             }
         }
 
@@ -217,8 +217,8 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
             __shared__ uint32_t group_offset;
             __shared__ unsigned group_mask;
 
-            auto* const group_offsets = reinterpret_cast<uint32_t*>(cmpdata);
-            uint8_t* const payload = cmpdata + sizeof(uint32_t) * ((chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS);
+            auto* const group_offsets = reinterpret_cast<uint32_t*>(wzp_data);
+            uint8_t* const payload = wzp_data + sizeof(uint32_t) * ((chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS);
             const uint32_t group = chunk / GROUP_CHUNKS;
             const uint32_t first = group * GROUP_CHUNKS;
             const uint32_t group_count = min(GROUP_CHUNKS, chunks - first);
@@ -228,7 +228,7 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
                 uint32_t bytes = 0;
                 if (lane < group_count) {
                     const uint32_t meta_word = load_meta24(meta, first + lane);
-                    const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), input_bytes - (first + lane) * CS);
+                    const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), mag_bytes_total - (first + lane) * CS);
                     bytes = decode_mag_bytes(meta_word, chunk_raw) + decode_sign_bytes(meta_word);
                 }
                 const uint32_t mask = __ballot_sync(0xffffffffU, bytes != 0);
@@ -246,7 +246,7 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
                     group_offset = group_lookback(group_carry, group, inclusive + header);
                     group_offsets[group] = mask ? group_offset : UINT32_MAX;
                     if (first + group_count == chunks)
-                        *archive_bytes = uint32_t(payload - cmpdata) + group_offset + inclusive + header;
+                        *wzp_bytes = uint32_t(payload - wzp_data) + group_offset + inclusive + header;
                 }
             }
             __syncthreads();
@@ -256,7 +256,7 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
             if (group_prefix[group_count] != 0U && local < group_count) {
                 const uint32_t member_chunk = first + local;
                 const uint32_t meta_word = load_meta24(meta, member_chunk);
-                const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), input_bytes - member_chunk * CS);
+                const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), mag_bytes_total - member_chunk * CS);
                 const uint32_t mag_bytes = decode_mag_bytes(meta_word, chunk_raw);
                 const uint32_t sign_bytes = decode_sign_bytes(meta_word);
                 uint8_t* record = payload + group_offset;
@@ -295,12 +295,12 @@ __global__ __launch_bounds__(TPB, 3) void encode_kernel(
 
 template <typename T>
 __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
-    const uint8_t* __restrict__ cmpdata, uint32_t chunks, uint32_t groups, uint32_t output_bytes,
-    T* __restrict__ output, const uint32_t* __restrict__ offsets, T q,
-    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_z,
+    const uint8_t* __restrict__ wzp_data, uint32_t chunks, uint32_t groups, uint32_t mag_bytes_total,
+    T* __restrict__ coefficients, const uint32_t* __restrict__ offsets, T q,
+    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_depth,
     T* coarse = nullptr, LowRouting route = LowRouting::Linear,
     StoreLayout layout = StoreLayout::General, uint32_t* active_blocks = nullptr) {
-    const CoefficientTarget<T> target{output, coarse, dim3(nx, ny, nz), route};
+    const CoefficientTarget<T> target{coefficients, coarse, dim3(nx, ny, nz), route};
     __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
     auto* const encoded = reinterpret_cast<uint8_t*>(storage);
     uint8_t* const expanded = encoded + CS;
@@ -309,17 +309,17 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     const uint32_t chunk = blockIdx.x;
     if (chunk >= chunks) return;
 
-    const auto* group_offsets = reinterpret_cast<const uint32_t*>(cmpdata);
+    const auto* group_offsets = reinterpret_cast<const uint32_t*>(wzp_data);
     const uint32_t group = chunk / GROUP_CHUNKS;
     const uint32_t local = chunk % GROUP_CHUNKS;
     const uint32_t group_off = group_offsets[group];
     const auto* body = reinterpret_cast<const uint8_t*>(group_offsets + groups);
-    const uint8_t* record = group_off == UINT32_MAX ? cmpdata : body + group_off;
+    const uint8_t* record = group_off == UINT32_MAX ? wzp_data : body + group_off;
     const unsigned mask = group_off == UINT32_MAX ? 0u : (uint32_t(record[0]) | (uint32_t(record[1]) << 8));
     const uint8_t* metadata = record + 2;
     const uint8_t* payload = metadata + 3 * __popc(mask);
     const uint32_t base = chunk * CS;
-    const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), output_bytes - base);
+    const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), mag_bytes_total - base);
 
     const unsigned active_before = __popc(mask & ((1u << local) - 1));
     const uint32_t meta_word = (mask & (1u << local)) ? load_meta24(metadata, active_before) : 0u;
@@ -351,8 +351,8 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     const uint32_t elements = raw_bytes / sizeof(uint16_t);
     const uint32_t elem_base = base / sizeof(uint16_t);
     if (stored_bytes == 0) {
-        clear_decoded_chunk(target, output, offsets, expanded, elem_base, elements,
-                            nx, ny, nz, block_z, layout);
+        clear_decoded_chunk(target, coefficients, offsets, expanded, elem_base, elements,
+                            nx, ny, nz, block_depth, layout);
         return;
     }
 
@@ -369,7 +369,7 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
         if (subtile_pos < elements && ((active_mask >> subtile) & 1u)) {
             mark_active_blocks(active_blocks, elem_base + subtile_pos,
                                elem_base + min(elements, subtile_pos + 256u) - 1u,
-                               nx, ny, nz, block_z);
+                               nx, ny, nz, block_depth);
         }
     }
 
@@ -411,49 +411,48 @@ __global__ __launch_bounds__(TPB, 2048 / TPB) void decode_kernel(
     __syncthreads();
 
     store_decoded_chunk(target, mag, reinterpret_cast<const uint16_t*>(temp), offsets, expanded,
-                        q, elem_base, elements, nx, ny, nz, block_z, route, layout);
+                        q, elem_base, elements, nx, ny, nz, block_depth, route, layout);
 }
 
 } // namespace
 
-void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* archive,
-                uint8_t* work, uint32_t* bytes, gpu::Stream stream) {
+void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* wzp_data,
+                uint8_t* wzp_work, uint32_t* wzp_bytes, gpu::Stream stream) {
     const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
-    uint8_t* sign_slots = work + size_t(chunks) * CS;
-    uint8_t* metadata = sign_slots + size_t(chunks) * SIGN_SLOT_BYTES;
-    uint8_t* counters = metadata + align_bytes(chunks * 3, 256);
-    auto* done = reinterpret_cast<uint32_t*>(counters);
-    auto* carry = reinterpret_cast<unsigned long long*>(counters + align_bytes(groups * sizeof(uint32_t), 256));
-    unsigned long long* ticket = carry + groups;
+    uint8_t* sign_slots = wzp_work + size_t(chunks) * CS;
+    uint8_t* meta = sign_slots + size_t(chunks) * SIGN_SLOT_BYTES;
+    uint8_t* counters = meta + align_bytes(chunks * 3, 256);
+    auto* group_done = reinterpret_cast<uint32_t*>(counters);
+    auto* group_carry = reinterpret_cast<unsigned long long*>(counters + align_bytes(groups * sizeof(uint32_t), 256));
+    unsigned long long* ticket = group_carry + groups;
     constexpr unsigned blocks = 512;
 
-    gpu::check(cudaMemsetAsync(counters, 0, wzp_work_bytes(n) - (counters - work), stream));
+    gpu::check(cudaMemsetAsync(counters, 0, wzp_work_bytes(n) - (counters - wzp_work), stream));
     encode_kernel<<<blocks, TPB, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(mag), n * sizeof(uint16_t),
-        signs, work, sign_slots, metadata, archive, done, carry, ticket, bytes);
+        signs, wzp_work, sign_slots, meta, wzp_data, group_done, group_carry, ticket, wzp_bytes);
     gpu::check(cudaGetLastError());
 }
 
 template <class T>
-void wzp_decode(const void* archive, uint32_t n, T* output, const uint32_t* offsets, T q,
-                const dim3& dims, uint32_t bz, T* coarse, gpu::Stream stream,
+void wzp_decode(const void* wzp_data, uint32_t n, T* coefficients, const uint32_t* offsets, T q,
+                const dim3& dims, uint32_t block_depth, T* coarse, gpu::Stream stream,
                 uint32_t* active_blocks) {
     const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
     const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
-    const auto* input = static_cast<const uint8_t*>(archive);
-    const uint32_t bytes = n * sizeof(uint16_t);
-    const bool aligned_low = dims.x % 32 == 0 && dims.y % 32 == 0 && dims.z % (2 * bz) == 0;
+    const uint32_t mag_bytes_total = n * sizeof(uint16_t);
+    const bool aligned_low = dims.x % 32 == 0 && dims.y % 32 == 0 && dims.z % (2 * block_depth) == 0;
     const LowRouting route = !coarse ? LowRouting::Linear
                            : aligned_low ? LowRouting::PerMortonBlock
                            : LowRouting::PerElement;
-    const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % bz == 0;
-    const StoreLayout layout = (full && bz == 2) ? StoreLayout::RegularBz2
-                             : (full && bz == 16 && std::is_same_v<T, float>) ? StoreLayout::RegularBz16
+    const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % block_depth == 0;
+    const StoreLayout layout = (full && block_depth == 2) ? StoreLayout::RegularBz2
+                             : (full && block_depth == 16 && std::is_same_v<T, float>) ? StoreLayout::RegularBz16
                              : StoreLayout::General;
     decode_kernel<T><<<chunks, TPB, 0, stream>>>(
-        input, chunks, groups, bytes, output, offsets, q,
-        dims.x, dims.y, dims.z, bz, coarse, route, layout, active_blocks);
+        static_cast<const uint8_t*>(wzp_data), chunks, groups, mag_bytes_total, coefficients, offsets, q,
+        dims.x, dims.y, dims.z, block_depth, coarse, route, layout, active_blocks);
     gpu::check(cudaGetLastError());
 }
 

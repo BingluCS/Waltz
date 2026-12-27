@@ -25,8 +25,8 @@ using Error = WALTZ_GPU(Error_t);
 
 // The CLI already has the header in host memory.
 template<class T>
-size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
-                  T* d_decomp_data, Stream stream, const void* host_archive = nullptr);
+size_t decompress(const WaltzConfig& config, const char* archive, size_t bytes,
+                  T* output, Stream stream, const void* host_archive = nullptr);
 
 inline void check(Error status) {
     if (status != WALTZ_GPU(Success))

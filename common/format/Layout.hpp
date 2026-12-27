@@ -27,15 +27,15 @@ inline uint8_t wavelet_levels(uint32_t length) {
 }
 
 // Z depth of a 16 x 16 Morton block in the quantized coefficient array.
-inline uint32_t morton_depth(const WaltzConfig& c, bool dyadic, uint8_t levels_z) {
+inline uint32_t morton_depth(const WaltzConfig& config, bool dyadic, uint8_t lz) {
     if (dyadic) {
-        const uint32_t depth = ((c.dimz - 1) >> levels_z) + 1;
+        const uint32_t depth = ((config.dimz - 1) >> lz) + 1;
         return std::min(depth, 16u);
     }
-    if (c.dimz < 4) return c.dimz;
+    if (config.dimz < 4) return config.dimz;
 
-    const uint64_t total_blocks = ((uint64_t(c.dimx) + 15) / 16) * ((uint64_t(c.dimy) + 15) / 16);
-    const uint64_t full_blocks = uint64_t(c.dimx / 16) * (c.dimy / 16);
+    const uint64_t total_blocks = ((uint64_t(config.dimx) + 15) / 16) * ((uint64_t(config.dimy) + 15) / 16);
+    const uint64_t full_blocks = uint64_t(config.dimx / 16) * (config.dimy / 16);
     return (total_blocks - full_blocks) * 32 >= total_blocks ? 4u : 2u;
 }
 

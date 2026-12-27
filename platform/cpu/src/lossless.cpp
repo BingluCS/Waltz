@@ -334,9 +334,9 @@ inline bool decode_bitplanes(const uint8_t* src, uint32_t bytes, uint32_t count,
     return literals == end;
 }
 
-static size_t encode_groups(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* out) {
+static size_t encode_groups(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* wzp_data) {
     const uint32_t num_groups = (n + 131071u) / 131072u;
-    uint8_t* body = out + 4 * size_t(num_groups);
+    uint8_t* body = wzp_data + 4 * size_t(num_groups);
     uint8_t* cursor = body;
     alignas(32) uint8_t encoded_planes[16384];
     alignas(32) uint16_t padded_tail[8192];
@@ -402,7 +402,7 @@ static size_t encode_groups(const uint16_t* mag, const uint32_t* signs, uint32_t
 
         if (chunk_mask && size_t(group_start - body) >= UINT32_MAX)
             throw std::runtime_error("WZP offset overflow");
-        store_unaligned<uint32_t>(out + 4 * g, chunk_mask ? uint32_t(group_start - body) : ~0u);
+        store_unaligned<uint32_t>(wzp_data + 4 * g, chunk_mask ? uint32_t(group_start - body) : ~0u);
         if (chunk_mask) {
             const uint32_t header_bytes = 2 + num_active_chunks * 3;
             std::memmove(group_start + header_bytes, group_start, size_t(cursor - group_start));
@@ -411,10 +411,10 @@ static size_t encode_groups(const uint16_t* mag, const uint32_t* signs, uint32_t
             cursor += header_bytes;
         }
     }
-    return size_t(cursor - out);
+    return size_t(cursor - wzp_data);
 }
 
-bool decode_groups(const uint8_t* in, uint32_t n, uint16_t* mag, uint32_t* signs) {
+bool decode_groups(const uint8_t* wzp_data, uint32_t n, uint16_t* mag, uint32_t* signs) {
     int invalid = 0;
     const uint32_t num_groups = (n + 131071u) / 131072u;
     alignas(32) uint16_t padded_tail[8192];
@@ -423,14 +423,14 @@ bool decode_groups(const uint8_t* in, uint32_t n, uint16_t* mag, uint32_t* signs
 #pragma omp parallel for schedule(static) private(padded_tail) reduction(| : invalid)
 #endif
     for (uint32_t g = 0; g < num_groups; ++g) {
-        const uint32_t group_offset = load_unaligned<uint32_t>(in + 4 * g);
+        const uint32_t group_offset = load_unaligned<uint32_t>(wzp_data + 4 * g);
         const uint32_t group_base = g * 131072u;
         const uint32_t group_count = std::min(n - group_base, 131072u);
         std::memset(mag + group_base, 0, group_count * sizeof(uint16_t));
         std::memset(signs + group_base / 32, 0, sizeof(uint32_t) * ((group_count + 31) / 32));
 
         if (group_offset != ~0u) {
-            const uint8_t* records = in + 4 * size_t(num_groups) + group_offset + 2;
+            const uint8_t* records = wzp_data + 4 * size_t(num_groups) + group_offset + 2;
             uint32_t chunk_mask = load_unaligned<uint16_t>(records - 2);
             const uint8_t* cursor = records + 3 * popcount32(chunk_mask);
 
@@ -521,37 +521,37 @@ uint64_t wzp_work_bytes(uint32_t n) {
     return num_groups * (group_stride + sizeof(uint32_t));
 }
 
-size_t wzp_encode(const uint16_t* mag, const uint32_t* sign, uint32_t n,
-                  uint8_t* out, size_t cap, uint8_t* work) {
+size_t wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n,
+                  uint8_t* wzp_data, size_t capacity, uint8_t* wzp_work) {
     if (!n) return 0;
-    if (!mag || !sign || !out || !cap) throw std::runtime_error("invalid WZP buffers");
+    if (!mag || !signs || !wzp_data || !capacity) throw std::runtime_error("invalid WZP buffers");
     const size_t limit = wzp_max_bytes(n);
     const uint32_t num_groups = uint32_t((size_t(n) + 131071) / 131072);
     if (omp_get_max_threads() == 1 || num_groups < 2) {
-        uint8_t* dst = cap < limit ? work : out;
-        const size_t len = encode_groups(mag, sign, n, dst);
-        if (len > cap || len > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
-        if (dst != out) std::memcpy(out, dst, len);
-        return len;
+        uint8_t* dst = capacity < limit ? wzp_work : wzp_data;
+        const size_t wzp_bytes = encode_groups(mag, signs, n, dst);
+        if (wzp_bytes > capacity || wzp_bytes > UINT32_MAX) throw std::runtime_error("insufficient WZP capacity");
+        if (dst != wzp_data) std::memcpy(wzp_data, dst, wzp_bytes);
+        return wzp_bytes;
     }
 
-    if (cap < 4 * size_t(num_groups)) throw std::runtime_error("insufficient WZP capacity");
-    auto* sizes = reinterpret_cast<uint32_t*>(work + size_t(num_groups) * group_stride);
+    if (capacity < 4 * size_t(num_groups)) throw std::runtime_error("insufficient WZP capacity");
+    auto* sizes = reinterpret_cast<uint32_t*>(wzp_work + size_t(num_groups) * group_stride);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (uint32_t g = 0; g < num_groups; ++g) {
         const uint32_t group_base = g * 131072u;
         sizes[g] = uint32_t(encode_groups(
-            mag + group_base, sign + group_base / 32,
-            std::min(n - group_base, 131072u), work + group_stride * g) - 4);
+            mag + group_base, signs + group_base / 32,
+            std::min(n - group_base, 131072u), wzp_work + group_stride * g) - 4);
     }
 
     uint64_t payload_bytes = 0;
     for (uint32_t g = 0; g < num_groups; ++g) {
-        store_unaligned<uint32_t>(out + 4 * g, sizes[g] ? uint32_t(payload_bytes) : ~0u);
+        store_unaligned<uint32_t>(wzp_data + 4 * g, sizes[g] ? uint32_t(payload_bytes) : ~0u);
         payload_bytes += sizes[g];
-        if (payload_bytes > std::min<size_t>(cap, UINT32_MAX) - 4 * size_t(num_groups))
+        if (payload_bytes > std::min<size_t>(capacity, UINT32_MAX) - 4 * size_t(num_groups))
             throw std::runtime_error("insufficient WZP capacity");
     }
 #ifdef _OPENMP
@@ -559,18 +559,19 @@ size_t wzp_encode(const uint16_t* mag, const uint32_t* sign, uint32_t n,
 #endif
     for (uint32_t g = 0; g < num_groups; ++g) {
         if (sizes[g]) {
-            const uint32_t offset = load_unaligned<uint32_t>(out + 4 * g);
-            std::memcpy(out + 4 * size_t(num_groups) + offset, work + group_stride * g + 4, sizes[g]);
+            const uint32_t offset = load_unaligned<uint32_t>(wzp_data + 4 * g);
+            std::memcpy(wzp_data + 4 * size_t(num_groups) + offset, wzp_work + group_stride * g + 4, sizes[g]);
         }
     }
     return 4 * size_t(num_groups) + payload_bytes;
 }
 
-void wzp_decode(const uint8_t* in, size_t bytes, uint32_t n, uint16_t* mag, uint32_t* sign) {
-    if (!n && !bytes) return;
-    if (!n || !in || !mag || !sign || bytes > wzp_max_bytes(n) || !WALTZ::planes::valid_directory(in, bytes, n))
+void wzp_decode(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n, uint16_t* mag, uint32_t* signs) {
+    if (!n && !wzp_bytes) return;
+    if (!n || !wzp_data || !mag || !signs || wzp_bytes > wzp_max_bytes(n) ||
+        !WALTZ::planes::valid_directory(wzp_data, wzp_bytes, n))
         throw std::runtime_error("invalid sparse bitplane stream");
-    if (!decode_groups(in, n, mag, sign))
+    if (!decode_groups(wzp_data, n, mag, signs))
         throw std::runtime_error("invalid sparse bitplane payload");
 }
 

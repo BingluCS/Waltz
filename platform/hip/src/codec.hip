@@ -6,7 +6,7 @@ namespace WALTZ {
 // queue encodes WZP and places its payload length beside the repair counts.
 template<class Verify>
 static void encode_and_verify(const uint16_t* mag, const uint32_t* signs, uint32_t n,
-                              uint8_t* archive, uint8_t* work, unsigned* counters,
+                              uint8_t* wzp_data, uint8_t* wzp_work, unsigned* device_counts,
                               Verify verify, gpu::Stream stream, gpu::Timer* timers) {
     const gpu::Stream auxiliary = storage.stream;
     gpu::Timer& wzp = timers[2];
@@ -16,7 +16,7 @@ static void encode_and_verify(const uint16_t* mag, const uint32_t* signs, uint32
     // Keep both encoder queue markers even without reporting. DTK uses them
     // to submit short overlapping encodes promptly.
     wzp.start(auxiliary);
-    lossless::wzp_encode(mag, signs, n, archive, work, counters + 3, auxiliary);
+    lossless::wzp_encode(mag, signs, n, wzp_data, wzp_work, device_counts + 3, auxiliary);
     wzp.record_stop(auxiliary);
     gpu::check(hipEventRecord(timers[4].end, auxiliary));
 

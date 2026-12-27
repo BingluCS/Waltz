@@ -211,10 +211,10 @@ template bool quantize(double*, uint32_t, double, double, int32_t*) noexcept;
 namespace {
 
 bool valid_morton_block(const uint16_t* rank, const uint16_t* mag,
-                        const uint32_t* sign, size_t sign_base, const void* output,
+                        const uint32_t* signs, size_t sign_base, const void* output,
                         size_t stridey, size_t stridez,
                         uint32_t nx, uint32_t ny, uint32_t nz, uint32_t min_width) {
-    if (!rank || !mag || !sign || !output ||
+    if (!rank || !mag || !signs || !output ||
         nx < min_width || nx > 16 || ny == 0 || ny > 16 || nz == 0 || nz > 32 || stridey < nx)
         return false;
     const size_t max_size = std::numeric_limits<size_t>::max();
@@ -226,18 +226,18 @@ bool valid_morton_block(const uint16_t* rank, const uint16_t* mag,
 
 template <class T>
 void decode_morton_tail(const uint16_t* rank, const uint16_t* mag,
-                        const uint32_t* sign, size_t sign_base, T* output,
+                        const uint32_t* signs, size_t sign_base, T* output,
                         uint32_t first_x, uint32_t nx, T q) {
     for (uint32_t x = first_x; x != nx; ++x) {
         const size_t index = sign_base + rank[x];
         const T value = T(mag[rank[x]]) * q;
-        output[x] = ((sign[index >> 5u] >> (index & 31u)) & 1u) ? -value : value;
+        output[x] = ((signs[index >> 5u] >> (index & 31u)) & 1u) ? -value : value;
     }
 }
 
 #ifdef __AVX2__
 void decode_morton_f32(const uint16_t* rank, const uint16_t* mag,
-                       const uint32_t* sign, size_t sign_base,
+                       const uint32_t* signs, size_t sign_base,
                        float* output, size_t stridey, size_t stridez,
                        uint32_t nx, uint32_t ny, uint32_t nz, float q) {
     const __m256 scale = _mm256_set1_ps(q);
@@ -247,7 +247,7 @@ void decode_morton_f32(const uint16_t* rank, const uint16_t* mag,
     const __m256i bit_base = _mm256_set1_epi32(static_cast<int>(sign_base & 31u));
     const __m256i low5 = _mm256_set1_epi32(31);
     const __m256i high16 = _mm256_set1_epi32(16);
-    const uint32_t* const signs = sign + (sign_base >> 5u);
+    const uint32_t* const block_signs = signs + (sign_base >> 5u);
 
     for (uint32_t z = 0; z != nz; ++z) {
         for (uint32_t y = 0; y != ny; ++y) {
@@ -263,19 +263,19 @@ void decode_morton_f32(const uint16_t* rank, const uint16_t* mag,
                 values = _mm256_and_si256(_mm256_srlv_epi32(values, shift), low16);
                 const __m256i positions = _mm256_add_epi32(indices, bit_base);
                 const __m256i words = _mm256_i32gather_epi32(
-                    reinterpret_cast<const int*>(signs), _mm256_srli_epi32(positions, 5), 4);
+                    reinterpret_cast<const int*>(block_signs), _mm256_srli_epi32(positions, 5), 4);
                 const __m256i bits = _mm256_srlv_epi32(words, _mm256_and_si256(positions, low5));
                 const __m256i negative = _mm256_slli_epi32(bits, 31);
                 const __m256 value = _mm256_mul_ps(_mm256_cvtepi32_ps(values), scale);
                 _mm256_storeu_ps(dst + x, _mm256_xor_ps(value, _mm256_castsi256_ps(negative)));
             }
-            decode_morton_tail(rank_line, mag, sign, sign_base, dst, x, nx, q);
+            decode_morton_tail(rank_line, mag, signs, sign_base, dst, x, nx, q);
         }
     }
 }
 
 void decode_morton_f64(const uint16_t* rank, const uint16_t* mag,
-                       const uint32_t* sign, size_t sign_base,
+                       const uint32_t* signs, size_t sign_base,
                        double* output, size_t stridey, size_t stridez,
                        uint32_t nx, uint32_t ny, uint32_t nz, double q) {
     const __m256d scale = _mm256_set1_pd(q);
@@ -286,7 +286,7 @@ void decode_morton_f64(const uint16_t* rank, const uint16_t* mag,
     const __m128i low5 = _mm_set1_epi32(31);
     const __m128i high16 = _mm_set1_epi32(16);
     const __m128i one = _mm_set1_epi32(1);
-    const uint32_t* const signs = sign + (sign_base >> 5u);
+    const uint32_t* const block_signs = signs + (sign_base >> 5u);
 
     for (uint32_t z = 0; z != nz; ++z) {
         for (uint32_t y = 0; y != ny; ++y) {
@@ -302,13 +302,13 @@ void decode_morton_f64(const uint16_t* rank, const uint16_t* mag,
                 values = _mm_and_si128(_mm_srlv_epi32(values, shift), low16);
                 const __m128i positions = _mm_add_epi32(indices, bit_base);
                 const __m128i words = _mm_i32gather_epi32(
-                    reinterpret_cast<const int*>(signs), _mm_srli_epi32(positions, 5), 4);
+                    reinterpret_cast<const int*>(block_signs), _mm_srli_epi32(positions, 5), 4);
                 const __m128i bits = _mm_and_si128(_mm_srlv_epi32(words, _mm_and_si128(positions, low5)), one);
                 const __m256i negative = _mm256_slli_epi64(_mm256_cvtepi32_epi64(bits), 63);
                 const __m256d value = _mm256_mul_pd(_mm256_cvtepi32_pd(values), scale);
                 _mm256_storeu_pd(dst + x, _mm256_xor_pd(value, _mm256_castsi256_pd(negative)));
             }
-            decode_morton_tail(rank_line, mag, sign, sign_base, dst, x, nx, q);
+            decode_morton_tail(rank_line, mag, signs, sign_base, dst, x, nx, q);
         }
     }
 }
@@ -317,13 +317,13 @@ void decode_morton_f64(const uint16_t* rank, const uint16_t* mag,
 } // namespace
 
 bool morton_decode(const uint16_t* rank, const uint16_t* mag,
-                   const uint32_t* sign, size_t sign_base, float* output,
+                   const uint32_t* signs, size_t sign_base, float* output,
                    size_t stridey, size_t stridez,
                    uint32_t nx, uint32_t ny, uint32_t nz, float q) {
-    if (!valid_morton_block(rank, mag, sign, sign_base, output, stridey, stridez, nx, ny, nz, 8))
+    if (!valid_morton_block(rank, mag, signs, sign_base, output, stridey, stridez, nx, ny, nz, 8))
         return false;
 #ifdef __AVX2__
-    decode_morton_f32(rank, mag, sign, sign_base, output, stridey, stridez, nx, ny, nz, q);
+    decode_morton_f32(rank, mag, signs, sign_base, output, stridey, stridez, nx, ny, nz, q);
     return true;
 #else
     (void)q;
@@ -332,13 +332,13 @@ bool morton_decode(const uint16_t* rank, const uint16_t* mag,
 }
 
 bool morton_decode(const uint16_t* rank, const uint16_t* mag,
-                   const uint32_t* sign, size_t sign_base, double* output,
+                   const uint32_t* signs, size_t sign_base, double* output,
                    size_t stridey, size_t stridez,
                    uint32_t nx, uint32_t ny, uint32_t nz, double q) {
-    if (!valid_morton_block(rank, mag, sign, sign_base, output, stridey, stridez, nx, ny, nz, 4))
+    if (!valid_morton_block(rank, mag, signs, sign_base, output, stridey, stridez, nx, ny, nz, 4))
         return false;
 #ifdef __AVX2__
-    decode_morton_f64(rank, mag, sign, sign_base, output, stridey, stridez, nx, ny, nz, q);
+    decode_morton_f64(rank, mag, signs, sign_base, output, stridey, stridez, nx, ny, nz, q);
     return true;
 #else
     (void)q;
@@ -350,14 +350,14 @@ bool morton_decode(const uint16_t* rank, const uint16_t* mag,
 #ifdef __AVX2__
 
 template <class T>
-uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t block_depth, T q, T inv_q,
-                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
-                         uint32_t* qval, uint32_t* counts, uint8_t* active_blocks) {
-    const uint32_t n = uint32_t(cfg.num);
-    const size_t stridez = size_t(cfg.dimx) * cfg.dimy;
-    const uint32_t blocks_x = (cfg.dimx + 15) / 16;
-    const uint32_t blocks_y = (cfg.dimy + 15) / 16;
-    const uint32_t blocks_z = (cfg.dimz + block_depth - 1) / block_depth;
+uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_t block_depth, T q, T inv_q,
+                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* quant_index,
+                         uint32_t* quant_value, uint32_t* strip_counts, uint8_t* active_blocks) {
+    const uint32_t n = uint32_t(config.num);
+    const size_t stridez = size_t(config.dimx) * config.dimy;
+    const uint32_t blocks_x = (config.dimx + 15) / 16;
+    const uint32_t blocks_y = (config.dimy + 15) / 16;
+    const uint32_t blocks_z = (config.dimz + block_depth - 1) / block_depth;
     const uint32_t num_strips = blocks_y * blocks_z;
 
     int bad = 0;
@@ -373,22 +373,22 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t b
         for (uint32_t strip = 0; strip < num_strips; ++strip) {
             const uint32_t start_y = strip % blocks_y * 16;
             const uint32_t start_z = strip / blocks_y * block_depth;
-            const uint32_t extent_y = std::min(16u, cfg.dimy - start_y);
-            const uint32_t extent_z = std::min(block_depth, cfg.dimz - start_z);
-            const size_t out_start = stridez * start_z + size_t(start_y) * cfg.dimx * extent_z;
+            const uint32_t extent_y = std::min(16u, config.dimy - start_y);
+            const uint32_t extent_z = std::min(block_depth, config.dimz - start_z);
+            const size_t out_start = stridez * start_z + size_t(start_y) * config.dimx * extent_z;
             uint32_t outlier_count = 0;
 
             for (uint32_t z = 0; z < extent_z; ++z) {
-                const size_t offset = stridez * (start_z + z) + size_t(cfg.dimx) * start_y;
-                bad |= !quantize(data + offset, cfg.dimx * extent_y, q, inv_q, codes + offset);
+                const size_t offset = stridez * (start_z + z) + size_t(config.dimx) * start_y;
+                bad |= !quantize(data + offset, config.dimx * extent_y, q, inv_q, codes + offset);
             }
 
             if (!bad) {
-                for (uint32_t start_x = 0; start_x < cfg.dimx; start_x += 16) {
-                    const uint32_t dx = std::min(16u, cfg.dimx - start_x);
+                for (uint32_t start_x = 0; start_x < config.dimx; start_x += 16) {
+                    const uint32_t dx = std::min(16u, config.dimx - start_x);
                     const uint32_t dy = extent_y;
                     const uint32_t dz = extent_z;
-                    const size_t base = stridez * start_z + size_t(start_y) * cfg.dimx * dz + size_t(start_x) * dy * dz;
+                    const size_t base = stridez * start_z + size_t(start_y) * config.dimx * dz + size_t(start_x) * dy * dz;
                     const uint32_t shape_id = (dx != 16) + 2 * (dy != 16) + 4 * (dz != block_depth);
                     const uint32_t block_len = dx * dy * dz;
                     const uint32_t bit_shift = base & 31u;
@@ -402,14 +402,14 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t b
 
                     for (uint32_t z = 0; z < dz; ++z) {
                         for (uint32_t y = 0; y < dy; ++y) {
-                            const size_t at = stridez * (start_z + z) + size_t(start_y + y) * cfg.dimx + start_x;
+                            const size_t at = stridez * (start_z + z) + size_t(start_y + y) * config.dimx + start_x;
                             const uint16_t* line_ranks = block_ranks + (z * dy + y) * dx;
                             const int32_t* line_codes = codes + at;
                             bool paired_done = false;
 #ifdef __AVX512F__
                             if (dx == 16 && !(y & 1) && y + 1 < dy) {
                                 const auto codes0 = _mm512_loadu_si512(line_codes);
-                                const auto codes1 = _mm512_loadu_si512(line_codes + cfg.dimx);
+                                const auto codes1 = _mm512_loadu_si512(line_codes + config.dimx);
                                 const auto combined = _mm512_or_si512(codes0, codes1);
                                 const auto mask = _mm512_test_epi32_mask(combined, combined);
                                 if (!mask) {
@@ -472,8 +472,8 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t b
                                     local_signs[(morton_idx + bit_shift) >> 5] |=
                                         uint32_t(code < 0) << ((morton_idx + bit_shift) & 31);
                                     if (abs_mag > 65535u) {
-                                        qidx[out_start + outlier_count] = uint32_t(at + j);
-                                        qval[out_start + outlier_count++] = abs_mag;
+                                        quant_index[out_start + outlier_count] = uint32_t(at + j);
+                                        quant_value[out_start + outlier_count++] = abs_mag;
                                     }
                                 }
                             }
@@ -491,21 +491,21 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t b
                     }
                 }
             }
-            counts[strip] = outlier_count;
+            strip_counts[strip] = outlier_count;
         }
     }
     if (bad) throw std::runtime_error("coefficient out of domain");
 
     uint32_t num_quant_outliers = 0;
     for (uint32_t strip = 0; strip < num_strips; ++strip) {
-        const uint32_t count = counts[strip];
+        const uint32_t count = strip_counts[strip];
         if (count) {
             const uint32_t start_y = strip % blocks_y * 16;
             const uint32_t start_z = strip / blocks_y * block_depth;
             const size_t out_start = stridez * start_z +
-                                     size_t(start_y) * cfg.dimx * std::min(block_depth, cfg.dimz - start_z);
-            std::memmove(qidx + num_quant_outliers, qidx + out_start, count * sizeof(uint32_t));
-            std::memmove(qval + num_quant_outliers, qval + out_start, count * sizeof(uint32_t));
+                                     size_t(start_y) * config.dimx * std::min(block_depth, config.dimz - start_z);
+            std::memmove(quant_index + num_quant_outliers, quant_index + out_start, count * sizeof(uint32_t));
+            std::memmove(quant_value + num_quant_outliers, quant_value + out_start, count * sizeof(uint32_t));
             num_quant_outliers += count;
         }
     }
@@ -513,12 +513,12 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& cfg, uint32_t b
 }
 
 template <class T>
-void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, T q, const uint16_t* ranks,
-                       const uint16_t* mag, const uint32_t* sign, uint8_t* active_blocks) {
-    const size_t stridez = size_t(cfg.dimx) * cfg.dimy;
-    const uint32_t blocks_x = (cfg.dimx + 15) / 16;
-    const uint32_t blocks_y = (cfg.dimy + 15) / 16;
-    const uint32_t blocks_z = (cfg.dimz + block_depth - 1) / block_depth;
+void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
+                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks) {
+    const size_t stridez = size_t(config.dimx) * config.dimy;
+    const uint32_t blocks_x = (config.dimx + 15) / 16;
+    const uint32_t blocks_y = (config.dimy + 15) / 16;
+    const uint32_t blocks_z = (config.dimz + block_depth - 1) / block_depth;
     const uint32_t block_count = blocks_x * blocks_y * blocks_z;
 
 #pragma omp parallel for schedule(static)
@@ -526,13 +526,13 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
         const uint32_t start_x = block_idx % blocks_x * 16;
         const uint32_t start_y = block_idx / blocks_x % blocks_y * 16;
         const uint32_t start_z = block_idx / (blocks_x * blocks_y) * block_depth;
-        const uint32_t nx = std::min(16u, cfg.dimx - start_x);
-        const uint32_t ny = std::min(16u, cfg.dimy - start_y);
-        const uint32_t nz = std::min(block_depth, cfg.dimz - start_z);
-        const size_t base = stridez * start_z + size_t(start_y) * cfg.dimx * nz + size_t(start_x) * ny * nz;
+        const uint32_t nx = std::min(16u, config.dimx - start_x);
+        const uint32_t ny = std::min(16u, config.dimy - start_y);
+        const uint32_t nz = std::min(block_depth, config.dimz - start_z);
+        const size_t base = stridez * start_z + size_t(start_y) * config.dimx * nz + size_t(start_x) * ny * nz;
         const unsigned shape_id = unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != block_depth) << 2);
-        const uint16_t* block_ranks = ranks + shape_id * 8192;
-        T* tile = output + size_t(start_z) * stridez + size_t(start_y) * cfg.dimx + start_x;
+        const uint16_t* block_ranks = rank + shape_id * 8192;
+        T* tile = data + size_t(start_z) * stridez + size_t(start_y) * config.dimx + start_x;
         active_blocks[block_idx] = 1;
         bool decoded = false;
 
@@ -545,7 +545,7 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
                 active_blocks[block_idx] = 0;
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
-                        std::memset(tile + stridez * z + cfg.dimx * y, 0, 16 * sizeof(T));
+                        std::memset(tile + stridez * z + config.dimx * y, 0, 16 * sizeof(T));
                 decoded = true;
             } else if (!(base & 31)) {
                 for (uint32_t z = 0; z < nz; ++z) {
@@ -554,7 +554,7 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
                             _mm512_loadu_si512(block_ranks + (z * ny + y) * 16), _mm512_set1_epi32(65535));
                         const auto mag_pair = _mm512_i32gather_epi32(rank_vec, mag + base, 2);
                         const auto sign_word = _mm512_i32gather_epi32(
-                            _mm512_srli_epi32(rank_vec, 5), sign + base / 32, 4);
+                            _mm512_srli_epi32(rank_vec, 5), signs + base / 32, 4);
                         const auto bit_pair = _mm512_srlv_epi32(
                             sign_word, _mm512_and_si512(rank_vec, _mm512_set1_epi32(31)));
                         const auto neg_mask = _mm512_movepi16_mask(_mm512_or_si512(
@@ -565,7 +565,7 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
                                 h ? _mm512_extracti64x4_epi64(mag_pair, 1) : _mm512_castsi512_si256(mag_pair));
                             const auto signed_code = _mm512_mask_sub_epi32(
                                 u, neg_mask >> (16 * h), _mm512_setzero_si512(), u);
-                            T* dst = tile + stridez * z + cfg.dimx * (y + h);
+                            T* dst = tile + stridez * z + config.dimx * (y + h);
                             if constexpr (std::is_same_v<T, float>) {
                                 _mm512_storeu_ps(dst, _mm512_mul_ps(_mm512_cvtepi32_ps(signed_code), _mm512_set1_ps(q)));
                             } else {
@@ -589,21 +589,21 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
                 active_blocks[block_idx] = 0;
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
-                        std::memset(tile + stridez * z + cfg.dimx * y, 0, 16 * sizeof(T));
+                        std::memset(tile + stridez * z + config.dimx * y, 0, 16 * sizeof(T));
                 decoded = true;
             }
         }
 #endif
         if (!decoded)
-            decoded = morton_decode(block_ranks, mag + base, sign, base, tile, cfg.dimx, stridez, nx, ny, nz, q);
+            decoded = morton_decode(block_ranks, mag + base, signs, base, tile, config.dimx, stridez, nx, ny, nz, q);
         if (!decoded) {
             for (uint32_t z = 0; z < nz; ++z) {
                 for (uint32_t y = 0; y < ny; ++y) {
                     for (uint32_t x = 0; x < nx; ++x) {
                         const size_t packed = base + block_ranks[(z * ny + y) * nx + x];
                         const T value = T(mag[packed]) * q;
-                        tile[size_t(z) * stridez + size_t(y) * cfg.dimx + x] =
-                            ((sign[packed / 32] >> (packed % 32)) & 1u) ? -value : value;
+                        tile[size_t(z) * stridez + size_t(y) * config.dimx + x] =
+                            ((signs[packed / 32] >> (packed % 32)) & 1u) ? -value : value;
                     }
                 }
             }
@@ -614,17 +614,17 @@ void dequantize_morton(T* output, const WaltzConfig& cfg, uint32_t block_depth, 
 #else
 
 template <class F>
-void traverse_morton_blocks(const uint16_t* rank, const WaltzConfig& c, uint32_t block_depth,
+void traverse_morton_blocks(const uint16_t* rank, const WaltzConfig& config, uint32_t block_depth,
                             uint8_t* active_blocks, F fn) {
     size_t base = 0;
-    const size_t stridez = size_t(c.dimx) * c.dimy;
+    const size_t stridez = size_t(config.dimx) * config.dimy;
     size_t block_index = 0;
-    for (uint32_t start_z = 0; start_z < c.dimz; start_z += block_depth) {
-        for (uint32_t start_y = 0; start_y < c.dimy; start_y += 16) {
-            for (uint32_t start_x = 0; start_x < c.dimx; start_x += 16) {
-                const uint32_t nx = std::min(16u, c.dimx - start_x);
-                const uint32_t ny = std::min(16u, c.dimy - start_y);
-                const uint32_t nz = std::min(block_depth, c.dimz - start_z);
+    for (uint32_t start_z = 0; start_z < config.dimz; start_z += block_depth) {
+        for (uint32_t start_y = 0; start_y < config.dimy; start_y += 16) {
+            for (uint32_t start_x = 0; start_x < config.dimx; start_x += 16) {
+                const uint32_t nx = std::min(16u, config.dimx - start_x);
+                const uint32_t ny = std::min(16u, config.dimy - start_y);
+                const uint32_t nz = std::min(block_depth, config.dimz - start_z);
                 const unsigned shape_id =
                     unsigned(nx != 16) | (unsigned(ny != 16) << 1) | (unsigned(nz != block_depth) << 2);
                 const uint16_t* block_ranks = rank + shape_id * 8192;
@@ -632,7 +632,7 @@ void traverse_morton_blocks(const uint16_t* rank, const WaltzConfig& c, uint32_t
                 for (uint32_t z = 0; z < nz; ++z)
                     for (uint32_t y = 0; y < ny; ++y)
                         for (uint32_t x = 0; x < nx; ++x)
-                            any_nonzero |= fn((start_z + z) * stridez + size_t(start_y + y) * c.dimx + start_x + x,
+                            any_nonzero |= fn((start_z + z) * stridez + size_t(start_y + y) * config.dimx + start_x + x,
                                               base + block_ranks[(z * ny + y) * nx + x]);
                 active_blocks[block_index++] = any_nonzero;
                 base += size_t(nx) * ny * nz;
@@ -642,13 +642,13 @@ void traverse_morton_blocks(const uint16_t* rank, const WaltzConfig& c, uint32_t
 }
 
 template <class T>
-uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t block_depth, T q, T inv_q,
-                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* qidx,
-                         uint32_t* qval, uint32_t*, uint8_t* active_blocks) {
-    const uint32_t n = uint32_t(c.num);
+uint32_t quantize_morton(T* data, T*, const WaltzConfig& config, uint32_t block_depth, T q, T inv_q,
+                         const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* quant_index,
+                         uint32_t* quant_value, uint32_t*, uint8_t* active_blocks) {
+    const uint32_t n = uint32_t(config.num);
     uint32_t num_quant_outliers = 0;
     std::memset(signs, 0, ((size_t(n) + 31) / 32) * sizeof(uint32_t));
-    traverse_morton_blocks(rank, c, block_depth, active_blocks, [&](size_t at, size_t packed) {
+    traverse_morton_blocks(rank, config, block_depth, active_blocks, [&](size_t at, size_t packed) {
         int32_t code;
         if (!quantize_one(data[at], q, inv_q, code))
             throw std::runtime_error("coefficient exceeds quantization range");
@@ -656,8 +656,8 @@ uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t block_depth
         mag[packed] = uint16_t(std::min(magnitude, 65535u));
         if (code < 0) signs[packed / 32] |= 1u << (packed % 32);
         if (magnitude > 65535u) {
-            qidx[num_quant_outliers] = uint32_t(at);
-            qval[num_quant_outliers++] = magnitude;
+            quant_index[num_quant_outliers] = uint32_t(at);
+            quant_value[num_quant_outliers++] = magnitude;
         }
         return magnitude != 0;
     });
@@ -665,11 +665,11 @@ uint32_t quantize_morton(T* data, T*, const WaltzConfig& c, uint32_t block_depth
 }
 
 template <class T>
-void dequantize_morton(T* output, const WaltzConfig& c, uint32_t block_depth, T q, const uint16_t* ranks,
-                       const uint16_t* mag, const uint32_t* sign, uint8_t* active_blocks) {
-    traverse_morton_blocks(ranks, c, block_depth, active_blocks, [&](size_t at, size_t packed) {
+void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
+                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks) {
+    traverse_morton_blocks(rank, config, block_depth, active_blocks, [&](size_t at, size_t packed) {
         const T value = T(mag[packed]) * q;
-        output[at] = ((sign[packed / 32] >> (packed % 32)) & 1u) ? -value : value;
+        data[at] = ((signs[packed / 32] >> (packed % 32)) & 1u) ? -value : value;
         return mag[packed] != 0;
     });
 }

@@ -9,7 +9,7 @@
 
 namespace WALTZ {
 template<class T>
-void validate_archive(const void* data, size_t bytes, uint32_t nx, uint32_t ny, uint32_t nz);
+void validate_archive(const void* archive, size_t bytes, uint32_t nx, uint32_t ny, uint32_t nz);
 }
 
 extern "C" {

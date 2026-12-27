@@ -39,24 +39,24 @@ __global__
 #if WALTZ_HIP
 __launch_bounds__(512)
 #endif
-void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int per_thread) {
-    __shared__ T shared_minv, shared_maxv;
-    const T failsafe = in[0];
+void extrema_kernel(const T* input, uint64_t n, T* minimum, T* maximum, int per_thread) {
+    __shared__ T shared_min, shared_max;
+    const T failsafe = input[0];
     const uint64_t entry =
         static_cast<uint64_t>(blockDim.x) * static_cast<uint64_t>(per_thread) * blockIdx.x + threadIdx.x;
     T local_min = failsafe;
     T local_max = failsafe;
     bool has_nan = false;
     if (threadIdx.x == 0) {
-        shared_minv = failsafe;
-        shared_maxv = failsafe;
+        shared_min = failsafe;
+        shared_max = failsafe;
     }
     __syncthreads();
 
     for (int r = 0; r < per_thread; ++r) {
         const uint64_t idx = entry + static_cast<uint64_t>(r) * blockDim.x;
-        if (idx < len) {
-            const T sample = in[idx];
+        if (idx < n) {
+            const T sample = input[idx];
             has_nan |= isnan(sample);
             local_min = min(local_min, sample);
             local_max = max(local_max, sample);
@@ -64,31 +64,31 @@ void extrema_kernel(const T* in, uint64_t len, T* minel, T* maxel, int per_threa
     }
     __syncthreads();
 
-    atomicMinFp<T>(&shared_minv, has_nan ? -std::numeric_limits<T>::infinity() : local_min);
-    atomicMaxFp<T>(&shared_maxv, local_max);
+    atomicMinFp<T>(&shared_min, has_nan ? -std::numeric_limits<T>::infinity() : local_min);
+    atomicMaxFp<T>(&shared_max, local_max);
     __syncthreads();
     if (threadIdx.x == 0) {
-        atomicMinFp<T>(minel, shared_minv);
-        atomicMaxFp<T>(maxel, shared_maxv);
+        atomicMinFp<T>(minimum, shared_min);
+        atomicMaxFp<T>(maximum, shared_max);
     }
 }
 
 template <typename T>
-inline void extrema_scan(const T* d_in, uint64_t len, T* result, Stream stream) {
+inline void extrema_scan(const T* input, uint64_t n, T* extrema, Stream stream) {
     constexpr int threads = 512;
     constexpr uint64_t chunk = 32768;
     constexpr int per_thread = static_cast<int>(chunk / threads);
-    const uint64_t grid64 = (len - 1) / chunk + 1;
+    const uint64_t grid64 = (n - 1) / chunk + 1;
     if (grid64 > std::numeric_limits<uint32_t>::max())
         throw std::length_error("Extrema grid exceeds uint32 capacity");
     const uint32_t grid = static_cast<uint32_t>(grid64);
 
-    T* d_minel = reinterpret_cast<T*>(storage.reserve(256));
-    T* d_maxel = d_minel + 1;
-    check(WALTZ_GPU(MemcpyAsync)(d_minel, d_in, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
-    check(WALTZ_GPU(MemcpyAsync)(d_maxel, d_in, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
-    extrema_kernel<T><<<grid, threads, 0, stream>>>(d_in, len, d_minel, d_maxel, per_thread);
-    check(WALTZ_GPU(MemcpyAsync)(result, d_minel, 2U * sizeof(T), WALTZ_GPU(MemcpyDeviceToHost), stream));
+    T* minimum = reinterpret_cast<T*>(storage.reserve(256));
+    T* maximum = minimum + 1;
+    check(WALTZ_GPU(MemcpyAsync)(minimum, input, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
+    check(WALTZ_GPU(MemcpyAsync)(maximum, input, sizeof(T), WALTZ_GPU(MemcpyDeviceToDevice), stream));
+    extrema_kernel<T><<<grid, threads, 0, stream>>>(input, n, minimum, maximum, per_thread);
+    check(WALTZ_GPU(MemcpyAsync)(extrema, minimum, 2U * sizeof(T), WALTZ_GPU(MemcpyDeviceToHost), stream));
     check(WALTZ_GPU(StreamSynchronize)(stream));
 }
 
@@ -98,7 +98,7 @@ namespace WALTZ {
 
 template <class Verify>
 static void encode_and_verify(const uint16_t* mag, const uint32_t* signs, uint32_t n,
-                              uint8_t* archive, uint8_t* work, unsigned* counters,
+                              uint8_t* wzp_data, uint8_t* wzp_work, unsigned* device_counts,
                               Verify verify, gpu::Stream stream, gpu::Timer* timers);
 
 static size_t archive_capacity(const WaltzConfig& config) {
@@ -131,15 +131,15 @@ static double value_range(const T* input, size_t n, Stream stream) {
 }
 
 template <class T>
-size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t bytes,
-                  T* d_decomp_data, Stream stream, const void* host_archive) {
+size_t decompress(const WaltzConfig& config, const char* archive, size_t bytes,
+                  T* output, Stream stream, const void* host_archive) {
     WaltzHeader hdr;
     if (host_archive) {
         std::memcpy(&hdr, host_archive, sizeof(hdr));
     } else {
-        if (!d_comp_data || !d_decomp_data || bytes < BlobSize || bytes > archive_capacity(config))
+        if (!archive || !output || bytes < BlobSize || bytes > archive_capacity(config))
             throw std::invalid_argument("Invalid GPU decompression buffer");
-        check(WALTZ_GPU(MemcpyAsync)(&hdr, d_comp_data, sizeof(hdr), WALTZ_GPU(MemcpyDeviceToHost), stream));
+        check(WALTZ_GPU(MemcpyAsync)(&hdr, archive, sizeof(hdr), WALTZ_GPU(MemcpyDeviceToHost), stream));
         check(WALTZ_GPU(StreamSynchronize)(stream));
     }
 
@@ -150,7 +150,7 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
             throw std::runtime_error("Invalid constant archive size");
         const T value = constant::unpack<T>(
             reinterpret_cast<const unsigned char*>(&hdr), dims.x, dims.y, dims.z);
-        constant::fill<<<constant::blocks(n), 256, 0, stream>>>(d_decomp_data, n, value);
+        constant::fill<<<constant::blocks(n), 256, 0, stream>>>(output, n, value);
         gpu::check(WALTZ_GPU(GetLastError)());
         gpu::check(WALTZ_GPU(StreamSynchronize)(stream));
         return size_t(n) * sizeof(T);
@@ -161,25 +161,25 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
         throw std::runtime_error("Invalid GPU archive header");
 
     const size_t num_groups = (n + 131071u) / 131072u;
-    if (uintptr_t(d_comp_data) % 8 || hdr.wzp_bytes < num_groups * sizeof(uint32_t) ||
+    if (uintptr_t(archive) % 8 || hdr.wzp_bytes < num_groups * sizeof(uint32_t) ||
         hdr.wzp_bytes > lossless::wzp_maxsize(n))
         throw std::runtime_error("Invalid GPU archive alignment or magnitude size");
 
     const uint8_t lxy = wavelet_levels(std::min(config.dimx, config.dimy));
     const uint8_t lz = wavelet_levels(config.dimz);
     const bool dyadic = lxy == lz;
-    const uint32_t bz = morton_depth(config, dyadic, lz);
-    if (hdr.levels_xy != lxy || hdr.levels_z != lz || hdr.dyadic() != dyadic || hdr.reorder_bz != bz)
+    const uint32_t block_depth = morton_depth(config, dyadic, lz);
+    if (hdr.levels_xy != lxy || hdr.levels_z != lz || hdr.dyadic() != dyadic || hdr.reorder_bz != block_depth)
         throw std::runtime_error("Waltz: archive metadata does not match the shape");
 
-    const uint8_t *d_wzp_data, *d_pwe_index, *d_pwe_error, *d_quant_index, *d_quant_value;
-    decompress_scatter(d_comp_data, bytes, hdr, d_wzp_data, d_pwe_index, d_pwe_error,
-                       d_quant_index, d_quant_value);
+    const uint8_t *wzp_data, *pwe_index_data, *pwe_error_data, *quant_index_data, *quant_value_data;
+    decompress_scatter(archive, bytes, hdr, wzp_data, pwe_index_data, pwe_error_data,
+                       quant_index_data, quant_value_data);
 
-    const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % bz == 0;
-    const unsigned shapes = full ? 1 : 8;
-    const size_t entries = size_t(shapes) * 16 * 16 * bz;
-    const bool needs_offsets = !(full && (bz == 2 || (std::is_same_v<T, float> && bz == 16)));
+    const bool full_blocks = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % block_depth == 0;
+    const unsigned shapes = full_blocks ? 1 : 8;
+    const size_t entries = size_t(shapes) * 16 * 16 * block_depth;
+    const bool needs_offsets = !(full_blocks && (block_depth == 2 || (std::is_same_v<T, float> && block_depth == 16)));
     const size_t tables = 256 + entries * (sizeof(uint16_t) + sizeof(uint32_t));
     const size_t field_bytes = size_t(n) * sizeof(T);
 
@@ -190,13 +190,13 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (!hdr.num_quant_outliers && hdr.wzp_bytes < (size_t(n) + 7) / 8 && lxy >= 2 &&
         dims.x >= 64 && dims.y >= 16 && (!dyadic || dims.z >= 64) && dims.y <= 8 * 65535 &&
         dims.z <= 65535 && dims.x <= 0x3fffffffu) {
-        mask_bytes = size_t(blocks_x) * blocks_y * ((dims.z + bz - 1) / bz) * sizeof(uint32_t);
+        mask_bytes = size_t(blocks_x) * blocks_y * ((dims.z + block_depth - 1) / block_depth) * sizeof(uint32_t);
     }
 #endif
 
-    char* base = storage.reserve(tables + 2 * field_bytes + mask_bytes, dims, bz);
-    T* data = reinterpret_cast<T*>(base);
-    T* scratch = data + n;
+    char* base = storage.reserve(tables + 2 * field_bytes + mask_bytes, dims, block_depth);
+    T* coefficients = reinterpret_cast<T*>(base);
+    T* data = coefficients + n;
     uint32_t* offsets = needs_offsets
         ? reinterpret_cast<uint32_t*>(base + storage.capacity - entries * sizeof(uint32_t))
         : nullptr;
@@ -210,7 +210,7 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     const bool build_offsets = needs_offsets && !storage.has_offsets;
     if (build_offsets) {
         if (Waltz_report_enabled) offset_timer.start(stream);
-        lossless::build_morton_table<true><<<dim3(bz, shapes), 256, 0, stream>>>(offsets, bz, dims);
+        lossless::build_morton_table<true><<<dim3(block_depth, shapes), 256, 0, stream>>>(offsets, block_depth, dims);
         check(WALTZ_GPU(GetLastError)());
         if (Waltz_report_enabled) offset_timer.record_stop(stream);
         storage.has_offsets = true;
@@ -219,38 +219,38 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     uint32_t* active_blocks = nullptr;
 #if !WALTZ_HIP
     if (mask_bytes) {
-        active_blocks = reinterpret_cast<uint32_t*>(scratch + n);
+        active_blocks = reinterpret_cast<uint32_t*>(data + n);
         check(cudaMemsetAsync(active_blocks, 0, mask_bytes, stream));
     }
 #endif
 
-    T* low = (dyadic && lxy > 1) ? scratch : nullptr;
+    T* coarse = (dyadic && lxy > 1) ? data : nullptr;
     if (Waltz_report_enabled) wzp_timer.start(stream);
-    lossless::wzp_decode(d_wzp_data, n, data, offsets, T(hdr.q), dims, bz, low, stream, active_blocks);
+    lossless::wzp_decode(wzp_data, n, coefficients, offsets, T(hdr.q), dims, block_depth, coarse, stream, active_blocks);
     if (Waltz_report_enabled) wzp_timer.record_stop(stream);
 
     if (hdr.num_quant_outliers) {
         if (Waltz_report_enabled) quant_timer.start(stream);
         const unsigned blocks = (hdr.num_quant_outliers + 255) / 256;
-        const auto* indices = reinterpret_cast<const uint32_t*>(d_quant_index);
-        const auto* values = reinterpret_cast<const int32_t*>(d_quant_value);
-        if (low)
+        const auto* quant_index = reinterpret_cast<const uint32_t*>(quant_index_data);
+        const auto* quant_value = reinterpret_cast<const int32_t*>(quant_value_data);
+        if (coarse)
             apply_q_outliers<T, true><<<blocks, 256, 0, stream>>>(
-                data, indices, values, hdr.num_quant_outliers, hdr.q, low, dims);
+                coefficients, quant_index, quant_value, hdr.num_quant_outliers, hdr.q, coarse, dims);
         else
             apply_q_outliers<T><<<blocks, 256, 0, stream>>>(
-                data, indices, values, hdr.num_quant_outliers, hdr.q);
+                coefficients, quant_index, quant_value, hdr.num_quant_outliers, hdr.q);
         if (Waltz_report_enabled) quant_timer.record_stop(stream);
     }
 
     if (Waltz_report_enabled) idwt_timer.start(stream);
     if (config.ndims == 2)
         allhalo::idwt2d<allhalo::CoefficientLayout::Decode>(
-            data, scratch, d_decomp_data, dims, lxy, allhalo::Store<T>{d_decomp_data}, stream, active_blocks, bz);
+            coefficients, data, output, dims, lxy, allhalo::Store<T>{output}, stream, active_blocks, block_depth);
     else
         allhalo::idwt3d<allhalo::CoefficientLayout::Decode>(
-            data, scratch, d_decomp_data, dims, lxy, lz, dyadic,
-            allhalo::Store<T>{d_decomp_data}, stream, active_blocks, bz);
+            coefficients, data, output, dims, lxy, lz, dyadic,
+            allhalo::Store<T>{output}, stream, active_blocks, block_depth);
     gpu::check(WALTZ_GPU(GetLastError)());
     if (Waltz_report_enabled) idwt_timer.record_stop(stream);
 
@@ -258,12 +258,12 @@ size_t decompress(const WaltzConfig& config, const char* d_comp_data, size_t byt
     if (hdr.num_pwe) {
         if (hdr.packed()) {
             packed_pwe::apply<T><<<packed_pwe::groups(hdr.num_pwe), 128, 0, stream>>>(
-                d_decomp_data, d_pwe_error, hdr.num_pwe, hdr.pwe_bytes, n);
+                output, pwe_error_data, hdr.num_pwe, hdr.pwe_bytes, n);
         } else {
             native_repairs::apply<T><<<(hdr.num_pwe + 255) / 256, 256, 0, stream>>>(
-                d_decomp_data,
-                reinterpret_cast<const uint32_t*>(d_pwe_index),
-                reinterpret_cast<const T*>(d_pwe_error), hdr.num_pwe);
+                output,
+                reinterpret_cast<const uint32_t*>(pwe_index_data),
+                reinterpret_cast<const T*>(pwe_error_data), hdr.num_pwe);
         }
     }
     if (Waltz_report_enabled) pwe_timer.record_stop(stream);
@@ -285,9 +285,9 @@ template size_t decompress<float>(const WaltzConfig&, const char*, size_t, float
 template size_t decompress<double>(const WaltzConfig&, const char*, size_t, double*, Stream, const void*);
 
 template <class T>
-static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_comp_data,
+static size_t compress(const WaltzConfig& config, const T* input, char* archive,
                        size_t capacity, Stream stream) {
-    if (!d_ori_data || !d_comp_data)
+    if (!input || !archive)
         throw std::invalid_argument("Missing GPU compression buffer");
     const size_t limit = archive_capacity(config);
     if (config.errorBoundMode != WALTZ_ABS && config.errorBoundMode != WALTZ_REL)
@@ -297,7 +297,7 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     if (config.errorBoundMode == WALTZ_REL) {
         if (!(config.relErrorBound > 0))
             throw std::invalid_argument("REL bound must be positive");
-        const double range = value_range(d_ori_data, config.num, stream);
+        const double range = value_range(input, config.num, stream);
         bound = config.relErrorBound * range;
         if (!std::isfinite(bound) || (range != 0 && bound == 0))
             throw std::range_error("REL bound is outside the absolute error range");
@@ -306,17 +306,17 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     const dim3 dims(config.dimx, config.dimy, config.dimz);
     const uint32_t n = uint32_t(config.num);
     const double quantum = 1.5 * bound;
-    const uintptr_t src_address = reinterpret_cast<uintptr_t>(d_ori_data);
-    const uintptr_t dst_address = reinterpret_cast<uintptr_t>(d_comp_data);
+    const uintptr_t src_address = reinterpret_cast<uintptr_t>(input);
+    const uintptr_t dst_address = reinterpret_cast<uintptr_t>(archive);
     if (bound != 0 && (dst_address & 7U))
         throw std::invalid_argument("Waltz: archive must be 8-byte aligned");
 
-    const size_t dst_capacity = bound == 0 ? constant::size : std::min(capacity, limit);
+    const size_t archive_limit = bound == 0 ? constant::size : std::min(capacity, limit);
     const size_t required = bound == 0 ? constant::size : BlobSize + lossless::wzp_maxsize(n);
     if (capacity < required)
         throw std::invalid_argument("GPU archive capacity too small");
     if (src_address <= dst_address ? dst_address - src_address < config.num * sizeof(T)
-                                   : src_address - dst_address < dst_capacity)
+                                   : src_address - dst_address < archive_limit)
         throw std::invalid_argument("Waltz: input and output buffers overlap");
 
     if (bound == 0) {
@@ -324,7 +324,7 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
         auto* invalid = reinterpret_cast<unsigned*>(storage.reserve(256));
         gpu::check(WALTZ_GPU(MemsetAsync)(invalid, 0, sizeof(unsigned), stream));
         constant::encode<<<constant::blocks(n), 256, 0, stream>>>(
-            d_ori_data, reinterpret_cast<unsigned char*>(d_comp_data), n, dims, invalid);
+            input, reinterpret_cast<unsigned char*>(archive), n, dims, invalid);
         gpu::check(WALTZ_GPU(GetLastError)());
         unsigned bad = 0;
         gpu::check(WALTZ_GPU(MemcpyAsync)(&bad, invalid, sizeof(bad), WALTZ_GPU(MemcpyDeviceToHost), stream));
@@ -343,12 +343,12 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     const bool dyadic = hdr.levels_xy == hdr.levels_z;
     hdr.flags = WaltzHeader::Magic | uint8_t(dyadic) | (std::is_same_v<T, double> ? 4u : 0u);
     hdr.q = quantum;
-    const uint32_t bz = morton_depth(config, dyadic, hdr.levels_z);
-    hdr.reorder_bz = uint8_t(bz);
+    const uint32_t block_depth = morton_depth(config, dyadic, hdr.levels_z);
+    hdr.reorder_bz = uint8_t(block_depth);
 
-    const unsigned shapes = (dims.x % 16 || dims.y % 16 || dims.z % bz) ? 8 : 1;
-    const bool regular = shapes == 1 && (bz & (bz - 1)) == 0;
-    const size_t entries = size_t(shapes) * 16 * 16 * bz;
+    const unsigned shapes = (dims.x % 16 || dims.y % 16 || dims.z % block_depth) ? 8 : 1;
+    const bool regular = shapes == 1 && (block_depth & (block_depth - 1)) == 0;
+    const size_t entries = size_t(shapes) * 16 * 16 * block_depth;
     const size_t tables = 256 + entries * (sizeof(uint16_t) + sizeof(uint32_t));
     const size_t field_bytes = size_t(n) * sizeof(T);
     const size_t field_span = align_bytes(field_bytes, 256);
@@ -359,32 +359,32 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
     if (lossless::wzp_maxsize(n) > UINT32_MAX)
         throw std::invalid_argument("WZP section exceeds 32-bit size");
 
-    static thread_local uint32_t qout_reserve = 1u << 20;
+    static thread_local uint32_t quant_reserve = 1u << 20;
     static thread_local uint32_t pwe_reserve = 1u << 22;
     const bool record_events = !WALTZ_HIP || Waltz_report_enabled;
     double rank_ms = 0, dwt_ms = 0, wzp_ms = 0, idwt_ms = 0;
 
     for (unsigned attempt = 0;; ++attempt) {
         const bool retry = attempt != 0;
-        const uint32_t quant_cap = std::min(n, qout_reserve);
-        const uint32_t pwe_cap = std::min(n, pwe_reserve);
-        const size_t quant_span = align_bytes(size_t(quant_cap) * (sizeof(uint32_t) + sizeof(int32_t)), 256);
-        const size_t pwe_span = align_bytes(size_t(pwe_cap) * (sizeof(uint32_t) + sizeof(T)), 256);
-        char* base = storage.reserve(tables + work_bytes + quant_span + pwe_span, dims, bz);
+        const uint32_t quant_capacity = std::min(n, quant_reserve);
+        const uint32_t pwe_capacity = std::min(n, pwe_reserve);
+        const size_t quant_span = align_bytes(size_t(quant_capacity) * (sizeof(uint32_t) + sizeof(int32_t)), 256);
+        const size_t pwe_span = align_bytes(size_t(pwe_capacity) * (sizeof(uint32_t) + sizeof(T)), 256);
+        char* base = storage.reserve(tables + work_bytes + quant_span + pwe_span, dims, block_depth);
 
         if (!storage.stream)
             check(WALTZ_GPU(StreamCreateWithFlags)(&storage.stream, WALTZ_GPU(StreamNonBlocking)));
-        if (!storage.counts) {
+        if (!storage.host_counts) {
 #if WALTZ_HIP
-            check(hipHostMalloc(&storage.counts, 4 * sizeof(unsigned)));
+            check(hipHostMalloc(&storage.host_counts, 4 * sizeof(unsigned)));
 #else
-            check(cudaMallocHost(&storage.counts, 4 * sizeof(unsigned)));
+            check(cudaMallocHost(&storage.host_counts, 4 * sizeof(unsigned)));
 #endif
         }
 
-        unsigned* counts = storage.counts;
+        unsigned* host_counts = storage.host_counts;
         char* metadata = base + storage.capacity - tables;
-        auto* counters = reinterpret_cast<unsigned*>(metadata);
+        auto* device_counts = reinterpret_cast<unsigned*>(metadata);
         auto* rank = reinterpret_cast<uint16_t*>(metadata + 256);
         auto* work = reinterpret_cast<uint8_t*>(base);
         T* data = reinterpret_cast<T*>(work);
@@ -392,10 +392,10 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
         T* coefficients = reinterpret_cast<T*>(work + 2 * field_span);
         auto* mag = reinterpret_cast<uint16_t*>(work + 3 * field_span);
         auto* signs = reinterpret_cast<uint32_t*>(work + wzp_at - sign_bytes);
-        auto* qidx = reinterpret_cast<uint32_t*>(work + work_bytes);
-        auto* qval = reinterpret_cast<int32_t*>(qidx + quant_cap);
-        T* errors = reinterpret_cast<T*>(work + work_bytes + quant_span);
-        auto* pidx = reinterpret_cast<uint32_t*>(errors + pwe_cap);
+        auto* quant_index = reinterpret_cast<uint32_t*>(work + work_bytes);
+        auto* quant_value = reinterpret_cast<int32_t*>(quant_index + quant_capacity);
+        T* pwe_error = reinterpret_cast<T*>(work + work_bytes + quant_span);
+        auto* pwe_index = reinterpret_cast<uint32_t*>(pwe_error + pwe_capacity);
 
         Timer* timers = storage.timers;
         Timer& rank_timer = timers[0];
@@ -405,79 +405,80 @@ static size_t compress(const WaltzConfig& config, const T* d_ori_data, char* d_c
         const bool build_rank = !storage.has_rank;
         if (build_rank) {
             if (record_events) rank_timer.start(stream);
-            lossless::build_morton_table<false><<<dim3(bz, shapes), 256, 0, stream>>>(rank, bz, dims);
+            lossless::build_morton_table<false><<<dim3(block_depth, shapes), 256, 0, stream>>>(rank, block_depth, dims);
             check(WALTZ_GPU(GetLastError)());
             if (record_events) rank_timer.record_stop(stream);
             storage.has_rank = true;
         }
 
-        check(WALTZ_GPU(MemsetAsync)(counters, 0, 4 * sizeof(unsigned), stream));
+        check(WALTZ_GPU(MemsetAsync)(device_counts, 0, 4 * sizeof(unsigned), stream));
         check(WALTZ_GPU(MemsetAsync)(mag, 0, mag_bytes, stream));
         check(WALTZ_GPU(MemsetAsync)(signs, 0, sign_bytes, stream));
         check(CDF97::set_quant_params<T>(
-            mag, signs, coefficients, rank, dims, bz, quantum,
-            qidx, qval, counters + 1, quant_cap, stream));
+            mag, signs, coefficients, rank, dims, block_depth, quantum,
+            quant_index, quant_value, device_counts + 1, quant_capacity, stream));
 
         if (record_events) dwt_timer.start(stream);
         if (config.ndims == 2) {
             const auto dwt = regular ? allhalo::dwt2d<T, true> : allhalo::dwt2d<T, false>;
-            dwt(d_ori_data, data, scratch, dims, hdr.levels_xy, stream);
+            dwt(input, data, scratch, dims, hdr.levels_xy, stream);
         } else {
             const auto dwt = regular ? allhalo::dwt3d<T, true> : allhalo::dwt3d<T, false>;
-            dwt(d_ori_data, data, scratch, coefficients, dims, hdr.levels_xy, hdr.levels_z, dyadic, stream);
+            dwt(input, data, scratch, coefficients, dims, hdr.levels_xy, hdr.levels_z, dyadic, stream);
         }
         check(WALTZ_GPU(GetLastError)());
         if (record_events) dwt_timer.record_stop(stream);
 
         const native_repairs::Emit<T> repairs{
-            d_ori_data, bound, T(bound), counters, pidx, errors, pwe_cap, counters + 2};
-        const auto verify = [&](Stream queue) {
+            input, bound, T(bound), device_counts, pwe_index, pwe_error, pwe_capacity, device_counts + 2};
+        const auto verify = [&](Stream verify_stream) {
             if (config.ndims == 2)
                 allhalo::idwt2d<allhalo::CoefficientLayout::Compression>(
-                    coefficients, data, scratch, dims, hdr.levels_xy, repairs, queue);
+                    coefficients, data, scratch, dims, hdr.levels_xy, repairs, verify_stream);
             else
                 allhalo::idwt3d<allhalo::CoefficientLayout::Compression>(
-                    coefficients, data, scratch, dims, hdr.levels_xy, hdr.levels_z, dyadic, repairs, queue);
+                    coefficients, data, scratch, dims, hdr.levels_xy, hdr.levels_z, dyadic, repairs, verify_stream);
             check(WALTZ_GPU(GetLastError)());
         };
 
         if (!retry) {
-            auto* archive = reinterpret_cast<uint8_t*>(d_comp_data) + BlobSize;
-            encode_and_verify(mag, signs, n, archive, work + wzp_at, counters, verify, stream, timers);
+            auto* wzp_data = reinterpret_cast<uint8_t*>(archive) + BlobSize;
+            encode_and_verify(mag, signs, n, wzp_data, work + wzp_at, device_counts, verify, stream, timers);
         } else {
             if (record_events) idwt_timer.start(stream);
             verify(stream);
             if (record_events) idwt_timer.record_stop(stream);
         }
 
-        check(WALTZ_GPU(MemcpyAsync)(counts, counters, 4 * sizeof(unsigned), WALTZ_GPU(MemcpyDeviceToHost), stream));
+        check(WALTZ_GPU(MemcpyAsync)(host_counts, device_counts, 4 * sizeof(unsigned),
+                                     WALTZ_GPU(MemcpyDeviceToHost), stream));
         check(WALTZ_GPU(StreamSynchronize)(stream));
-        const uint32_t pwe_count = counts[0];
-        const uint32_t qout_count = counts[1];
-        if (counts[2])
+        const uint32_t num_pwe = host_counts[0];
+        const uint32_t num_quant_outliers = host_counts[1];
+        if (host_counts[2])
             throw std::runtime_error("Waltz: nonfinite coefficient or unrepresentable pointwise repair");
-        if (!retry) hdr.wzp_bytes = counts[3];
+        if (!retry) hdr.wzp_bytes = host_counts[3];
         if (record_events) {
             if (build_rank) rank_ms += rank_timer.elapsed_ready();
             dwt_ms += dwt_timer.elapsed_ready();
             if (!retry) wzp_ms = wzp_timer.elapsed_ready();
             idwt_ms += idwt_timer.elapsed_ready();
         }
-        if (pwe_count > pwe_cap || qout_count > quant_cap) {
-            if (retry || pwe_count > n || qout_count > n)
+        if (num_pwe > pwe_capacity || num_quant_outliers > quant_capacity) {
+            if (retry || num_pwe > n || num_quant_outliers > n)
                 throw std::runtime_error("Waltz: inconsistent outlier counts");
-            pwe_reserve = std::max(pwe_reserve, pwe_count);
-            qout_reserve = std::max(qout_reserve, qout_count);
+            pwe_reserve = std::max(pwe_reserve, num_pwe);
+            quant_reserve = std::max(quant_reserve, num_quant_outliers);
         } else {
-            hdr.num_pwe = pwe_count;
-            hdr.num_quant_outliers = qout_count;
+            hdr.num_pwe = num_pwe;
+            hdr.num_quant_outliers = num_quant_outliers;
             float pack_ms = 0;
             size_t archive_bytes;
-            compress_gather(d_comp_data, dst_capacity, n, hdr, pidx, errors, qidx, qval,
+            compress_gather(archive, archive_limit, n, hdr, pwe_index, pwe_error, quant_index, quant_value,
                             work, work_bytes, stream, pack_ms, archive_bytes);
             Waltz_print_compression<T>(
                 field_bytes, {rank_ms, dwt_ms, 0.0, wzp_ms, idwt_ms, double(pack_ms)},
-                hdr.wzp_bytes, pwe_count, qout_count, archive_bytes);
+                hdr.wzp_bytes, num_pwe, num_quant_outliers, archive_bytes);
             return archive_bytes;
         }
     }
@@ -492,51 +493,58 @@ const char* WALTZ_GPU_API(last_error)(void) {
 
 double WALTZ_GPU_API(value_range)(const void* input, size_t n, waltz_type type, void* stream) {
     return api_call([&] {
-        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-        if (type == FP32) return WALTZ::gpu::value_range(static_cast<const float*>(input), n, queue);
-        if (type == FP64) return WALTZ::gpu::value_range(static_cast<const double*>(input), n, queue);
+        if (type == FP32)
+            return WALTZ::gpu::value_range(static_cast<const float*>(input), n, static_cast<WALTZ::gpu::Stream>(stream));
+        if (type == FP64)
+            return WALTZ::gpu::value_range(static_cast<const double*>(input), n, static_cast<WALTZ::gpu::Stream>(stream));
         throw std::invalid_argument("Invalid GPU sample type");
     }, -1.0);
 }
 
-size_t WALTZ_GPU_API(archive_size_limit)(const WaltzConfig* c) {
+size_t WALTZ_GPU_API(archive_size_limit)(const WaltzConfig* config) {
     return api_call([&] {
-        if (!c) throw std::invalid_argument("Missing GPU configuration");
-        c->validateShape();
-        return WALTZ::archive_capacity(*c);
+        if (!config) throw std::invalid_argument("Missing GPU configuration");
+        config->validateShape();
+        return WALTZ::archive_capacity(*config);
     });
 }
 
-size_t WALTZ_GPU_API(compressed_buffer_capacity)(const WaltzConfig* c) {
+size_t WALTZ_GPU_API(compressed_buffer_capacity)(const WaltzConfig* config) {
     return api_call([&] {
-        if (!c) throw std::invalid_argument("Missing GPU configuration");
-        c->validate();
-        const size_t limit = WALTZ::archive_capacity(*c);
-        return c->errorBoundMode == WALTZ_ABS && c->absErrorBound == 0 ? WALTZ::BlobSize : limit;
+        if (!config) throw std::invalid_argument("Missing GPU configuration");
+        config->validate();
+        const size_t limit = WALTZ::archive_capacity(*config);
+        return config->errorBoundMode == WALTZ_ABS && config->absErrorBound == 0 ? WALTZ::BlobSize : limit;
     });
 }
 
-size_t WALTZ_GPU_API(compress)(const WaltzConfig* c, const void* input, void* archive,
+size_t WALTZ_GPU_API(compress)(const WaltzConfig* config, const void* input, void* archive,
                                size_t capacity, void* stream) {
     return api_call([&] {
-        if (!c) throw std::invalid_argument("Missing GPU configuration");
-        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-        char* out = static_cast<char*>(archive);
-        if (c->type == FP32) return WALTZ::gpu::compress(*c, static_cast<const float*>(input), out, capacity, queue);
-        if (c->type == FP64) return WALTZ::gpu::compress(*c, static_cast<const double*>(input), out, capacity, queue);
+        if (!config) throw std::invalid_argument("Missing GPU configuration");
+        char* archive_data = static_cast<char*>(archive);
+        if (config->type == FP32)
+            return WALTZ::gpu::compress(*config, static_cast<const float*>(input), archive_data,
+                                        capacity, static_cast<WALTZ::gpu::Stream>(stream));
+        if (config->type == FP64)
+            return WALTZ::gpu::compress(*config, static_cast<const double*>(input), archive_data,
+                                        capacity, static_cast<WALTZ::gpu::Stream>(stream));
         throw std::invalid_argument("Invalid sample type");
     });
 }
 
-size_t WALTZ_GPU_API(decompress)(const WaltzConfig* c, const void* archive, size_t bytes,
+size_t WALTZ_GPU_API(decompress)(const WaltzConfig* config, const void* archive, size_t bytes,
                                  void* output, size_t output_bytes, void* stream) {
     return api_call([&] {
-        if (!c) throw std::invalid_argument("Missing GPU configuration");
-        if (output_bytes < c->bytes()) throw std::invalid_argument("Output capacity too small");
-        const WALTZ::gpu::Stream queue = static_cast<WALTZ::gpu::Stream>(stream);
-        const char* in = static_cast<const char*>(archive);
-        if (c->type == FP32) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<float*>(output), queue);
-        if (c->type == FP64) return WALTZ::gpu::decompress(*c, in, bytes, static_cast<double*>(output), queue);
+        if (!config) throw std::invalid_argument("Missing GPU configuration");
+        if (output_bytes < config->bytes()) throw std::invalid_argument("Output capacity too small");
+        const char* archive_data = static_cast<const char*>(archive);
+        if (config->type == FP32)
+            return WALTZ::gpu::decompress(*config, archive_data, bytes, static_cast<float*>(output),
+                                          static_cast<WALTZ::gpu::Stream>(stream));
+        if (config->type == FP64)
+            return WALTZ::gpu::decompress(*config, archive_data, bytes, static_cast<double*>(output),
+                                          static_cast<WALTZ::gpu::Stream>(stream));
         throw std::invalid_argument("Invalid sample type");
     });
 }

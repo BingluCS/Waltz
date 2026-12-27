@@ -9,9 +9,11 @@
 
 namespace CDF97 {
 template <typename T>
-WALTZ::gpu::Error set_quant_params(uint16_t* qint_z, uint32_t* sign_bm, T* iquant, const uint16_t* rank_table,
-                                   const dim3& dims, uint32_t q_bz, double q, uint32_t* qout_idx, int32_t* qout_val,
-                                   unsigned int* qout_cnt, uint32_t qout_cap, WALTZ::gpu::Stream stream);
+WALTZ::gpu::Error set_quant_params(uint16_t* mag, uint32_t* signs, T* coefficients,
+                                   const uint16_t* rank, const dim3& dims, uint32_t block_depth,
+                                   double quantum, uint32_t* quant_index, int32_t* quant_value,
+                                   unsigned int* num_quant_outliers, uint32_t quant_capacity,
+                                   WALTZ::gpu::Stream stream);
 } // namespace CDF97
 
 namespace WALTZ::allhalo {
@@ -19,34 +21,34 @@ namespace WALTZ::allhalo {
 enum class CoefficientLayout { Contiguous, Compression, Decode };
 
 template <class T, bool Regular>
-void dwt2d(const T* input, T* data, T* scratch, const dim3& full, int levels, gpu::Stream stream);
+void dwt2d(const T* input, T* data, T* scratch, const dim3& dims, int lxy, gpu::Stream stream);
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& full,
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& dims,
            int lxy, int lz, bool dyadic, gpu::Stream stream);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt2d(T* coefficients, T* data, T* scratch, const dim3& full, int levels,
+void idwt2d(T* coefficients, T* data, T* scratch, const dim3& dims, int lxy,
             const Final& final, gpu::Stream stream,
-            const uint32_t* active_blocks = nullptr, uint32_t block_z = 1);
+            const uint32_t* active_blocks = nullptr, uint32_t block_depth = 1);
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* data, T* scratch, const dim3& full, int lxy, int lz, bool dyadic,
+void idwt3d(T* coefficients, T* data, T* scratch, const dim3& dims, int lxy, int lz, bool dyadic,
             const Final& final, gpu::Stream stream,
-            const uint32_t* active_blocks = nullptr, uint32_t block_z = 1);
+            const uint32_t* active_blocks = nullptr, uint32_t block_depth = 1);
 
 template <class T>
 struct Read {
     const T* base;
     const T* low;
-    dim3 full;
+    dim3 dims;
     dim3 low_dims;
 
     __device__ __forceinline__ size_t index(int x, int y, int z) const {
 #if WALTZ_HIP && WALTZ_DCU_TUNED
-        return (unsigned(z) * full.y + unsigned(y)) * full.x + unsigned(x);
+        return (unsigned(z) * dims.y + unsigned(y)) * dims.x + unsigned(x);
 #else
-        return (size_t(z) * full.y + y) * full.x + x;
+        return (size_t(z) * dims.y + y) * dims.x + x;
 #endif
     }
 
@@ -522,7 +524,7 @@ namespace WALTZ::allhalo {
 using namespace warp97;
 
 template <int tilez, class T, class Emit>
-__global__ void forward_xyz(Read<T> src, dim3 n, Emit emit) {
+__global__ void forward_xyz(Read<T> src, dim3 active, Emit emit) {
     extern __shared__ __align__(16) unsigned char memory[];
     T* z_buffer = reinterpret_cast<T*>(memory);
     constexpr int z_pairs = tilez / 2 + 4;
@@ -533,16 +535,16 @@ __global__ void forward_xyz(Read<T> src, dim3 n, Emit emit) {
     const int lane_x = int(blockIdx.x) * 56 + 2 * lane - 4;
     const int halo_y = int(blockIdx.y) * 8 - 4;
     const int halo_z = int(blockIdx.z) * tilez - 4;
-    const int x0 = halo3d::mirror(lane_x, n.x);
-    const int x1 = halo3d::mirror(lane_x + 1, n.x);
+    const int x0 = halo3d::mirror(lane_x, active.x);
+    const int x1 = halo3d::mirror(lane_x + 1, active.x);
 
     for (int window_z = warp; window_z < tilez + 8; window_z += blockDim.x / 32) {
-        const int z = halo3d::mirror(halo_z + window_z, n.z);
+        const int z = halo3d::mirror(halo_z + window_z, active.z);
         T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int y0 = halo3d::mirror(halo_y + 2 * j, n.y);
-            const int y1 = halo3d::mirror(halo_y + 2 * j + 1, n.y);
+            const int y0 = halo3d::mirror(halo_y + 2 * j, active.y);
+            const int y1 = halo3d::mirror(halo_y + 2 * j + 1, active.y);
             even_y0[j] = src.get(x0, y0, z);
             even_y1[j] = src.get(x1, y0, z);
             odd_y0[j] = src.get(x0, y1, z);
@@ -574,9 +576,9 @@ __global__ void forward_xyz(Read<T> src, dim3 n, Emit emit) {
         const int local_x = column % 56;
         const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + local_x / 28;
         const int global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + local_y / 4;
-        if (global_x < n.x && global_y < n.y) {
-            const int band_x = global_x / 2 + (global_x % 2 ? (n.x + 1) / 2 : 0);
-            const int band_y = global_y / 2 + (global_y % 2 ? (n.y + 1) / 2 : 0);
+        if (global_x < active.x && global_y < active.y) {
+            const int band_x = global_x / 2 + (global_x % 2 ? (active.x + 1) / 2 : 0);
+            const int band_y = global_y / 2 + (global_y % 2 ? (active.y + 1) / 2 : 0);
             T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
             for (int j = 0; j < z_pairs; ++j) {
@@ -588,9 +590,9 @@ __global__ void forward_xyz(Read<T> src, dim3 n, Emit emit) {
             for (int j = 2; j < z_pairs - 2; ++j) {
                 const int global_z = halo_z + 2 * j;
                 const int low_z = global_z / 2;
-                const int high_z = (n.z + 1) / 2 + low_z;
-                if (global_z < n.z) emit(even_z[j], src.index(band_x, band_y, low_z), band_x, band_y, low_z);
-                if (global_z + 1 < n.z) emit(odd_z[j], src.index(band_x, band_y, high_z), band_x, band_y, high_z);
+                const int high_z = (active.z + 1) / 2 + low_z;
+                if (global_z < active.z) emit(even_z[j], src.index(band_x, band_y, low_z), band_x, band_y, low_z);
+                if (global_z + 1 < active.z) emit(odd_z[j], src.index(band_x, band_y, high_z), band_x, band_y, high_z);
             }
         }
     }
@@ -601,7 +603,7 @@ __global__
 #if WALTZ_HIP
 __launch_bounds__(WALTZ_DCU_TUNED ? 512 : 256)
 #endif
-void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
+void inverse_xyz(Read<T> src, dim3 active, Emit emit) {
     extern __shared__ __align__(16) unsigned char memory[];
     T* shared_mem = reinterpret_cast<T*>(memory);
     constexpr int z_pairs = Z / 2 + 4;
@@ -610,21 +612,22 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
     const int halo_x = int(blockIdx.x) * 56 - 4;
     const int halo_y = int(blockIdx.y) * 8 - 4;
     const int halo_z = int(blockIdx.z) * Z - 4;
-    const size_t stridez = size_t(src.full.x) * src.full.y;
+    const size_t stridez = size_t(src.dims.x) * src.dims.y;
 
     auto* y_offsets = reinterpret_cast<halo3d::HaloOffset<T>*>(shared_mem);
     if (threadIdx.x < 16)
-        y_offsets[threadIdx.x] = size_t(halo3d::inverse_coeff<SingleFold>(halo_y + int(threadIdx.x), n.y)) * src.full.x;
+        y_offsets[threadIdx.x] =
+            size_t(halo3d::inverse_coeff<SingleFold>(halo_y + int(threadIdx.x), active.y)) * src.dims.x;
     if (threadIdx.x < Z + 8)
         halo3d::shared_z_offset<slice_stride>(shared_mem, threadIdx.x) =
-            size_t(halo3d::inverse_coeff<SingleFold>(halo_z + int(threadIdx.x), n.z)) * stridez;
+            size_t(halo3d::inverse_coeff<SingleFold>(halo_z + int(threadIdx.x), active.z)) * stridez;
     __syncthreads();
 
     for (int col = threadIdx.x + 64; col < slice_stride; col += blockDim.x) {
-        const int x = halo3d::inverse_coeff<SingleFold>(halo_x + 2 * (col % 32) + (col % 64) / 32, n.x);
+        const int x = halo3d::inverse_coeff<SingleFold>(halo_x + 2 * (col % 32) + (col % 64) / 32, active.x);
         const auto y_offset = y_offsets[col / 64];
         const auto xy_at = y_offset + x;
-        const T* low_xy = src.low && x < int(src.low_dims.x) && y_offset < size_t(src.low_dims.y) * src.full.x
+        const T* low_xy = src.low && x < int(src.low_dims.x) && y_offset < size_t(src.low_dims.y) * src.dims.x
                               ? src.low : src.base;
         const size_t low_end = size_t(src.low_dims.z) * stridez;
         T even_z[z_pairs], odd_z[z_pairs];
@@ -647,7 +650,7 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int out_x = halo_x + 2 * lane;
-    for (int k = warp; k < Z && halo_z + 4 + k < n.z; k += blockDim.x / 32) {
+    for (int k = warp; k < Z && halo_z + 4 + k < active.z; k += blockDim.x / 32) {
         const int z = halo_z + 4 + k;
         T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
@@ -669,14 +672,14 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
             const int y = halo_y + 2 * j;
-            if (lane >= 2 && lane < 30 && out_x < n.x) {
-                if (y < n.y) {
+            if (lane >= 2 && lane < 30 && out_x < active.x) {
+                if (y < active.y) {
                     emit(even_y0[j], src.index(out_x, y, z));
-                    if (out_x + 1 < n.x) emit(even_y1[j], src.index(out_x + 1, y, z));
+                    if (out_x + 1 < active.x) emit(even_y1[j], src.index(out_x + 1, y, z));
                 }
-                if (y + 1 < n.y) {
+                if (y + 1 < active.y) {
                     emit(odd_y0[j], src.index(out_x, y + 1, z));
-                    if (out_x + 1 < n.x) emit(odd_y1[j], src.index(out_x + 1, y + 1, z));
+                    if (out_x + 1 < active.x) emit(odd_y1[j], src.index(out_x + 1, y + 1, z));
                 }
             }
         }
@@ -684,20 +687,20 @@ void inverse_xyz(Read<T> src, dim3 n, Emit emit) {
 }
 
 template <int TileExtent, bool Inverse>
-__device__ __forceinline__ int plane_sample(int p, int n) {
+__device__ __forceinline__ int plane_sample(int p, int length) {
     int r;
-    if (n >= TileExtent) {
+    if (length >= TileExtent) {
         const int u = abs(p);
-        r = min(u, 2 * (n - 1) - u);
+        r = min(u, 2 * (length - 1) - u);
     } else {
-        r = halo3d::periodic_mirror(p, n);
+        r = halo3d::periodic_mirror(p, length);
     }
-    if constexpr (Inverse) return r / 2 + ((p & 1) ? (n + 1) / 2 : 0);
+    if constexpr (Inverse) return r / 2 + ((p & 1) ? (length + 1) / 2 : 0);
     return r;
 }
 
 template <class T, bool Inverse, class Emit, bool FlatGrid = false>
-__global__ void xy(Read<T> src, dim3 n, Emit emit) {
+__global__ void xy(Read<T> src, dim3 active, Emit emit) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int warps_per_block = blockDim.x / 32;
@@ -705,19 +708,19 @@ __global__ void xy(Read<T> src, dim3 n, Emit emit) {
     int tile_y = blockIdx.y;
     int z = int(blockIdx.z) * warps_per_block + warp;
 
-    if (use_wave64 && n.z == 1) {
-        const unsigned tile_pairs = ((n.x + 55) / 56 + 1) / 2;
+    if (use_wave64 && active.z == 1) {
+        const unsigned tile_pairs = ((active.x + 55) / 56 + 1) / 2;
         tile_x = 2 * int(FlatGrid ? blockIdx.x % tile_pairs : blockIdx.x) + warp;
         if constexpr (FlatGrid) tile_y = blockIdx.x / tile_pairs;
         z = 0;
     } else if constexpr (FlatGrid) {
-        const unsigned tiles_x = (n.x + 55) / 56;
+        const unsigned tiles_x = (active.x + 55) / 56;
         tile_x = blockIdx.x % tiles_x;
         tile_y = blockIdx.x / tiles_x;
     } else if constexpr (!Inverse || use_wave64) {
         const int group = int(blockIdx.x) / warps_per_block * warps_per_block;
         const int first_z = int(blockIdx.z) * warps_per_block;
-        if (group + warps_per_block <= int(gridDim.x) && first_z + warps_per_block <= int(n.z)) {
+        if (group + warps_per_block <= int(gridDim.x) && first_z + warps_per_block <= int(active.z)) {
             tile_x = group + warp;
             z = first_z + int(blockIdx.x) - group;
         }
@@ -728,32 +731,32 @@ __global__ void xy(Read<T> src, dim3 n, Emit emit) {
     if constexpr (Inverse) {
         if (threadIdx.x < 16) {
             const int y = tile_y * 8 - 4 + int(threadIdx.x);
-            y_offsets[threadIdx.x] = size_t(plane_sample<16, true>(y, n.y)) * src.full.x;
+            y_offsets[threadIdx.x] = size_t(plane_sample<16, true>(y, active.y)) * src.dims.x;
         }
         __syncthreads();
     }
-    if (z >= int(n.z) || (WALTZ_HIP && tile_x * 56 >= int(n.x))) return;
+    if (z >= int(active.z) || (WALTZ_HIP && tile_x * 56 >= int(active.x))) return;
 
     const int halo_x = tile_x * 56 - 4;
     const int halo_y = tile_y * 8 - 4;
     const int x = halo_x + 2 * lane;
-    const int x0 = plane_sample<64, Inverse>(x, n.x);
-    const int x1 = plane_sample<64, Inverse>(x + 1, n.x);
-    const size_t z_offset = size_t(z) * src.full.x * src.full.y;
+    const int x0 = plane_sample<64, Inverse>(x, active.x);
+    const int x1 = plane_sample<64, Inverse>(x + 1, active.x);
+    const size_t z_offset = size_t(z) * src.dims.x * src.dims.y;
     const T* base_slice = src.base + z_offset;
     const T* low_slice = (Inverse && src.low) ? src.low + z_offset : base_slice;
 
-    const bool can_load_pair = use_wave64 && !Inverse && halo_x >= 0 && halo_x + 64 <= int(n.x) &&
-                               !(src.full.x & 1) &&
+    const bool can_load_pair = use_wave64 && !Inverse && halo_x >= 0 && halo_x + 64 <= int(active.x) &&
+                               !(src.dims.x & 1) &&
                                !(reinterpret_cast<uintptr_t>(base_slice) % (2 * sizeof(T)));
 
     T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const Offset even_offset = Inverse ? y_offsets[2 * j]
-                                           : size_t(plane_sample<16, Inverse>(halo_y + 2 * j, n.y)) * src.full.x;
+                                           : size_t(plane_sample<16, Inverse>(halo_y + 2 * j, active.y)) * src.dims.x;
         const Offset odd_offset = Inverse ? y_offsets[2 * j + 1]
-                                          : size_t(plane_sample<16, Inverse>(halo_y + 2 * j + 1, n.y)) * src.full.x;
+                                          : size_t(plane_sample<16, Inverse>(halo_y + 2 * j + 1, active.y)) * src.dims.x;
         if (can_load_pair) {
             using Pair = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
             const Pair even_pair = *reinterpret_cast<const Pair*>(base_slice + even_offset + x);
@@ -784,14 +787,14 @@ __global__ void xy(Read<T> src, dim3 n, Emit emit) {
     for (int j = 2; j < 6; ++j) {
         const int y = halo_y + 2 * j;
         if constexpr (Inverse) {
-            if (lane >= 2 && lane < 30 && x < n.x) {
-                if (y < n.y) {
+            if (lane >= 2 && lane < 30 && x < active.x) {
+                if (y < active.y) {
                     emit(even_y0[j], src.index(x, y, z));
-                    if (x + 1 < n.x) emit(even_y1[j], src.index(x + 1, y, z));
+                    if (x + 1 < active.x) emit(even_y1[j], src.index(x + 1, y, z));
                 }
-                if (y + 1 < n.y) {
+                if (y + 1 < active.y) {
                     emit(odd_y0[j], src.index(x, y + 1, z));
-                    if (x + 1 < n.x) emit(odd_y1[j], src.index(x + 1, y + 1, z));
+                    if (x + 1 < active.x) emit(odd_y1[j], src.index(x + 1, y + 1, z));
                 }
             }
         } else {
@@ -801,18 +804,18 @@ __global__ void xy(Read<T> src, dim3 n, Emit emit) {
             T hh = odd_y1[j] * (-CDF97::inv_scale<T>);
             analysis_x(ll, hl);
             analysis_x(lh, hh);
-            if (lane >= 2 && lane < 30 && x < n.x) {
+            if (lane >= 2 && lane < 30 && x < active.x) {
                 const int low_x = x / 2;
-                const int high_x = (n.x + 1) / 2 + low_x;
+                const int high_x = (active.x + 1) / 2 + low_x;
                 const int low_y = y / 2;
-                const int high_y = (n.y + 1) / 2 + low_y;
-                if (y < n.y) {
+                const int high_y = (active.y + 1) / 2 + low_y;
+                if (y < active.y) {
                     emit(ll, src.index(low_x, low_y, z), low_x, low_y, z);
-                    if (x + 1 < n.x) emit(hl, src.index(high_x, low_y, z), high_x, low_y, z);
+                    if (x + 1 < active.x) emit(hl, src.index(high_x, low_y, z), high_x, low_y, z);
                 }
-                if (y + 1 < n.y) {
+                if (y + 1 < active.y) {
                     emit(lh, src.index(low_x, high_y, z), low_x, high_y, z);
-                    if (x + 1 < n.x) emit(hh, src.index(high_x, high_y, z), high_x, high_y, z);
+                    if (x + 1 < active.x) emit(hh, src.index(high_x, high_y, z), high_x, high_y, z);
                 }
             }
         }
@@ -820,22 +823,22 @@ __global__ void xy(Read<T> src, dim3 n, Emit emit) {
 }
 
 template <int tilez, class T, bool Inverse, class Emit, int Step = tilez>
-__global__ void zline(Read<T> src, dim3 n, Emit emit) {
+__global__ void zline(Read<T> src, dim3 active, Emit emit) {
     const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t stridez = size_t(n.x) * n.y;
+    const size_t stridez = size_t(active.x) * active.y;
     using Offset = std::conditional_t<use_wave64, uint32_t, size_t>;
     __shared__ Offset even_z_offsets[Step / 2 + 4];
     __shared__ Offset odd_z_offsets[Step / 2 + 4];
     if (threadIdx.x < Step / 2 + 4) {
         const int input_z = int(blockIdx.y) * Step - 4 + 2 * threadIdx.x;
-        even_z_offsets[threadIdx.x] = size_t(plane_sample<Step + 4, Inverse>(input_z, n.z)) * stridez;
-        odd_z_offsets[threadIdx.x] = size_t(plane_sample<Step + 4, Inverse>(input_z + 1, n.z)) * stridez;
+        even_z_offsets[threadIdx.x] = size_t(plane_sample<Step + 4, Inverse>(input_z, active.z)) * stridez;
+        odd_z_offsets[threadIdx.x] = size_t(plane_sample<Step + 4, Inverse>(input_z + 1, active.z)) * stridez;
     }
     __syncthreads();
     if (column >= stridez) return;
 
-    const int x = column % n.x;
-    const int y = column / n.x;
+    const int x = column % active.x;
+    const int y = column / active.x;
     const T* low = (Inverse && src.low) ? src.low : src.base;
     constexpr int z_pairs = tilez / 2 + 4;
     static_assert(Step % tilez == 0);
@@ -844,7 +847,7 @@ __global__ void zline(Read<T> src, dim3 n, Emit emit) {
 #pragma unroll 1
     for (int step = 0; step < Step / tilez; ++step) {
         const int start_z = int(blockIdx.y) * Step + step * tilez;
-        if (start_z >= n.z) break;
+        if (start_z >= active.z) break;
         const int halo_z = start_z - 4;
         T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
@@ -871,38 +874,38 @@ __global__ void zline(Read<T> src, dim3 n, Emit emit) {
         for (int j = 2; j < z_pairs - 2; ++j) {
             const int z = halo_z + 2 * j;
             if constexpr (Inverse) {
-                if (z < n.z) emit(even_z[j], size_t(z) * stridez + column);
-                if (z + 1 < n.z) emit(odd_z[j], size_t(z + 1) * stridez + column);
+                if (z < active.z) emit(even_z[j], size_t(z) * stridez + column);
+                if (z + 1 < active.z) emit(odd_z[j], size_t(z + 1) * stridez + column);
             } else {
                 const int low_z = z / 2;
-                const int high_z = (n.z + 1) / 2 + low_z;
-                if (z < n.z) emit(even_z[j], size_t(low_z) * stridez + column, x, y, low_z);
-                if (z + 1 < n.z) emit(odd_z[j], size_t(high_z) * stridez + column, x, y, high_z);
+                const int high_z = (active.z + 1) / 2 + low_z;
+                if (z < active.z) emit(even_z[j], size_t(low_z) * stridez + column, x, y, low_z);
+                if (z + 1 < active.z) emit(odd_z[j], size_t(high_z) * stridez + column, x, y, high_z);
             }
         }
     }
 }
 
 template <class T, bool Forward, class Emit>
-__global__ void identity(Read<T> src, dim3 n, Emit emit) {
+__global__ void identity(Read<T> src, dim3 active, Emit emit) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= size_t(n.x) * n.y * n.z) return;
-    const int x = i % n.x;
-    const int y = (i / n.x) % n.y;
-    const int z = i / (size_t(n.x) * n.y);
+    if (i >= size_t(active.x) * active.y * active.z) return;
+    const int x = i % active.x;
+    const int y = (i / active.x) % active.y;
+    const int z = i / (size_t(active.x) * active.y);
     if constexpr (Forward)
         emit(src.get(x, y, z), src.index(x, y, z), x, y, z);
     else
         emit(src.get(x, y, z), src.index(x, y, z));
 }
 
-inline dim3 shrink(dim3 d, int axes) {
+inline dim3 shrink(dim3 active, int axes) {
     if (axes != 1) {
-        d.x = (d.x + 1) / 2;
-        d.y = (d.y + 1) / 2;
+        active.x = (active.x + 1) / 2;
+        active.y = (active.y + 1) / 2;
     }
-    if (axes != 2) d.z = (d.z + 1) / 2;
-    return d;
+    if (axes != 2) active.z = (active.z + 1) / 2;
+    return active;
 }
 
 } // namespace WALTZ::allhalo

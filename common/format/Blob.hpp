@@ -45,9 +45,9 @@ static_assert(sizeof(WaltzHeader) == BlobSize &&
 #undef WALTZ_BLOB_HD
 
 // Check the complete layout before forming pointers into host or device memory.
-inline void decompress_scatter(const void* input, size_t bytes, const WaltzHeader& hdr,
-                               const uint8_t*& wzp_data, const uint8_t*& pwe_index, const uint8_t*& pwe_error,
-                               const uint8_t*& quant_index, const uint8_t*& quant_value) {
+inline void decompress_scatter(const void* archive, size_t bytes, const WaltzHeader& hdr,
+                               const uint8_t*& wzp_data, const uint8_t*& pwe_index_data, const uint8_t*& pwe_error_data,
+                               const uint8_t*& quant_index_data, const uint8_t*& quant_value_data) {
     const bool packed = hdr.packed();
     const unsigned width = hdr.fp64() ? sizeof(double) : sizeof(float);
     const uint64_t index_span = align_bytes(uint64_t(hdr.num_pwe) * sizeof(uint32_t), width);
@@ -63,12 +63,12 @@ inline void decompress_scatter(const void* input, size_t bytes, const WaltzHeade
     const uint64_t quant_bytes = uint64_t(hdr.num_quant_outliers) * sizeof(uint32_t);
     if (quant_offset + 2 * quant_bytes != bytes) throw std::runtime_error("truncated archive or trailing data");
 
-    const uint8_t* data = static_cast<const uint8_t*>(input);
-    wzp_data = data + BlobSize;
-    pwe_index = data + pwe_offset;
-    pwe_error = packed ? pwe_index : pwe_index + index_span;
-    quant_index = data + quant_offset;
-    quant_value = quant_index + quant_bytes;
+    const uint8_t* archive_data = static_cast<const uint8_t*>(archive);
+    wzp_data = archive_data + BlobSize;
+    pwe_index_data = archive_data + pwe_offset;
+    pwe_error_data = packed ? pwe_index_data : pwe_index_data + index_span;
+    quant_index_data = archive_data + quant_offset;
+    quant_value_data = quant_index_data + quant_bytes;
 }
 
 } // namespace WALTZ

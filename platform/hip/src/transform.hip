@@ -100,9 +100,9 @@ namespace WALTZ::allhalo::plane_z {
 inline constexpr int threads = 128;
 
 // Use streaming Z columns only when XY alone saturates the device with queued columns to spare.
-inline bool use_pipeline(const dim3& n, int levels) {
-    const size_t columns = size_t(n.x) * n.y;
-    if (!WALTZ_DCU_TUNED || levels < 2 || columns < threads) return false;
+inline bool use_pipeline(const dim3& dims, int lz) {
+    const size_t columns = size_t(dims.x) * dims.y;
+    if (!WALTZ_DCU_TUNED || lz < 2 || columns < threads) return false;
     int device = -1;
     if (hipGetDevice(&device) != hipSuccess) return false;
     static thread_local int cached_device = -1;
@@ -121,8 +121,8 @@ inline bool use_pipeline(const dim3& n, int levels) {
 }
 
 template <int Level, class T>
-__device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], T sample, int t, int n, int levels,
-                                               T* dst, size_t stridez) {
+__device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], T sample, int t, int n, int lz,
+                                               T* data, size_t stridez) {
     auto& [even, odd, alpha_state, beta_state, gamma_state] = state[Level];
     using warp97::madd;
     if (t & 1) {
@@ -149,29 +149,29 @@ __device__ __forceinline__ void forward_z_step(T (&state)[CDF97_MAX_LEVELS][5], 
         beta_state = next_beta;
         gamma_state = next_gamma;
         if (i < 0) return;
-        if (i < n / 2) dst[(i + lo) * stridez] = next_gamma * (-CDF97::inv_scale<T>);
-        if (levels == 1) {
-            dst[i * stridez] = low;
+        if (i < n / 2) data[(i + lo) * stridez] = next_gamma * (-CDF97::inv_scale<T>);
+        if (lz == 1) {
+            data[i * stridez] = low;
             return;
         }
     }
     if constexpr (Level + 1 < CDF97_MAX_LEVELS) {
-        if (levels > 1) forward_z_step<Level + 1>(state, low, i, lo, levels - 1, dst, stridez);
+        if (lz > 1) forward_z_step<Level + 1>(state, low, i, lo, lz - 1, data, stridez);
     }
 }
 
 template <class T>
-__global__ void forward(const T* src, dim3 shape, int levels, T* dst) {
+__global__ void forward(const T* input, dim3 dims, int lz, T* data) {
     const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stridez = size_t(shape.x) * shape.y;
+    const size_t stridez = size_t(dims.x) * dims.y;
     if (column >= stridez) return;
     T state[CDF97_MAX_LEVELS][5]{};
-    const int n = shape.z;
-    const int end = (((n - 1) >> levels) << levels) + 4 * ((1 << levels) - 1);
+    const int n = dims.z;
+    const int end = (((n - 1) >> lz) << lz) + 4 * ((1 << lz) - 1);
 #pragma unroll 1
     for (int t = 0; t <= end; ++t) {
-        forward_z_step<0>(state, t < n ? src[t * stridez + column] : T(0), t, n, levels,
-                          dst + column, stridez);
+        forward_z_step<0>(state, t < n ? input[t * stridez + column] : T(0), t, n, lz,
+                          data + column, stridez);
     }
 }
 
@@ -226,19 +226,19 @@ __device__ __forceinline__ T inverse_z_step(T (&state)[2][4 + 3 + 4], const Load
 }
 
 template <class T, class Emit>
-__global__ void inverse_pair(const T* bands, const T* low, dim3 shape, Emit emit) {
+__global__ void inverse_pair(const T* z_bands, const T* low, dim3 active, Emit emit) {
     const size_t column = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stridez = size_t(shape.x) * shape.y;
+    const size_t stridez = size_t(active.x) * active.y;
     if (column >= stridez) return;
 
-    const int low_end = (shape.z + 3) / 4;
-    const auto load = [bands = bands + column, low = low + column, low_end, stridez](int z) {
-        return (z < low_end ? low : bands)[z * stridez];
+    const int low_end = (active.z + 3) / 4;
+    const auto load = [z_bands = z_bands + column, low = low + column, low_end, stridez](int z) {
+        return (z < low_end ? low : z_bands)[z * stridez];
     };
     T state[2][4 + 3 + 4]{};
 #pragma unroll 1
-    for (int i = 0; i < int(shape.z); ++i)
-        emit(inverse_z_step<0>(state, load, shape.z, i), i * stridez + column);
+    for (int i = 0; i < int(active.z); ++i)
+        emit(inverse_z_step<0>(state, load, active.z, i), i * stridez + column);
 }
 
 } // namespace WALTZ::allhalo::plane_z
@@ -246,36 +246,36 @@ __global__ void inverse_pair(const T* bands, const T* low, dim3 shape, Emit emit
 namespace WALTZ::allhalo {
 
 template <bool Inverse, class T, class Emit>
-inline void launch_xy(const Read<T>& source, const dim3& n, const Emit& emit, hipStream_t stream) {
-    const unsigned tiles_x = (n.x + 55) / 56;
-    const unsigned tiles_y = (n.y + 7) / 8;
+inline void launch_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
+    const unsigned tiles_x = (active.x + 55) / 56;
+    const unsigned tiles_y = (active.y + 7) / 8;
 #if WALTZ_DCU_TUNED
-    if (n.z == 1) {
+    if (active.z == 1) {
         const unsigned tile_pairs = (tiles_x + 1) / 2;
         if (tiles_y > 65535)
-            xy<T, Inverse, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(source, n, emit);
+            xy<T, Inverse, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(src, active, emit);
         else
-            xy<T, Inverse><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(source, n, emit);
+            xy<T, Inverse><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(src, active, emit);
         return;
     }
 #endif
-    if (n.z == 1 && tiles_y > 65535) {
-        xy<T, Inverse, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(source, n, emit);
+    if (active.z == 1 && tiles_y > 65535) {
+        xy<T, Inverse, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(src, active, emit);
         return;
     }
-    const unsigned warps_per_block = n.z == 1 ? 1 : 4;
-    xy<T, Inverse><<<dim3(tiles_x, tiles_y, (n.z + warps_per_block - 1) / warps_per_block),
-                      32 * warps_per_block, 0, stream>>>(source, n, emit);
+    const unsigned warps_per_block = active.z == 1 ? 1 : 4;
+    xy<T, Inverse><<<dim3(tiles_x, tiles_y, (active.z + warps_per_block - 1) / warps_per_block),
+                      32 * warps_per_block, 0, stream>>>(src, active, emit);
 }
 
 template <class T, class Emit>
-inline void dwt_xy(const Read<T>& source, const dim3& n, const Emit& emit, hipStream_t stream) {
-    launch_xy<false>(source, n, emit, stream);
+inline void dwt_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
+    launch_xy<false>(src, active, emit, stream);
 }
 
 template <class T, class Emit>
-inline void idwt_xy(const Read<T>& source, const dim3& n, const Emit& emit, hipStream_t stream) {
-    launch_xy<true>(source, n, emit, stream);
+inline void idwt_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
+    launch_xy<true>(src, active, emit, stream);
 }
 
 // Split Z and XY passes exchanging intermediate volumes without LDS.
@@ -291,21 +291,21 @@ __device__ __forceinline__ int sample_index(int p, int n) {
 }
 
 template <class T, bool Inverse, class Emit>
-__global__ void depth(const T* __restrict__ input, dim3 n, Emit dst, int steps) {
+__global__ void depth(const T* __restrict__ input, dim3 active, Emit emit, int steps) {
     constexpr int tilez = (std::is_same_v<T, float> ? 8 : 4) * (Inverse ? 2 : 1);
     constexpr int z_pairs = tilez / 2 + 4;
     const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned stridez = n.x * n.y;
+    const unsigned stridez = active.x * active.y;
     if (column >= stridez) return;
 
-    const unsigned x = column % n.x;
-    const unsigned y = column / n.x;
+    const unsigned x = column % active.x;
+    const unsigned y = column / active.x;
     T prev_even[4], prev_odd[4];
 
 #pragma unroll 1
     for (int step = 0; step < steps; ++step) {
         const int halo_z = (int(blockIdx.y) * steps + step) * tilez - 4;
-        if (halo_z + 4 >= int(n.z)) break;
+        if (halo_z + 4 >= int(active.z)) break;
         T even_z[z_pairs], odd_z[z_pairs];
 #pragma unroll
         for (int j = 0; j < z_pairs; ++j) {
@@ -313,8 +313,8 @@ __global__ void depth(const T* __restrict__ input, dim3 n, Emit dst, int steps) 
                 even_z[j] = prev_even[j];
                 odd_z[j] = prev_odd[j];
             } else {
-                const unsigned even_off = sample_index<Inverse>(halo_z + 2 * j, n.z) * stridez + column;
-                const unsigned odd_off = sample_index<Inverse>(halo_z + 2 * j + 1, n.z) * stridez + column;
+                const unsigned even_off = sample_index<Inverse>(halo_z + 2 * j, active.z) * stridez + column;
+                const unsigned odd_off = sample_index<Inverse>(halo_z + 2 * j + 1, active.z) * stridez + column;
                 even_z[j] = input[even_off];
                 odd_z[j] = input[odd_off];
             }
@@ -332,13 +332,13 @@ __global__ void depth(const T* __restrict__ input, dim3 n, Emit dst, int steps) 
         for (int j = 2; j < z_pairs - 2; ++j) {
             const unsigned z = halo_z + 2 * j;
             if constexpr (Inverse) {
-                if (z < n.z) dst(even_z[j], z * stridez + column);
-                if (z + 1 < n.z) dst(odd_z[j], (z + 1) * stridez + column);
+                if (z < active.z) emit(even_z[j], z * stridez + column);
+                if (z + 1 < active.z) emit(odd_z[j], (z + 1) * stridez + column);
             } else {
                 const unsigned low_z = z / 2;
-                const unsigned high_z = low_z + (n.z + 1) / 2;
-                if (z < n.z) dst(even_z[j], low_z * stridez + column, x, y, low_z);
-                if (z + 1 < n.z) dst(odd_z[j], high_z * stridez + column, x, y, high_z);
+                const unsigned high_z = low_z + (active.z + 1) / 2;
+                if (z < active.z) emit(even_z[j], low_z * stridez + column, x, y, low_z);
+                if (z + 1 < active.z) emit(odd_z[j], high_z * stridez + column, x, y, high_z);
             }
         }
     }
@@ -401,7 +401,7 @@ __device__ __forceinline__ void horizontal(T (&samples)[2 * M]) {
 }
 
 template <class T, bool Inverse, class Emit>
-__global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
+__global__ void strip(const T* __restrict__ input, dim3 active, Emit emit) {
     constexpr int wave_width = 64;
     constexpr int pairs_per_lane = 1;
     constexpr int tilex = 2 * pairs_per_lane * wave_width - 8;
@@ -409,20 +409,20 @@ __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
     const int x = int(blockIdx.x) * tilex + int(lane) * 2 * pairs_per_lane - 4;
     const int halo_y = int(blockIdx.y) * 8 - 4;
     const unsigned z = blockIdx.z * (blockDim.x / wave_width) + threadIdx.x / wave_width;
-    if (z >= n.z) return;
+    if (z >= active.z) return;
 
-    const unsigned z_offset = z * n.x * n.y;
+    const unsigned z_offset = z * active.x * active.y;
     T even_y[2 * pairs_per_lane][8], odd_y[2 * pairs_per_lane][8];
     unsigned x_indices[2 * pairs_per_lane];
 #pragma unroll
     for (int k = 0; k < 2 * pairs_per_lane; ++k)
-        x_indices[k] = sample_index<Inverse>(x + k, n.x);
+        x_indices[k] = sample_index<Inverse>(x + k, active.x);
 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         T ev[2 * pairs_per_lane], od[2 * pairs_per_lane];
-        const T* even_row = in + z_offset + sample_index<Inverse>(halo_y + 2 * j, n.y) * n.x;
-        const T* odd_row = in + z_offset + sample_index<Inverse>(halo_y + 2 * j + 1, n.y) * n.x;
+        const T* even_row = input + z_offset + sample_index<Inverse>(halo_y + 2 * j, active.y) * active.x;
+        const T* odd_row = input + z_offset + sample_index<Inverse>(halo_y + 2 * j + 1, active.y) * active.x;
 #pragma unroll
         for (int k = 0; k < 2 * pairs_per_lane; ++k) {
             ev[k] = (j == 0 && Inverse) ? T(0) : even_row[x_indices[k]];
@@ -451,13 +451,13 @@ __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
     for (int j = 2; j < 6; ++j) {
         const unsigned y = halo_y + 2 * j;
         if constexpr (Inverse) {
-            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < n.y) {
+            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < active.y) {
 #pragma unroll
                 for (int k = 0; k < 2 * pairs_per_lane; ++k) {
-                    if (unsigned(x + k) < n.x) {
-                        const unsigned output_offset = z_offset + y * n.x + x + k;
+                    if (unsigned(x + k) < active.x) {
+                        const unsigned output_offset = z_offset + y * active.x + x + k;
                         emit(even_y[k][j], output_offset);
-                        if (y + 1 < n.y) emit(odd_y[k][j], output_offset + n.x);
+                        if (y + 1 < active.y) emit(odd_y[k][j], output_offset + active.x);
                     }
                 }
             }
@@ -470,15 +470,15 @@ __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
             }
             horizontal<wave_width, false, pairs_per_lane>(ev);
             horizontal<wave_width, false, pairs_per_lane>(od);
-            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < n.y) {
-                const unsigned low_y_offset = z_offset + (y / 2) * n.x;
-                const unsigned high_y_offset = low_y_offset + ((n.y + 1) / 2) * n.x;
+            if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < active.y) {
+                const unsigned low_y_offset = z_offset + (y / 2) * active.x;
+                const unsigned high_y_offset = low_y_offset + ((active.y + 1) / 2) * active.x;
 #pragma unroll
                 for (int k = 0; k < 2 * pairs_per_lane; ++k) {
-                    if (unsigned(x + k) < n.x) {
-                        const unsigned band_x = (x + k) / 2 + ((k & 1) ? (n.x + 1) / 2 : 0);
+                    if (unsigned(x + k) < active.x) {
+                        const unsigned band_x = (x + k) / 2 + ((k & 1) ? (active.x + 1) / 2 : 0);
                         emit(ev[k], low_y_offset + band_x);
-                        if (y + 1 < n.y) emit(od[k], high_y_offset + band_x);
+                        if (y + 1 < active.y) emit(od[k], high_y_offset + band_x);
                     }
                 }
             }
@@ -487,213 +487,215 @@ __global__ void strip(const T* __restrict__ in, dim3 n, Emit emit) {
 }
 
 template <class T>
-inline bool valid(const dim3& n, const T* src, T* tmp) {
-    return n.x >= 128 && n.y >= 16 && n.z >= 64 && n.y <= 8 * 65535 && n.z <= 4 * 65535 && src != tmp && tmp;
+inline bool valid(const dim3& active, const T* input, T* scratch) {
+    return active.x >= 128 && active.y >= 16 && active.z >= 64 &&
+           active.y <= 8 * 65535 && active.z <= 4 * 65535 && input != scratch && scratch;
 }
 
 template <class T, bool Inverse, class Emit>
-inline void split(const T* src, T* scratch, const dim3& n, const Emit& out, hipStream_t stream, int steps) {
+inline void split(const T* input, T* scratch, const dim3& active, const Emit& emit, hipStream_t stream, int steps) {
     constexpr int tilez = (std::is_same_v<T, float> ? 8 : 4) * (Inverse ? 2 : 1);
     constexpr int threads = 128;
-    const dim3 z_grid((n.x * n.y + threads - 1) / threads, (n.z + steps * tilez - 1) / (steps * tilez));
-    const dim3 xy_grid((n.x + 119) / 120, (n.y + 7) / 8, (n.z + 3) / 4);
+    const dim3 z_grid((active.x * active.y + threads - 1) / threads, (active.z + steps * tilez - 1) / (steps * tilez));
+    const dim3 xy_grid((active.x + 119) / 120, (active.y + 7) / 8, (active.z + 3) / 4);
     if constexpr (Inverse) {
-        depth<T, true><<<z_grid, threads, 0, stream>>>(src, n, Store<T>{scratch}, steps);
-        strip<T, true><<<xy_grid, 256, 0, stream>>>(scratch, n, out);
+        depth<T, true><<<z_grid, threads, 0, stream>>>(input, active, Store<T>{scratch}, steps);
+        strip<T, true><<<xy_grid, 256, 0, stream>>>(scratch, active, emit);
     } else {
-        strip<T, false><<<xy_grid, 256, 0, stream>>>(src, n, Store<T>{scratch});
-        depth<T, false><<<z_grid, threads, 0, stream>>>(scratch, n, out, steps);
+        strip<T, false><<<xy_grid, 256, 0, stream>>>(input, active, Store<T>{scratch});
+        depth<T, false><<<z_grid, threads, 0, stream>>>(scratch, active, emit, steps);
     }
 }
 
 } // namespace split_wave
 
 template <class T, class Emit>
-inline void idwt_halo(const T* src, const dim3& n, const Emit& emit, hipStream_t stream) {
+inline void idwt_halo(const T* src, const dim3& active, const Emit& emit, hipStream_t stream) {
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     constexpr unsigned shared_bytes = Z * 16 * 64 * sizeof(T);
-    const dim3 grid((n.x + 55) / 56, (n.y + 7) / 8, (n.z + Z - 1) / Z);
-    if (n.x >= 64 && n.y >= 64 && n.z >= 64) {
+    const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
+    if (active.x >= 64 && active.y >= 64 && active.z >= 64) {
         halo3d::inverse<Z, T, Emit, true>
-            <<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, n.x, n.y, n.z, emit);
+            <<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, active.x, active.y, active.z, emit);
         return;
     }
     halo3d::inverse<Z, T, Emit>
-        <<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, n.x, n.y, n.z, emit);
+        <<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, active.x, active.y, active.z, emit);
 }
 
 template <class T, class Emit>
-inline void idwt_xyz(const Read<T>& src, const dim3& n, const Emit& emit, hipStream_t stream) {
+inline void idwt_xyz(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
     constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
     constexpr unsigned shared_bytes = Z * 16 * 64 * sizeof(T);
-    const dim3 grid((n.x + 55) / 56, (n.y + 7) / 8, (n.z + Z - 1) / Z);
-    if (n.x >= 64 && n.y >= 64 && n.z >= 64) {
-        inverse_xyz<Z, T, Emit, true><<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, n, emit);
+    const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
+    if (active.x >= 64 && active.y >= 64 && active.z >= 64) {
+        inverse_xyz<Z, T, Emit, true><<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, active, emit);
         return;
     }
-    inverse_xyz<Z, T, Emit><<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, n, emit);
+    inverse_xyz<Z, T, Emit><<<grid, WALTZ_DCU_TUNED ? 512 : 256, shared_bytes, stream>>>(src, active, emit);
 }
 
 template <class T>
-static void dwt_z(const T* input, T* data, T* scratch, T* coefficients, const dim3& full, int lz, gpu::Stream stream) {
-    if (plane_z::use_pipeline(full, lz)) {
+static void dwt_z(const T* input, T* data, T* scratch, T* coefficients, const dim3& dims, int lz, gpu::Stream stream) {
+    if (plane_z::use_pipeline(dims, lz)) {
         constexpr int block = plane_z::threads;
-        plane_z::forward<<<(full.x * full.y + block - 1) / block, block, 0, stream>>>(input, full, lz, data);
+        plane_z::forward<<<(dims.x * dims.y + block - 1) / block, block, 0, stream>>>(input, dims, lz, data);
         return;
     }
 
-    dim3 active = full;
+    dim3 active = dims;
     for (int level = 0; level < lz; ++level) {
-        T* next = (level & 1) ? coefficients : scratch;
+        T* next_low = (level & 1) ? coefficients : scratch;
         constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
         constexpr int step = 32;
         constexpr int threads = std::is_same_v<T, float> ? 128 : 256;
         zline<Z, T, false, ZSplit<T>, step>
             <<<dim3((active.x * active.y + threads - 1) / threads, (active.z + step - 1) / step),
-               threads, 0, stream>>>(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-                                     ZSplit<T>{data, next, int((active.z + 1) / 2), level + 1 == lz});
-        input = next;
+               threads, 0, stream>>>(Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, active,
+                                     ZSplit<T>{data, next_low, int((active.z + 1) / 2), level + 1 == lz});
+        input = next_low;
         active = shrink(active, 1);
     }
 }
 
 template <class T, class Final>
-static void idwt_z(T* zbase, T* aux, T* scratch, const dim3& full, int lz, const Final& final, gpu::Stream stream) {
+static void idwt_z(T* z_bands, T* z_scratch, T* scratch, const dim3& dims, int lz,
+                   const Final& final, gpu::Stream stream) {
     dim3 sizes[CDF97_MAX_LEVELS];
-    dim3 active = full;
+    dim3 level_dims = dims;
     for (int level = 0; level < lz; ++level) {
-        sizes[level] = active;
-        active = shrink(active, 1);
+        sizes[level] = level_dims;
+        level_dims = shrink(level_dims, 1);
     }
-    const T* previous = nullptr;
-    const bool pipeline = plane_z::use_pipeline(full, lz);
+    const T* previous_low = nullptr;
+    const bool pipeline = plane_z::use_pipeline(dims, lz);
     for (int level = lz - 1; level >= 0; --level) {
         if (pipeline && level >= 1) {
             constexpr int block = plane_z::threads;
-            const dim3 grid((full.x * full.y + block - 1) / block);
-            const T* low = previous ? previous : zbase;
+            const dim3 grid((dims.x * dims.y + block - 1) / block);
+            const T* low = previous_low ? previous_low : z_bands;
             if (level == 1) {
-                plane_z::inverse_pair<<<grid, block, 0, stream>>>(zbase, low, sizes[level - 1], final);
+                plane_z::inverse_pair<<<grid, block, 0, stream>>>(z_bands, low, sizes[level - 1], final);
             } else {
-                T* dst = ((level / 2) & 1) ? aux : scratch;
-                plane_z::inverse_pair<<<grid, block, 0, stream>>>(zbase, low, sizes[level - 1], Store<T>{dst});
-                previous = dst;
+                T* dst = ((level / 2) & 1) ? z_scratch : scratch;
+                plane_z::inverse_pair<<<grid, block, 0, stream>>>(z_bands, low, sizes[level - 1], Store<T>{dst});
+                previous_low = dst;
             }
             --level;
         } else {
-            const Read<T> read{zbase, previous, full, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
-            T* dst = (level & 1) ? aux : scratch;
-            const dim3 n = sizes[level];
+            const Read<T> src{z_bands, previous_low, dims, level + 1 < lz ? sizes[level + 1] : dim3(0, 0, 0)};
+            T* dst = (level & 1) ? z_scratch : scratch;
+            const dim3 active = sizes[level];
             constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
             constexpr int step = 32;
             constexpr int threads = std::is_same_v<T, float> ? 128 : 256;
-            const dim3 grid((n.x * n.y + threads - 1) / threads, (n.z + step - 1) / step);
+            const dim3 grid((active.x * active.y + threads - 1) / threads, (active.z + step - 1) / step);
             if (level == 0)
-                zline<Z, T, true, Final, step><<<grid, threads, 0, stream>>>(read, n, final);
+                zline<Z, T, true, Final, step><<<grid, threads, 0, stream>>>(src, active, final);
             else
-                zline<Z, T, true, Store<T>, step><<<grid, threads, 0, stream>>>(read, n, Store<T>{dst});
-            previous = dst;
+                zline<Z, T, true, Store<T>, step><<<grid, threads, 0, stream>>>(src, active, Store<T>{dst});
+            previous_low = dst;
         }
     }
 }
 
 template <CoefficientLayout Layout, class T, class Final>
-static void idwt_finest(T* fine, T* stage, const dim3& full, const Final& final, gpu::Stream stream) {
+static void idwt_finest(T* fine, T* stage, const dim3& dims, const Final& final, gpu::Stream stream) {
     if constexpr (Layout != CoefficientLayout::Contiguous) {
-        const bool native = std::is_same_v<T, float> && full.y >= 128 && !(full.x % 4);
-        if (!native && split_wave::valid(full, fine, stage)) {
+        const bool native = std::is_same_v<T, float> && dims.y >= 128 && !(dims.x % 4);
+        if (!native && split_wave::valid(dims, fine, stage)) {
             if constexpr (Layout == CoefficientLayout::Compression) {
                 constexpr int steps = std::is_same_v<T, float> ? 2 : 4;
-                split_wave::split<T, true>(fine, stage, full, final, stream, steps);
+                split_wave::split<T, true>(fine, stage, dims, final, stream, steps);
                 return;
             } else if constexpr (std::is_same_v<T, float>) {
-                if (full.y >= 64 && full.z <= 65535 * 8) {
-                    halo3d::slide_i<16><<<dim3((full.x + 55) / 56, (full.y + 23) / 24, (full.z + 15) / 16),
-                                          512, 65536, stream>>>(fine, full.x, full.y, full.z, final, 3);
+                if (dims.y >= 64 && dims.z <= 65535 * 8) {
+                    halo3d::slide_i<16><<<dim3((dims.x + 55) / 56, (dims.y + 23) / 24, (dims.z + 15) / 16),
+                                          512, 65536, stream>>>(fine, dims.x, dims.y, dims.z, final, 3);
                     return;
                 }
             }
         }
     }
     if constexpr (WALTZ_DCU_TUNED && std::is_same_v<T, float> && Layout != CoefficientLayout::Contiguous) {
-        if (full.x >= 128 && full.y >= 128 && full.y <= 65535 && full.z >= 64 && (full.x & 3u) == 0 &&
-            (full.z + 3u) / 4u <= 65535 &&
+        if (dims.x >= 128 && dims.y >= 128 && dims.y <= 65535 && dims.z >= 64 && (dims.x & 3u) == 0 &&
+            (dims.z + 3u) / 4u <= 65535 &&
             ((reinterpret_cast<uintptr_t>(stage) | reinterpret_cast<uintptr_t>(fine)) & 7u) == 0) {
-            wave64::inverse_zpairs<<<dim3((full.x + 255u) / 256u, full.y, (full.z + 15u) / 16u), 128, 0, stream>>>(
-                fine, full, stage);
-            wave64::inverse_xy_pairs<<<dim3((full.x + 119u) / 120u, (full.y + 7u) / 8u, (full.z + 3u) / 4u),
-                                       256, 0, stream>>>(stage, full, final);
+            wave64::inverse_zpairs<<<dim3((dims.x + 255u) / 256u, dims.y, (dims.z + 15u) / 16u), 128, 0, stream>>>(
+                fine, dims, stage);
+            wave64::inverse_xy_pairs<<<dim3((dims.x + 119u) / 120u, (dims.y + 7u) / 8u, (dims.z + 3u) / 4u),
+                                       256, 0, stream>>>(stage, dims, final);
             return;
         }
     }
-    idwt_halo(fine, full, final, stream);
+    idwt_halo(fine, dims, final, stream);
 }
 
 template <class T, bool Regular>
-void dwt2d(const T* input, T* data, T* scratch, const dim3& full, int levels, gpu::Stream stream) {
-    if (!levels) {
-        identity<T, true><<<(size_t(full.x) * full.y + 255) / 256, 256, 0, stream>>>(
-            Read<T>{input, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
+void dwt2d(const T* input, T* data, T* scratch, const dim3& dims, int lxy, gpu::Stream stream) {
+    if (!lxy) {
+        identity<T, true><<<(size_t(dims.x) * dims.y + 255) / 256, 256, 0, stream>>>(
+            Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, dims, Quant<T, Regular>{nullptr, dims, dims, false, true});
         return;
     }
-    dim3 active = full;
-    for (int level = 0; level < levels; ++level) {
-        T* next = (level & 1) ? data : scratch;
-        dwt_xy(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-               Quant<T, Regular>{next, full, active, false, level + 1 == levels}, stream);
-        input = next;
+    dim3 active = dims;
+    for (int level = 0; level < lxy; ++level) {
+        T* next_low = (level & 1) ? data : scratch;
+        dwt_xy(Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, active,
+               Quant<T, Regular>{next_low, dims, active, false, level + 1 == lxy}, stream);
+        input = next_low;
         active = shrink(active, 2);
     }
 }
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt2d(T* coefficients, T* data, T* scratch, const dim3& full, int levels,
+void idwt2d(T* coefficients, T* data, T* scratch, const dim3& dims, int lxy,
             const Final& final, gpu::Stream stream,
-            const uint32_t* active_blocks, uint32_t block_z) {
+            const uint32_t* active_blocks, uint32_t block_depth) {
     (void)active_blocks;
-    (void)block_z;
-    if (!levels) {
-        identity<T, false><<<(size_t(full.x) * full.y + 255) / 256, 256, 0, stream>>>(
-            Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
+    (void)block_depth;
+    if (!lxy) {
+        identity<T, false><<<(size_t(dims.x) * dims.y + 255) / 256, 256, 0, stream>>>(
+            Read<T>{coefficients, nullptr, dims, dim3(0, 0, 0)}, dims, final);
         return;
     }
     dim3 sizes[CDF97_MAX_LEVELS];
-    sizes[0] = full;
-    for (int level = 1; level < levels; ++level)
+    sizes[0] = dims;
+    for (int level = 1; level < lxy; ++level)
         sizes[level] = shrink(sizes[level - 1], 2);
 
-    Read<T> read{coefficients, nullptr, full, dim3(0, 0, 0)};
-    for (int level = levels - 1; level > 0; --level) {
+    Read<T> src{coefficients, nullptr, dims, dim3(0, 0, 0)};
+    for (int level = lxy - 1; level > 0; --level) {
         T* dst = (level & 1) ? data : scratch;
-        idwt_xy(read, sizes[level], Store<T>{dst}, stream);
-        read.low = dst;
-        read.low_dims = sizes[level];
+        idwt_xy(src, sizes[level], Store<T>{dst}, stream);
+        src.low = dst;
+        src.low_dims = sizes[level];
     }
-    idwt_xy(read, full, final, stream);
+    idwt_xy(src, dims, final, stream);
 }
 
 template <class T, bool Regular>
-void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& full,
+void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& dims,
            int lxy, int lz, bool dyadic, gpu::Stream stream) {
     if (!dyadic && lz) {
-        dwt_z(input, data, scratch, coefficients, full, lz, stream);
+        dwt_z(input, data, scratch, coefficients, dims, lz, stream);
         input = data;
     }
     if (!lxy) {
-        identity<T, true><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
-            Read<T>{input, nullptr, full, dim3(0, 0, 0)}, full, Quant<T, Regular>{nullptr, full, full, false, true});
+        identity<T, true><<<(size_t(dims.x) * dims.y * dims.z + 255) / 256, 256, 0, stream>>>(
+            Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, dims, Quant<T, Regular>{nullptr, dims, dims, false, true});
         return;
     }
 
     if (dyadic) {
-        dim3 active = full;
+        dim3 active = dims;
         for (int level = 0; level < lxy; ++level) {
-            T* next = (level & 1) ? scratch : data;
+            T* next_low = (level & 1) ? scratch : data;
             constexpr int Z = std::is_same_v<T, float> ? 8 : 4;
             const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
-            const Quant<T, Regular> emit{next, full, active, true, level + 1 == lxy};
+            const Quant<T, Regular> emit{next_low, dims, active, true, level + 1 == lxy};
             if (level == 0 && lxy > 1) {
-                const Quant<T, Regular, true> fine{data, full, active, true, false};
+                const Quant<T, Regular, true> fine{data, dims, active, true, false};
                 const int steps = (std::is_same_v<T, float> && !(active.x % 4)) ? 4 : 3;
                 if (split_wave::valid(active, input, scratch))
                     split_wave::split<T, false>(input, scratch, active, fine, stream, steps);
@@ -705,53 +707,53 @@ void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& ful
                     input, active.x, active.y, active.z, emit);
             } else {
                 forward_xyz<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
-                    Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active, emit);
+                    Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, active, emit);
             }
-            input = next;
+            input = next_low;
             active = shrink(active, 3);
         }
         return;
     }
 
-    dim3 active = full;
+    dim3 active = dims;
     for (int level = 0; level < lxy; ++level) {
-        T* next = (level & 1) ? data : scratch;
-        dwt_xy(Read<T>{input, nullptr, full, dim3(0, 0, 0)}, active,
-               Quant<T, Regular>{next, full, active, false, level + 1 == lxy}, stream);
-        input = next;
+        T* next_low = (level & 1) ? data : scratch;
+        dwt_xy(Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, active,
+               Quant<T, Regular>{next_low, dims, active, false, level + 1 == lxy}, stream);
+        input = next_low;
         active = shrink(active, 2);
     }
 }
 
 template <CoefficientLayout Layout, class T, class Final>
-void idwt3d(T* coefficients, T* data, T* scratch, const dim3& full, int lxy, int lz, bool dyadic,
+void idwt3d(T* coefficients, T* data, T* scratch, const dim3& dims, int lxy, int lz, bool dyadic,
             const Final& final, gpu::Stream stream,
-            const uint32_t* active_blocks, uint32_t block_z) {
+            const uint32_t* active_blocks, uint32_t block_depth) {
     (void)active_blocks;
-    (void)block_z;
+    (void)block_depth;
     if (!lxy && !lz) {
-        identity<T, false><<<(size_t(full.x) * full.y * full.z + 255) / 256, 256, 0, stream>>>(
-            Read<T>{coefficients, nullptr, full, dim3(0, 0, 0)}, full, final);
+        identity<T, false><<<(size_t(dims.x) * dims.y * dims.z + 255) / 256, 256, 0, stream>>>(
+            Read<T>{coefficients, nullptr, dims, dim3(0, 0, 0)}, dims, final);
         return;
     }
 
     dim3 sizes[CDF97_MAX_LEVELS];
-    dim3 active = full;
+    dim3 level_dims = dims;
     for (int level = 0; level < lxy; ++level) {
-        sizes[level] = active;
-        active = shrink(active, dyadic ? 3 : 2);
+        sizes[level] = level_dims;
+        level_dims = shrink(level_dims, dyadic ? 3 : 2);
     }
-    const T* previous = nullptr;
+    const T* previous_low = nullptr;
     if (dyadic) {
         T* fine = (Layout == CoefficientLayout::Compression && lxy > 1) ? data : coefficients;
         const T* coarse = Layout == CoefficientLayout::Compression ? coefficients : data;
         if constexpr (Layout == CoefficientLayout::Contiguous) {
             if (lxy > 1) {
                 const dim3 low = sizes[1];
-                const size_t row_bytes = size_t(full.x) * sizeof(T);
+                const size_t row_bytes = size_t(dims.x) * sizeof(T);
                 hipMemcpy3DParms copy{};
-                copy.srcPtr = make_hipPitchedPtr(coefficients, row_bytes, row_bytes, full.y);
-                copy.dstPtr = make_hipPitchedPtr(data, row_bytes, row_bytes, full.y);
+                copy.srcPtr = make_hipPitchedPtr(coefficients, row_bytes, row_bytes, dims.y);
+                copy.dstPtr = make_hipPitchedPtr(data, row_bytes, row_bytes, dims.y);
                 copy.extent = make_hipExtent(size_t(low.x) * sizeof(T), low.y, low.z);
                 copy.kind = hipMemcpyDeviceToDevice;
                 const hipError_t status = hipMemcpy3DAsync(&copy, stream);
@@ -759,27 +761,27 @@ void idwt3d(T* coefficients, T* data, T* scratch, const dim3& full, int lxy, int
             }
         }
         for (int level = lxy - 1; level >= 1; --level) {
-            const Read<T> read{coarse, previous, full, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
+            const Read<T> src{coarse, previous_low, dims, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
             T* dst = (level & 1) ? fine : scratch;
-            idwt_xyz(read, sizes[level], Store<T>{dst}, stream);
-            previous = dst;
+            idwt_xyz(src, sizes[level], Store<T>{dst}, stream);
+            previous_low = dst;
         }
-        idwt_finest<Layout>(fine, fine == data ? coefficients : data, full, final, stream);
+        idwt_finest<Layout>(fine, fine == data ? coefficients : data, dims, final, stream);
         return;
     }
 
     for (int level = lxy - 1; level >= 0; --level) {
-        const Read<T> read{coefficients, previous, full, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
+        const Read<T> src{coefficients, previous_low, dims, level + 1 < lxy ? sizes[level + 1] : dim3(0, 0, 0)};
         T* dst = lz ? ((level & 1) ? scratch : data) : ((level & 1) ? data : scratch);
-        const dim3 n = sizes[level];
+        const dim3 active = sizes[level];
         if (level == 0 && !lz)
-            idwt_xy(read, n, final, stream);
+            idwt_xy(src, active, final, stream);
         else
-            idwt_xy(read, n, Store<T>{dst}, stream);
-        previous = dst;
+            idwt_xy(src, active, Store<T>{dst}, stream);
+        previous_low = dst;
     }
     if (lz)
-        idwt_z(lxy ? data : coefficients, lxy ? coefficients : data, scratch, full, lz, final, stream);
+        idwt_z(lxy ? data : coefficients, lxy ? coefficients : data, scratch, dims, lz, final, stream);
 }
 
 template void dwt2d<float, true>(const float*, float*, float*, const dim3&, int, gpu::Stream);

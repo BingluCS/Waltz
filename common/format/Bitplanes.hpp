@@ -113,27 +113,27 @@ inline bool count_signs(const uint8_t* src, size_t bytes, uint32_t count, unsign
 }
 
 template <bool CheckPayload>
-inline bool check(const uint8_t* in, size_t bytes, uint32_t n) {
-    if (!n) return bytes == 0;
-    if (!in || n > UINT32_MAX / 2 || bytes > UINT32_MAX) return false;
+inline bool check(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
+    if (!n) return wzp_bytes == 0;
+    if (!wzp_data || n > UINT32_MAX / 2 || wzp_bytes > UINT32_MAX) return false;
     const uint32_t num_groups = (n + 131071u) / 131072u;
-    if (bytes < size_t(num_groups) * 4) return false;
+    if (wzp_bytes < size_t(num_groups) * 4) return false;
 
-    const uint8_t* body = in + size_t(num_groups) * 4;
+    const uint8_t* body = wzp_data + size_t(num_groups) * 4;
     const uint8_t* cursor = body;
-    const uint8_t* end = in + bytes;
+    const uint8_t* end = wzp_data + wzp_bytes;
 
     AlignedBuffer sorted;
     uint32_t* order = nullptr;
     uint32_t last_offset = 0;
     for (uint32_t g = 0; g < num_groups; ++g) {
-        const uint32_t offset = read<uint32_t>(in + 4 * g);
+        const uint32_t offset = read<uint32_t>(wzp_data + 4 * g);
         if (offset != UINT32_MAX) {
             if (offset < last_offset) {
                 order = sorted.get<uint32_t>(num_groups);
                 for (uint32_t i = 0; i < num_groups; ++i) order[i] = i;
                 std::sort(order, order + num_groups, [&](uint32_t a, uint32_t b) {
-                    return read<uint32_t>(in + 4 * a) < read<uint32_t>(in + 4 * b);
+                    return read<uint32_t>(wzp_data + 4 * a) < read<uint32_t>(wzp_data + 4 * b);
                 });
                 break;
             }
@@ -143,7 +143,7 @@ inline bool check(const uint8_t* in, size_t bytes, uint32_t n) {
 
     for (uint32_t i = 0; i < num_groups; ++i) {
         const uint32_t g = order ? order[i] : i;
-        const uint32_t offset = read<uint32_t>(in + g * 4);
+        const uint32_t offset = read<uint32_t>(wzp_data + g * 4);
         if (offset != UINT32_MAX) {
             if (offset != size_t(cursor - body) || end - cursor < 2) return false;
             uint32_t chunk_mask = read<uint16_t>(cursor);
@@ -191,12 +191,12 @@ inline bool check(const uint8_t* in, size_t bytes, uint32_t n) {
     return cursor == end;
 }
 
-inline bool valid(const uint8_t* in, size_t bytes, uint32_t n) {
-    return check<true>(in, bytes, n);
+inline bool valid(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
+    return check<true>(wzp_data, wzp_bytes, n);
 }
 
-inline bool valid_directory(const uint8_t* in, size_t bytes, uint32_t n) {
-    return check<false>(in, bytes, n);
+inline bool valid_directory(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
+    return check<false>(wzp_data, wzp_bytes, n);
 }
 
 } // namespace WALTZ::planes

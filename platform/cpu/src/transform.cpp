@@ -304,11 +304,11 @@ inline void itransform_x_edges(int nx, int* edges) {
     }
 }
 
-template <class T>
+template <class T, bool FuseZ>
 inline void transform_x(const T* __restrict line, T* __restrict low_x, int nx, T* high_x = nullptr) {
     const int low_count = (nx + 1) / 2;
     const int high_count = nx / 2;
-    if (!high_x) high_x = low_x + low_count;
+    if constexpr (FuseZ) high_x = low_x + low_count;
 #ifdef __AVX2__
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     simdvec<T> even{}, odd{}, alpha_state{}, beta_state{}, gamma_state{};
@@ -511,13 +511,13 @@ inline void dwt_xy(const T* input, T* output, T* y_buffer, const size_t* y_offse
     for (int y = 0; y < count_y; ++y) {
         const T* line = y_buffer + y * buffery_stride;
         if constexpr (FuseZ) {
-            transform_x(line, output + y * nx, nx);
+            transform_x<T, true>(line, output + y * nx, nx);
         } else {
             const int global_y = start_y + y;
             const size_t offset = band(global_y, ny) * stridey;
             T* low_x = (low && !(global_y & 1) ? low : output) + offset;
             T* high_x = output + offset + (nx + 1) / 2;
-            transform_x(line, low_x, nx, high_x);
+            transform_x<T, false>(line, low_x, nx, high_x);
         }
     }
 }

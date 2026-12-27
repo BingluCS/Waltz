@@ -50,7 +50,7 @@ template<class T>void check(dim3 d,int ndims){
    forward_xyz<Z><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+Z-1)/Z),256,56*8*(Z+8)*sizeof(T)>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,1);axis(cpu,d,active,0);axis(cpu,d,active,2);
   }else if(axes==2){
-   xy<T,false><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+3)/4),128>>>(read,active,Emit<T>{b});
+   transform_xy<T><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+3)/4),128>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,1);axis(cpu,d,active,0);
   }else{
    constexpr int Z=std::is_same_v<T, float>?16:8;

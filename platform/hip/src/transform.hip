@@ -3,6 +3,19 @@
 #include "pwe.cuh"
 #include <type_traits>
 
+namespace WALTZ::allhalo {
+
+template <class T>
+__device__ __forceinline__ void synth_low(T& even, T& odd) {
+    even *= CDF97::inv_scale<T>;
+    even = madd(-CDF97::delta<T>, -T(0), even);
+    odd = madd(-CDF97::gamma<T>, even + neighbor<false, false>(even), -T(0));
+    even = madd(-CDF97::beta<T>, odd + neighbor<true, false>(odd), even);
+    odd = madd(-CDF97::alpha<T>, even + neighbor<false, false>(even), odd);
+}
+
+} // namespace WALTZ::allhalo
+
 // Wave64 inverse and the streaming column pipeline for Plane Z.
 
 namespace WALTZ::allhalo::wave64 {
@@ -245,37 +258,50 @@ __global__ void inverse_pair(const T* z_bands, const T* low, dim3 active, Emit e
 
 namespace WALTZ::allhalo {
 
-template <bool Inverse, class T, class Emit>
-inline void launch_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
+template <class T, class Emit>
+inline void dwt_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
     const unsigned tiles_x = (active.x + 55) / 56;
     const unsigned tiles_y = (active.y + 7) / 8;
 #if WALTZ_DCU_TUNED
     if (active.z == 1) {
         const unsigned tile_pairs = (tiles_x + 1) / 2;
         if (tiles_y > 65535)
-            xy<T, Inverse, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(src, active, emit);
+            transform_xy<T, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(src, active, emit);
         else
-            xy<T, Inverse><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(src, active, emit);
+            transform_xy<T><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(src, active, emit);
         return;
     }
 #endif
     if (active.z == 1 && tiles_y > 65535) {
-        xy<T, Inverse, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(src, active, emit);
+        transform_xy<T, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(src, active, emit);
         return;
     }
     const unsigned warps_per_block = active.z == 1 ? 1 : 4;
-    xy<T, Inverse><<<dim3(tiles_x, tiles_y, (active.z + warps_per_block - 1) / warps_per_block),
-                      32 * warps_per_block, 0, stream>>>(src, active, emit);
-}
-
-template <class T, class Emit>
-inline void dwt_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
-    launch_xy<false>(src, active, emit, stream);
+    const dim3 grid(tiles_x, tiles_y, (active.z + warps_per_block - 1) / warps_per_block);
+    transform_xy<T><<<grid, 32 * warps_per_block, 0, stream>>>(src, active, emit);
 }
 
 template <class T, class Emit>
 inline void idwt_xy(const Read<T>& src, const dim3& active, const Emit& emit, hipStream_t stream) {
-    launch_xy<true>(src, active, emit, stream);
+    const unsigned tiles_x = (active.x + 55) / 56;
+    const unsigned tiles_y = (active.y + 7) / 8;
+#if WALTZ_DCU_TUNED
+    if (active.z == 1) {
+        const unsigned tile_pairs = (tiles_x + 1) / 2;
+        if (tiles_y > 65535)
+            itransform_xy<T, Emit, true><<<tile_pairs * tiles_y, 64, 0, stream>>>(src, active, emit);
+        else
+            itransform_xy<T><<<dim3(tile_pairs, tiles_y), 64, 0, stream>>>(src, active, emit);
+        return;
+    }
+#endif
+    if (active.z == 1 && tiles_y > 65535) {
+        itransform_xy<T, Emit, true><<<tiles_x * tiles_y, 32, 0, stream>>>(src, active, emit);
+        return;
+    }
+    const unsigned warps_per_block = active.z == 1 ? 1 : 4;
+    const dim3 grid(tiles_x, tiles_y, (active.z + warps_per_block - 1) / warps_per_block);
+    itransform_xy<T><<<grid, 32 * warps_per_block, 0, stream>>>(src, active, emit);
 }
 
 // Split Z and XY passes exchanging intermediate volumes without LDS.

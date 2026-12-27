@@ -350,8 +350,8 @@ inline void transform_x(const T* __restrict line, T* __restrict low_x, int nx, T
 #endif
 }
 
-// With edge indices, X reads the original bands and writes padded Y scratch.
-// Dyadic X receives mirrored bands and must write exactly nx output samples.
+// Dyadic bands already include the reflected samples. Plane and 2D gather
+// the edges here. All three layouts write only the real output width.
 template <class T, bool OnlyLow = false>
 inline void itransform_x(const T* __restrict low_x, T* __restrict dst_line, int nx,
                          const T* high_x, const int* edges) {
@@ -404,7 +404,7 @@ inline void itransform_x(const T* __restrict low_x, T* __restrict dst_line, int 
             }
 #endif
             T* out_ptr = dst_line + 2 * (i - simd_width);
-            if (edges || 2 * i <= nx) {
+            if (2 * i <= nx) {
                 store_simd(out_ptr, first);
                 store_simd(out_ptr + simd_width, second);
             } else {
@@ -430,7 +430,7 @@ inline void itransform_x(const T* __restrict low_x, T* __restrict dst_line, int 
     };
     auto save_x = [&](int j, T even, T odd) {
         dst_line[j] = even;
-        if (edges || j + 1 < nx) dst_line[j + 1] = odd;
+        if (j + 1 < nx) dst_line[j + 1] = odd;
     };
     lifting<T, true>(2 * low_count, load_x, save_x);
 #endif
@@ -641,23 +641,52 @@ inline void itransform_z_window(const T* input, const T* low, T* z_buffer, const
     }
 }
 
-// 2D and Plane retain X before Y, including the Y warm-up rows.
-template <class T, bool Sparse>
-inline void itransform_x_tile(const T* input, const T* low, T* x_buffer, const size_t* y_offsets,
-                              const int* edges, int nx, int padded_x, bool init_y_state, unsigned active_xy_bands) {
-    for (int y = init_y_state ? 1 : 0; y < tiley; ++y) {
-        const size_t offset = y_offsets[y];
-        const T* low_x = (low && !(y & 1) ? low : input) + offset;
-        const T* high_x = input + offset + (nx + 1) / 2;
-        T* dst_line = x_buffer + y * padded_x;
-        const unsigned x_bands = active_xy_bands >> (2 * (y & 1));
-        if (Sparse && !(x_bands & 3))
-            std::fill_n(dst_line, padded_x, T{});
-        else if (Sparse && !(x_bands & 2))
-            itransform_x<T, true>(low_x, dst_line, nx, nullptr, edges);
-        else
-            itransform_x(low_x, dst_line, nx, high_x, edges);
+// Invert Y for one X band. The state is valid only for consecutive active
+// strips in the same Z slice. Missing high-Y inputs need no memory reads.
+template <class T>
+__attribute__((noinline)) void itransform_y_band(const T* low_y, const T* high_y, const size_t* y_offsets,
+                                                 T* y_state, T* x_buffer, int width, int padded_x,
+                                                 bool reuse_y, bool save_state) {
+    constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
+    const size_t* offsets = y_offsets + (reuse_y ? tiley : 0);
+    int x = 0;
+    auto load_y = [&](int y) {
+        const T* input = y & 1 ? high_y : low_y;
+        simdvec<T> values{};
+        if (input) load_simd(input + offsets[y] + x, values);
+        return values;
+    };
+    auto save_y = [&](int y, simdvec<T> even, simdvec<T> odd) {
+        store_simd(x_buffer + y * padded_x + x, even);
+        store_simd(x_buffer + (y + 1) * padded_x + x, odd);
+    };
+    for (; x + simd_width <= width; x += simd_width) {
+        lifting<T, true>(tiley, load_y, save_y, y_state + x, reuse_y, padded_x, save_state);
     }
+#ifdef __AVX2__
+    if (x < width) {
+        const int valid = width - x;
+        auto load_y_tail = [&](int y) {
+            const T* input = y & 1 ? high_y : low_y;
+            if (!input) return simdvec<T>{};
+            const T* src = input + offsets[y] + x;
+#ifdef __AVX512F__
+            if constexpr (std::is_same_v<T, float>)
+                return _mm512_maskz_loadu_ps((1u << valid) - 1, src);
+            else
+                return _mm512_maskz_loadu_pd((1u << valid) - 1, src);
+#else
+            if constexpr (std::is_same_v<T, float>)
+                return _mm256_maskload_ps(src, _mm256_cmpgt_epi32(
+                    _mm256_set1_epi32(valid), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+            else
+                return _mm256_maskload_pd(src, _mm256_cmpgt_epi64(
+                    _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
+#endif
+        };
+        lifting<T, true>(tiley, load_y_tail, save_y, y_state + x, reuse_y, padded_x, save_state);
+    }
+#endif
 }
 
 template <class T, bool FuseZ, bool Sparse>
@@ -752,14 +781,32 @@ void idwt_xy(const T* data, const uint8_t* active_blocks, int block_depth, T* ou
         }
     } else {
         const size_t z_offset = size_t(start_z) * stridez;
+        const T* input = data + z_offset;
+        const int band_stride = padded_x / 2;
         T* y_state = thread_scratch;
         T* x_buffer = y_state + 4 * padded_x + simd_width;
-        for (int first = reuse_y ? tiley : 0; first <= tiley; first += tiley) {
-            const bool init_y_state = first == 0;
-            itransform_x_tile<T, Sparse>(data + z_offset, low ? low + z_offset : nullptr, x_buffer,
-                                         y_offsets + first, edges, nx, padded_x, init_y_state, active_band_mask);
-            itransform_y(x_buffer, y_state, output, stridey, stridez, nx, padded_x, ny, start_y, start_z,
-                         init_y_state, 0);
+        const bool save_state = start_y + tiley < ny;
+        const bool only_low_x = Sparse && !(active_band_mask & 10u);
+
+        itransform_y_band(low ? low + z_offset : input, !Sparse || (active_band_mask & 4u) ? input : nullptr,
+                          y_offsets, y_state, x_buffer, low_count, padded_x, reuse_y, save_state);
+        if (!only_low_x) {
+            const T* high_x = input + low_count;
+            itransform_y_band(!Sparse || (active_band_mask & 2u) ? high_x : nullptr,
+                              !Sparse || (active_band_mask & 8u) ? high_x : nullptr, y_offsets,
+                              y_state + band_stride, x_buffer + band_stride, nx / 2, padded_x,
+                              reuse_y && (!Sparse || *reuse_high_x), save_state);
+        }
+        if constexpr (Sparse) *reuse_high_x = !only_low_x;
+
+        for (int y = 0; y < tiley && start_y + y < ny; ++y) {
+            const T* low_x = x_buffer + y * padded_x;
+            T* dst_line = output + z_offset + (start_y + y) * stridey;
+            if (only_low_x) {
+                itransform_x<T, true>(low_x, dst_line, nx, nullptr, edges);
+            } else {
+                itransform_x<T, false>(low_x, dst_line, nx, low_x + band_stride, edges);
+            }
         }
     }
 }
@@ -1065,10 +1112,11 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const Wal
             T* level_output = level ? bands + ((level - 1) % 2) * ((config.dimx + 1) / 2) : output;
             const auto inverse = level == 0 ? idwt_xy<T, false, true> : idwt_xy<T, false, false>;
             bool reuse_y = false;
+            bool reuse_high_x = false;
 #pragma omp for schedule(static)
             for (int start_y = 0; start_y < ny; start_y += tiley) {
                 inverse(data, active_blocks, 1, level_output, low, thread_scratch, stridey, stridez,
-                        nx, ny, 1, start_y, 0, reuse_y, edges, nullptr);
+                        nx, ny, 1, start_y, 0, reuse_y, edges, &reuse_high_x);
                 reuse_y = true;
             }
             low = level_output;

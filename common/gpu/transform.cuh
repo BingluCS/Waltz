@@ -698,8 +698,13 @@ __device__ __forceinline__ int plane_sample(int p, int length) {
     return r;
 }
 
-template <class T, bool Inverse, class Emit, bool FlatGrid = false>
-__global__ void xy(Read<T> src, dim3 active, Emit emit) {
+#if WALTZ_HIP
+template <class T>
+__device__ __forceinline__ void synth_low(T& even, T& odd);
+#endif
+
+template <class T, class Emit, bool FlatGrid = false>
+__global__ void transform_xy(Read<T> src, dim3 active, Emit emit) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int warps_per_block = blockDim.x / 32;
@@ -716,7 +721,101 @@ __global__ void xy(Read<T> src, dim3 active, Emit emit) {
         const unsigned tiles_x = (active.x + 55) / 56;
         tile_x = blockIdx.x % tiles_x;
         tile_y = blockIdx.x / tiles_x;
-    } else if constexpr (!Inverse || use_wave64) {
+    } else {
+        const int group = int(blockIdx.x) / warps_per_block * warps_per_block;
+        const int first_z = int(blockIdx.z) * warps_per_block;
+        if (group + warps_per_block <= int(gridDim.x) && first_z + warps_per_block <= int(active.z)) {
+            tile_x = group + warp;
+            z = first_z + int(blockIdx.x) - group;
+        }
+    }
+
+    using Offset = std::conditional_t<use_wave64, uint32_t, size_t>;
+    if (z >= int(active.z) || (WALTZ_HIP && tile_x * 56 >= int(active.x))) return;
+
+    const int halo_x = tile_x * 56 - 4;
+    const int halo_y = tile_y * 8 - 4;
+    const int x = halo_x + 2 * lane;
+    const int x0 = plane_sample<64, false>(x, active.x);
+    const int x1 = plane_sample<64, false>(x + 1, active.x);
+    const size_t z_offset = size_t(z) * src.dims.x * src.dims.y;
+    const T* base_slice = src.base + z_offset;
+    const bool can_load_pair = use_wave64 && halo_x >= 0 && halo_x + 64 <= int(active.x) &&
+                               !(src.dims.x & 1) &&
+                               !(reinterpret_cast<uintptr_t>(base_slice) % (2 * sizeof(T)));
+
+    T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const Offset even_offset = size_t(plane_sample<16, false>(halo_y + 2 * j, active.y)) * src.dims.x;
+        const Offset odd_offset = size_t(plane_sample<16, false>(halo_y + 2 * j + 1, active.y)) * src.dims.x;
+        if (can_load_pair) {
+            using Pair = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
+            const Pair even_pair = *reinterpret_cast<const Pair*>(base_slice + even_offset + x);
+            const Pair odd_pair = *reinterpret_cast<const Pair*>(base_slice + odd_offset + x);
+            even_y0[j] = even_pair.x;
+            even_y1[j] = even_pair.y;
+            odd_y0[j] = odd_pair.x;
+            odd_y1[j] = odd_pair.y;
+        } else {
+            even_y0[j] = base_slice[even_offset + x0];
+            even_y1[j] = base_slice[even_offset + x1];
+            odd_y0[j] = base_slice[odd_offset + x0];
+            odd_y1[j] = base_slice[odd_offset + x1];
+        }
+    }
+    lift_forward(even_y0, odd_y0);
+    lift_forward(even_y1, odd_y1);
+#pragma unroll
+    for (int j = 2; j < 6; ++j) {
+        const int y = halo_y + 2 * j;
+        T ll = even_y0[j] * CDF97::scale<T>;
+        T hl = even_y1[j] * CDF97::scale<T>;
+        T lh = odd_y0[j] * (-CDF97::inv_scale<T>);
+        T hh = odd_y1[j] * (-CDF97::inv_scale<T>);
+        analysis_x(ll, hl);
+        analysis_x(lh, hh);
+        if (lane >= 2 && lane < 30 && x < active.x) {
+            const int low_x = x / 2;
+            const int high_x = (active.x + 1) / 2 + low_x;
+            const int low_y = y / 2;
+            const int high_y = (active.y + 1) / 2 + low_y;
+            if (y < active.y) {
+                emit(ll, src.index(low_x, low_y, z), low_x, low_y, z);
+                if (x + 1 < active.x) emit(hl, src.index(high_x, low_y, z), high_x, low_y, z);
+            }
+            if (y + 1 < active.y) {
+                emit(lh, src.index(low_x, high_y, z), low_x, high_y, z);
+                if (x + 1 < active.x) emit(hh, src.index(high_x, high_y, z), high_x, high_y, z);
+            }
+        }
+    }
+}
+
+template <class T, class Emit, bool FlatGrid = false>
+__global__ void
+#if !WALTZ_HIP
+// Four warps per Plane block. Preserve the original FP32 and FP64 residency.
+__launch_bounds__(128, std::is_same_v<T, float> ? 10 : 8)
+#endif
+itransform_xy(Read<T> src, dim3 active, Emit emit) {
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const int warps_per_block = blockDim.x / 32;
+    int tile_x = blockIdx.x;
+    int tile_y = blockIdx.y;
+    int z = int(blockIdx.z) * warps_per_block + warp;
+
+    if (use_wave64 && active.z == 1) {
+        const unsigned tile_pairs = ((active.x + 55) / 56 + 1) / 2;
+        tile_x = 2 * int(FlatGrid ? blockIdx.x % tile_pairs : blockIdx.x) + warp;
+        if constexpr (FlatGrid) tile_y = blockIdx.x / tile_pairs;
+        z = 0;
+    } else if constexpr (FlatGrid) {
+        const unsigned tiles_x = (active.x + 55) / 56;
+        tile_x = blockIdx.x % tiles_x;
+        tile_y = blockIdx.x / tiles_x;
+    } else if constexpr (use_wave64) {
         const int group = int(blockIdx.x) / warps_per_block * warps_per_block;
         const int first_z = int(blockIdx.z) * warps_per_block;
         if (group + warps_per_block <= int(gridDim.x) && first_z + warps_per_block <= int(active.z)) {
@@ -727,95 +826,69 @@ __global__ void xy(Read<T> src, dim3 active, Emit emit) {
 
     using Offset = std::conditional_t<use_wave64, uint32_t, size_t>;
     __shared__ Offset y_offsets[16];
-    if constexpr (Inverse) {
-        if (threadIdx.x < 16) {
-            const int y = tile_y * 8 - 4 + int(threadIdx.x);
-            y_offsets[threadIdx.x] = size_t(plane_sample<16, true>(y, active.y)) * src.dims.x;
-        }
-        __syncthreads();
+    if (threadIdx.x < 16) {
+        const int y = tile_y * 8 - 4 + int(threadIdx.x);
+        y_offsets[threadIdx.x] = size_t(plane_sample<16, true>(y, active.y)) * src.dims.x;
     }
+    __syncthreads();
     if (z >= int(active.z) || (WALTZ_HIP && tile_x * 56 >= int(active.x))) return;
 
     const int halo_x = tile_x * 56 - 4;
     const int halo_y = tile_y * 8 - 4;
     const int x = halo_x + 2 * lane;
-    const int x0 = plane_sample<64, Inverse>(x, active.x);
-    const int x1 = plane_sample<64, Inverse>(x + 1, active.x);
+    const int x0 = plane_sample<64, true>(x, active.x);
+    const int x1 = plane_sample<64, true>(x + 1, active.x);
     const size_t z_offset = size_t(z) * src.dims.x * src.dims.y;
     const T* base_slice = src.base + z_offset;
-    const T* low_slice = (Inverse && src.low) ? src.low + z_offset : base_slice;
-
-    const bool can_load_pair = use_wave64 && !Inverse && halo_x >= 0 && halo_x + 64 <= int(active.x) &&
-                               !(src.dims.x & 1) &&
-                               !(reinterpret_cast<uintptr_t>(base_slice) % (2 * sizeof(T)));
+    const T* low_slice = src.low ? src.low + z_offset : base_slice;
 
     T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const Offset even_offset = Inverse ? y_offsets[2 * j]
-                                           : size_t(plane_sample<16, Inverse>(halo_y + 2 * j, active.y)) * src.dims.x;
-        const Offset odd_offset = Inverse ? y_offsets[2 * j + 1]
-                                          : size_t(plane_sample<16, Inverse>(halo_y + 2 * j + 1, active.y)) * src.dims.x;
-        if (can_load_pair) {
-            using Pair = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
-            const Pair even_pair = *reinterpret_cast<const Pair*>(base_slice + even_offset + x);
-            const Pair odd_pair = *reinterpret_cast<const Pair*>(base_slice + odd_offset + x);
-            even_y0[j] = even_pair.x;
-            even_y1[j] = even_pair.y;
-            odd_y0[j] = odd_pair.x;
-            odd_y1[j] = odd_pair.y;
-        } else {
-            even_y0[j] = low_slice[even_offset + x0];
-            even_y1[j] = base_slice[even_offset + x1];
-            odd_y0[j] = base_slice[odd_offset + x0];
-            odd_y1[j] = base_slice[odd_offset + x1];
-        }
-        if constexpr (Inverse) {
-            synthesis_x(even_y0[j], even_y1[j]);
-            synthesis_x(odd_y0[j], odd_y1[j]);
-        }
+        const Offset even_offset = y_offsets[2 * j];
+        const Offset odd_offset = y_offsets[2 * j + 1];
+        even_y0[j] = j ? low_slice[even_offset + x0] : T(0);
+        even_y1[j] = j ? base_slice[even_offset + x1] : T(0);
+        odd_y0[j] = base_slice[odd_offset + x0];
+        odd_y1[j] = base_slice[odd_offset + x1];
     }
-    if constexpr (Inverse) {
-        warp97::lift_inverse(even_y0, odd_y0);
+#if WALTZ_HIP
+    // HIP has no decoded activity map. Vote on the loaded X detail band.
+    bool has_detail = false;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        has_detail |= (even_y1[j] != T(0)) | (odd_y1[j] != T(0));
+    }
+    const bool high_x_active = __any(has_detail);
+#else
+    constexpr bool high_x_active = true;
+#endif
+    // Synthesize Y first. Only four interior pairs need X shuffles.
+    warp97::lift_inverse(even_y0, odd_y0);
+    if (high_x_active) {
         warp97::lift_inverse(even_y1, odd_y1);
-    } else {
-        lift_forward(even_y0, odd_y0);
-        lift_forward(even_y1, odd_y1);
     }
 #pragma unroll
     for (int j = 2; j < 6; ++j) {
         const int y = halo_y + 2 * j;
-        if constexpr (Inverse) {
-            if (lane >= 2 && lane < 30 && x < active.x) {
-                if (y < active.y) {
-                    emit(even_y0[j], src.index(x, y, z));
-                    if (x + 1 < active.x) emit(even_y1[j], src.index(x + 1, y, z));
-                }
-                if (y + 1 < active.y) {
-                    emit(odd_y0[j], src.index(x, y + 1, z));
-                    if (x + 1 < active.x) emit(odd_y1[j], src.index(x + 1, y + 1, z));
-                }
+#if WALTZ_HIP
+        if (!high_x_active) {
+            synth_low(even_y0[j], even_y1[j]);
+            synth_low(odd_y0[j], odd_y1[j]);
+        } else
+#endif
+        {
+            synthesis_x(even_y0[j], even_y1[j]);
+            synthesis_x(odd_y0[j], odd_y1[j]);
+        }
+        if (lane >= 2 && lane < 30 && x < active.x) {
+            if (y < active.y) {
+                emit(even_y0[j], src.index(x, y, z));
+                if (x + 1 < active.x) emit(even_y1[j], src.index(x + 1, y, z));
             }
-        } else {
-            T ll = even_y0[j] * CDF97::scale<T>;
-            T hl = even_y1[j] * CDF97::scale<T>;
-            T lh = odd_y0[j] * (-CDF97::inv_scale<T>);
-            T hh = odd_y1[j] * (-CDF97::inv_scale<T>);
-            analysis_x(ll, hl);
-            analysis_x(lh, hh);
-            if (lane >= 2 && lane < 30 && x < active.x) {
-                const int low_x = x / 2;
-                const int high_x = (active.x + 1) / 2 + low_x;
-                const int low_y = y / 2;
-                const int high_y = (active.y + 1) / 2 + low_y;
-                if (y < active.y) {
-                    emit(ll, src.index(low_x, low_y, z), low_x, low_y, z);
-                    if (x + 1 < active.x) emit(hl, src.index(high_x, low_y, z), high_x, low_y, z);
-                }
-                if (y + 1 < active.y) {
-                    emit(lh, src.index(low_x, high_y, z), low_x, high_y, z);
-                    if (x + 1 < active.x) emit(hh, src.index(high_x, high_y, z), high_x, high_y, z);
-                }
+            if (y + 1 < active.y) {
+                emit(odd_y0[j], src.index(x, y + 1, z));
+                if (x + 1 < active.x) emit(odd_y1[j], src.index(x + 1, y + 1, z));
             }
         }
     }

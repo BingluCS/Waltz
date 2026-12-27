@@ -343,6 +343,8 @@ __global__ void forward(const T* __restrict__ src, int nx, int ny, int nz, Emit 
     }
 }
 
+// Dyadic synthesis uses Z, then Y, then X on both the repair and decode paths.
+// Only the four interior Y pairs need X shuffles. All lanes participate before stores.
 template <int Z, class T, class Emit, bool SingleFold = false>
 __global__
 #if WALTZ_HIP
@@ -394,19 +396,18 @@ void inverse(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int at = k * slice_stride + 2 * j * 64 + lane;
-            T low_y0 = j ? shared_mem[at] : T(0);
-            T low_y1 = j ? shared_mem[at + 32] : T(0);
-            T high_y0 = shared_mem[at + 64];
-            T high_y1 = shared_mem[at + 96];
-            synthesis_x<true>(low_y0, low_y1);
-            synthesis_x<true>(high_y0, high_y1);
-            even_y0[j] = low_y0;
-            even_y1[j] = low_y1;
-            odd_y0[j] = high_y0;
-            odd_y1[j] = high_y1;
+            even_y0[j] = j ? shared_mem[at] : T(0);
+            even_y1[j] = j ? shared_mem[at + 32] : T(0);
+            odd_y0[j] = shared_mem[at + 64];
+            odd_y1[j] = shared_mem[at + 96];
         }
         warp97::lift_inverse(even_y0, odd_y0);
         warp97::lift_inverse(even_y1, odd_y1);
+#pragma unroll
+        for (int j = 2; j < 6; ++j) {
+            synthesis_x<true>(even_y0[j], even_y1[j]);
+            synthesis_x<true>(odd_y0[j], odd_y1[j]);
+        }
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
             const int y = halo_y + 2 * j;
@@ -486,19 +487,18 @@ void slide_i(const T* __restrict__ src, int nx, int ny, int nz, Emit emit, int c
             for (int j = 0; j < 8; ++j) {
                 const int even_at = k * ring_stride + ((8 * step + 2 * j + 14) % 15) * 64 + lane;
                 const int odd_at = k * ring_stride + ((8 * step + 2 * j) % 15) * 64 + lane;
-                T low_y0 = j ? shared_mem[even_at] : T(0);
-                T low_y1 = j ? shared_mem[even_at + 32] : T(0);
-                T high_y0 = shared_mem[odd_at];
-                T high_y1 = shared_mem[odd_at + 32];
-                synthesis_x<true>(low_y0, low_y1);
-                synthesis_x<true>(high_y0, high_y1);
-                even_y0[j] = low_y0;
-                even_y1[j] = low_y1;
-                odd_y0[j] = high_y0;
-                odd_y1[j] = high_y1;
+                even_y0[j] = j ? shared_mem[even_at] : T(0);
+                even_y1[j] = j ? shared_mem[even_at + 32] : T(0);
+                odd_y0[j] = shared_mem[odd_at];
+                odd_y1[j] = shared_mem[odd_at + 32];
             }
             warp97::lift_inverse(even_y0, odd_y0);
             warp97::lift_inverse(even_y1, odd_y1);
+#pragma unroll
+            for (int j = 2; j < 6; ++j) {
+                synthesis_x<true>(even_y0[j], even_y1[j]);
+                synthesis_x<true>(odd_y0[j], odd_y1[j]);
+            }
 #pragma unroll
             for (int j = 2; j < 6; ++j) {
                 const int y = halo_y + 2 * j;
@@ -656,19 +656,18 @@ void inverse_xyz(Read<T> src, dim3 active, Emit emit) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int at = k * slice_stride + 2 * j * 64 + lane;
-            T low_y0 = j ? shared_mem[at] : T(0);
-            T low_y1 = j ? shared_mem[at + 32] : T(0);
-            T high_y0 = shared_mem[at + 64];
-            T high_y1 = shared_mem[at + 96];
-            synthesis_x<true>(low_y0, low_y1);
-            synthesis_x<true>(high_y0, high_y1);
-            even_y0[j] = low_y0;
-            even_y1[j] = low_y1;
-            odd_y0[j] = high_y0;
-            odd_y1[j] = high_y1;
+            even_y0[j] = j ? shared_mem[at] : T(0);
+            even_y1[j] = j ? shared_mem[at + 32] : T(0);
+            odd_y0[j] = shared_mem[at + 64];
+            odd_y1[j] = shared_mem[at + 96];
         }
         warp97::lift_inverse(even_y0, odd_y0);
         warp97::lift_inverse(even_y1, odd_y1);
+#pragma unroll
+        for (int j = 2; j < 6; ++j) {
+            synthesis_x<true>(even_y0[j], even_y1[j]);
+            synthesis_x<true>(odd_y0[j], odd_y1[j]);
+        }
 #pragma unroll
         for (int j = 2; j < 6; ++j) {
             const int y = halo_y + 2 * j;

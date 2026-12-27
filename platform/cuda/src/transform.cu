@@ -135,7 +135,8 @@ __device__ __forceinline__ void advance_y(T (&state)[4], T low, T high, T& even,
     beta_state = next_beta;
 }
 
-// One warp per output Z: stage 8 fresh rows, synthesize X, and advance both interleaved Y columns.
+// Each warp advances two Y streams after Z synthesis. The first eight rows
+// only initialize Y state. Subsequent steps synthesize X for the output rows.
 template <int Z, int R, class T, class Emit>
 __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
     constexpr int z_pairs = Z / 2 + 4;
@@ -191,12 +192,14 @@ __global__ void __launch_bounds__(32 * Z, 2) bridge(const T* __restrict__ src, i
                 T low_y1 = z_output[off + 32];
                 T high_y0 = z_output[off + row_width];
                 T high_y1 = z_output[off + row_width + 32];
-                synthesis_x(low_y0, low_y1);
-                synthesis_x(high_y0, high_y1);
 
                 T even_y0, odd_y0, even_y1, odd_y1;
                 advance_y(state_x0, low_y0, high_y0, even_y0, odd_y0);
                 advance_y(state_x1, low_y1, high_y1, even_y1, odd_y1);
+                if (step) {
+                    synthesis_x(even_y0, even_y1);
+                    synthesis_x(odd_y0, odd_y1);
+                }
                 const int y = halo_y + 8 * step - 4 + 2 * j;
                 if (step && lane >= 2 && lane < 30 && output_x < nx) {
                     const unsigned pos = unsigned(output_z) * stridez + unsigned(y) * nx + output_x;
@@ -347,51 +350,30 @@ __global__ void __launch_bounds__(512, 2) skip_i(
         for (int k = warp; k < Z && halo_z + 4 + k < nz; k += blockDim.x / 32) {
             T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
             const unsigned xy_mask = (flags | (flags >> 4)) & 15u;
-            if (xy_mask == 1u || xy_mask == 15u) {
+            if (xy_mask) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int even_at = k * ring_stride + ((8 * step + 2 * j + 14) % 15) * 64 + lane;
                     const int odd_at = k * ring_stride + ((8 * step + 2 * j) % 15) * 64 + lane;
-                    T low_y0 = j ? shared_mem[even_at] : T(0);
-                    T low_y1 = T(0);
-                    T high_y0 = T(0);
-                    T high_y1 = T(0);
-                    if (xy_mask == 15u) {
-                        if (j) {
-                            low_y1 = shared_mem[even_at + 32];
-                            synthesis_x(low_y0, low_y1);
-                        }
-                        high_y0 = shared_mem[odd_at];
-                        high_y1 = shared_mem[odd_at + 32];
-                        synthesis_x(high_y0, high_y1);
-                    } else if (j) {
-                        WALTZ::sparse::synth_low(low_y0, low_y1);
+                    even_y0[j] = (xy_mask & 1u) && j ? shared_mem[even_at] : T(0);
+                    even_y1[j] = (xy_mask & 2u) && j ? shared_mem[even_at + 32] : T(0);
+                    odd_y0[j] = (xy_mask & 4u) ? shared_mem[odd_at] : T(0);
+                    odd_y1[j] = (xy_mask & 8u) ? shared_mem[odd_at + 32] : T(0);
+                }
+                warp97::lift_inverse(even_y0, odd_y0);
+                if (xy_mask & 10u) {
+                    warp97::lift_inverse(even_y1, odd_y1);
+                }
+#pragma unroll
+                for (int j = 2; j < 6; ++j) {
+                    if (xy_mask & 10u) {
+                        synthesis_x(even_y0[j], even_y1[j]);
+                        synthesis_x(odd_y0[j], odd_y1[j]);
+                    } else {
+                        WALTZ::sparse::synth_low(even_y0[j], even_y1[j]);
+                        WALTZ::sparse::synth_low(odd_y0[j], odd_y1[j]);
                     }
-                    even_y0[j] = low_y0;
-                    even_y1[j] = low_y1;
-                    odd_y0[j] = high_y0;
-                    odd_y1[j] = high_y1;
                 }
-                warp97::lift_inverse(even_y0, odd_y0);
-                warp97::lift_inverse(even_y1, odd_y1);
-            } else if (xy_mask) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int even_at = k * ring_stride + ((8 * step + 2 * j + 14) % 15) * 64 + lane;
-                    const int odd_at = k * ring_stride + ((8 * step + 2 * j) % 15) * 64 + lane;
-                    T low_y0 = (xy_mask & 1u) && j ? shared_mem[even_at] : T(0);
-                    T low_y1 = (xy_mask & 2u) && j ? shared_mem[even_at + 32] : T(0);
-                    T high_y0 = (xy_mask & 4u) ? shared_mem[odd_at] : T(0);
-                    T high_y1 = (xy_mask & 8u) ? shared_mem[odd_at + 32] : T(0);
-                    if (j && (xy_mask & 3u)) synthesis_x(low_y0, low_y1);
-                    if (xy_mask & 12u) synthesis_x(high_y0, high_y1);
-                    even_y0[j] = low_y0;
-                    even_y1[j] = low_y1;
-                    odd_y0[j] = high_y0;
-                    odd_y1[j] = high_y1;
-                }
-                warp97::lift_inverse(even_y0, odd_y0);
-                warp97::lift_inverse(even_y1, odd_y1);
             }
 #pragma unroll
             for (int j = 2; j < 6; ++j) {
@@ -1223,9 +1205,10 @@ static void idwt_finest(T* fine, int lxy, const dim3& dims, const Final& final, 
             return;
         }
     }
-    if constexpr (Layout == CoefficientLayout::Compression) {
+    // Keep the streaming Y state in registers for FP32. FP64 uses the shared-memory halo kernel.
+    if constexpr (Layout == CoefficientLayout::Compression && std::is_same_v<T, float>) {
         if (dims.x >= 64 && dims.y >= 64 && dims.z >= 64 && dims.y <= 65535 * 8 && dims.z <= 65535 * 8) {
-            constexpr int Z = std::is_same_v<T, float> ? 16 : 8;
+            constexpr int Z = 16;
             constexpr int R = 8;
             halo3d::bridge<Z, R><<<dim3((dims.x + 55) / 56, (dims.y + 8 * R - 1) / (8 * R), (dims.z + Z - 1) / Z),
                                    32 * Z, 0, stream>>>(fine, dims.x, dims.y, dims.z, final);

@@ -57,7 +57,7 @@ static __global__ void inverse_zpairs(const float* input, dim3 n, float* stage) 
     }
 }
 
-// Four waves cover four Z slices; each wave synthesizes 120 X samples across 8 rows.
+// After Z synthesis, each wave reduces 16 Y rows to 8 before synthesizing 120 X samples.
 template <class Emit>
 __global__ void inverse_xy_pairs(const float* input, dim3 n, Emit emit) {
     const unsigned lane = threadIdx.x & 63u;
@@ -77,13 +77,13 @@ __global__ void inverse_xy_pairs(const float* input, dim3 n, Emit emit) {
         next_even[j] = even_row[high_x];
         odd[j] = odd_row[low_x];
         next_odd[j] = odd_row[high_x];
-        synthesize_x(even[j], next_even[j]);
-        synthesize_x(odd[j], next_odd[j]);
     }
     warp97::lift_inverse(even, odd);
     warp97::lift_inverse(next_even, next_odd);
 #pragma unroll
     for (int j = 2; j < 6; ++j) {
+        synthesize_x(even[j], next_even[j]);
+        synthesize_x(odd[j], next_odd[j]);
         const unsigned y = unsigned(halo_y + 2 * j);
         if (lane >= 2 && lane < 62 && unsigned(x) < n.x && y < n.y) {
             const unsigned at = z_offset + y * n.x + unsigned(x);
@@ -420,22 +420,12 @@ __global__ void strip(const T* __restrict__ input, dim3 active, Emit emit) {
 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        T ev[2 * pairs_per_lane], od[2 * pairs_per_lane];
         const T* even_row = input + z_offset + sample_index<Inverse>(halo_y + 2 * j, active.y) * active.x;
         const T* odd_row = input + z_offset + sample_index<Inverse>(halo_y + 2 * j + 1, active.y) * active.x;
 #pragma unroll
         for (int k = 0; k < 2 * pairs_per_lane; ++k) {
-            ev[k] = (j == 0 && Inverse) ? T(0) : even_row[x_indices[k]];
-            od[k] = odd_row[x_indices[k]];
-        }
-        if constexpr (Inverse) {
-            if (j) horizontal<wave_width, true, pairs_per_lane>(ev);
-            horizontal<wave_width, true, pairs_per_lane>(od);
-        }
-#pragma unroll
-        for (int k = 0; k < 2 * pairs_per_lane; ++k) {
-            even_y[k][j] = ev[k];
-            odd_y[k][j] = od[k];
+            even_y[k][j] = (j == 0 && Inverse) ? T(0) : even_row[x_indices[k]];
+            odd_y[k][j] = odd_row[x_indices[k]];
         }
     }
 
@@ -451,13 +441,21 @@ __global__ void strip(const T* __restrict__ input, dim3 active, Emit emit) {
     for (int j = 2; j < 6; ++j) {
         const unsigned y = halo_y + 2 * j;
         if constexpr (Inverse) {
+            T even_x[2 * pairs_per_lane], odd_x[2 * pairs_per_lane];
+#pragma unroll
+            for (int k = 0; k < 2 * pairs_per_lane; ++k) {
+                even_x[k] = even_y[k][j];
+                odd_x[k] = odd_y[k][j];
+            }
+            horizontal<wave_width, true, pairs_per_lane>(even_x);
+            horizontal<wave_width, true, pairs_per_lane>(odd_x);
             if (lane >= 2 / pairs_per_lane && lane < wave_width - 2 / pairs_per_lane && y < active.y) {
 #pragma unroll
                 for (int k = 0; k < 2 * pairs_per_lane; ++k) {
                     if (unsigned(x + k) < active.x) {
                         const unsigned output_offset = z_offset + y * active.x + x + k;
-                        emit(even_y[k][j], output_offset);
-                        if (y + 1 < active.y) emit(odd_y[k][j], output_offset + active.x);
+                        emit(even_x[k], output_offset);
+                        if (y + 1 < active.y) emit(odd_x[k], output_offset + active.x);
                     }
                 }
             }

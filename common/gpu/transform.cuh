@@ -236,111 +236,116 @@ __device__ __forceinline__ HaloOffset<T>& shared_z_offset(T* shared_mem, unsigne
     return reinterpret_cast<HaloOffset<T>*>(shared_mem + (1 + index / 16) * SliceStride)[index % 16];
 }
 
-// Useful tile: 56 x 8 x tilez. Input footprint: 64 x 16 x (tilez + 8).
-template <int tilez, class T, class Emit>
-__global__ void forward(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
-    static_assert(tilez >= 2 && tilez <= 64 && tilez % 2 == 0, "bounded even halo tile required");
-    extern __shared__ __align__(16) unsigned char halo_storage[];
-    T* z_buffer = reinterpret_cast<T*>(halo_storage);
-    constexpr int z_pairs = tilez / 2 + 4;
-    constexpr int tile_area = 56 * 8;
+// Pair a new odd sample and its right even neighbor with the previous four Y states.
+template <class T>
+__device__ __forceinline__ void advance_forward_y(T (&state)[4], T odd, T next_even, T& low, T& high) {
+    auto& [even, alpha_state, beta_state, gamma_state] = state;
+    const T next_alpha = madd(CDF97::alpha<T>, even + next_even, odd);
+    const T next_beta = madd(CDF97::beta<T>, alpha_state + next_alpha, even);
+    const T next_gamma = madd(CDF97::gamma<T>, beta_state + next_beta, alpha_state);
+    low = madd(CDF97::delta<T>, gamma_state + next_gamma, beta_state) * CDF97::scale<T>;
+    high = next_gamma * (-CDF97::inv_scale<T>);
+    even = next_even;
+    alpha_state = next_alpha;
+    beta_state = next_beta;
+    gamma_state = next_gamma;
+}
 
+template <class T, class Emit>
+__device__ __forceinline__ void write_forward_xy(T low_even, T low_odd, T high_even, T high_odd,
+                                                 int x, int y, int band_z, int nx, int ny,
+                                                 size_t stridey, size_t stridez, Emit emit) {
+    analysis_x<true>(low_even, low_odd);
+    analysis_x<true>(high_even, high_odd);
     const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int lane_x = int(blockIdx.x) * 56 + 2 * lane - 4;
-    const int halo_y = int(blockIdx.y) * 8 - 4;
-    const int halo_z = int(blockIdx.z) * tilez - 4;
-    const int x0 = mirror(lane_x, nx);
-    const int x1 = mirror(lane_x + 1, nx);
-    const size_t stridez = size_t(nx) * ny;
+    if (lane >= 2 && lane < 30 && x < nx && y < ny) {
+        const int low_x = x / 2;
+        const int high_x = low_x + (nx + 1) / 2;
+        const int low_y = y / 2;
+        const int high_y = low_y + (ny + 1) / 2;
+        const size_t low_offset = band_z * stridez + low_y * stridey;
+        const size_t high_offset = band_z * stridez + high_y * stridey;
+        emit(low_even, low_offset + low_x, low_x, low_y, band_z);
+        if (x + 1 < nx)
+            emit(low_odd, low_offset + high_x, high_x, low_y, band_z);
+        if (y + 1 < ny) {
+            emit(high_even, high_offset + low_x, low_x, high_y, band_z);
+            if (x + 1 < nx)
+                emit(high_odd, high_offset + high_x, high_x, high_y, band_z);
+        }
+    }
+}
 
-    __shared__ HaloOffset<T> y_offsets[16];
-    __shared__ HaloOffset<T> z_offsets[tilez + 8];
-    if (threadIdx.x < 16)
-        y_offsets[threadIdx.x] = size_t(mirror(halo_y + int(threadIdx.x), ny)) * nx;
+// Coalesced input columns. Keep the even/odd X lanes in adjacent half-lines.
+template <int tilez, class T, class Emit>
+__device__ __forceinline__ void forward_tile(const T* input, T* z_buffer, int nx, int ny, int nz,
+                                             size_t stridey, size_t stridez, Emit emit) {
+    constexpr int pairs = tilez / 2 + 4;
+    const int start_z = int(blockIdx.z) * tilez;
+    const int start_y = int(blockIdx.y) * 8;
+    const int start_x = int(blockIdx.x) * 56 - 4;
+    // Pair 7 needs its even sample only. HIP omits the unused last Y row to keep two blocks resident.
+    constexpr int window_y = WALTZ_HIP ? 15 : 16;
+    __shared__ unsigned z_offsets[tilez + 8];
+    __shared__ unsigned y_offsets[16];
     if (threadIdx.x < tilez + 8)
-        z_offsets[threadIdx.x] = size_t(mirror(halo_z + int(threadIdx.x), nz)) * stridez;
+        z_offsets[threadIdx.x] = mirror(start_z + int(threadIdx.x) - 4, nz) * stridez;
+    if (threadIdx.x < 16)
+        y_offsets[threadIdx.x] = mirror(start_y + int(threadIdx.x) - 4, ny) * stridey;
+    __syncthreads();
+#if !WALTZ_HIP
+#pragma unroll 1
+#endif
+    for (int column = threadIdx.x; column < window_y * 64; column += blockDim.x) {
+        const int x = mirror(start_x + column % 64, nx);
+        const T* input_z = input + y_offsets[column / 64] + x;
+        T even_z[pairs], odd_z[pairs];
+#pragma unroll
+        for (int pair = 0; pair < pairs; ++pair) {
+            even_z[pair] = input_z[z_offsets[2 * pair]];
+            odd_z[pair] = input_z[z_offsets[2 * pair + 1]];
+        }
+        analysis_z(even_z, odd_z);
+        const int offset = (column / 64) * 64 + (column & 1) * 32 + column % 64 / 2;
+#pragma unroll
+        for (int pair = 2; pair < pairs - 2; ++pair) {
+            z_buffer[(2 * pair - 4) * (window_y * 64) + offset] = even_z[pair];
+            z_buffer[(2 * pair - 3) * (window_y * 64) + offset] = odd_z[pair];
+        }
+    }
     __syncthreads();
 
-    const int halo_x = int(blockIdx.x) * 56 - 4;
-    const bool can_load_pair = halo_x >= 0 && halo_x + 64 <= nx &&
-                               halo_y >= 0 && halo_y + 16 <= ny &&
-                               halo_z >= 0 && halo_z + tilez + 8 <= nz &&
-                               !(nx & 1) && (reinterpret_cast<std::uintptr_t>(src) % (2 * sizeof(T)) == 0);
-
-    for (int window_z = warp; window_z < tilez + 8; window_z += blockDim.x / 32) {
-        const auto z_offset = z_offsets[window_z];
+    const int lane = threadIdx.x % 32;
+    for (int z = threadIdx.x / 32; z < tilez && start_z + z < nz; z += blockDim.x / 32) {
+        const int band_z = (start_z + z) / 2 + (z & 1 ? (nz + 1) / 2 : 0);
+        const T* input_y = z_buffer + z * (window_y * 64) + lane;
         T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
-        if (can_load_pair) {
-            using Pair = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const Pair even_pair = *reinterpret_cast<const Pair*>(src + z_offset + y_offsets[2 * j] + lane_x);
-                const Pair odd_pair = *reinterpret_cast<const Pair*>(src + z_offset + y_offsets[2 * j + 1] + lane_x);
-                even_y0[j] = even_pair.x;
-                even_y1[j] = even_pair.y;
-                odd_y0[j] = odd_pair.x;
-                odd_y1[j] = odd_pair.y;
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const auto even_offset = z_offset + y_offsets[2 * j];
-                const auto odd_offset = z_offset + y_offsets[2 * j + 1];
-                even_y0[j] = src[even_offset + x0];
-                even_y1[j] = src[even_offset + x1];
-                odd_y0[j] = src[odd_offset + x0];
-                odd_y1[j] = src[odd_offset + x1];
-            }
+        for (int pair = 0; pair < 8; ++pair) {
+            even_y0[pair] = input_y[pair * 128];
+            even_y1[pair] = input_y[pair * 128 + 32];
+            odd_y0[pair] = 2 * pair + 1 < window_y ? input_y[pair * 128 + 64] : T(0);
+            odd_y1[pair] = 2 * pair + 1 < window_y ? input_y[pair * 128 + 96] : T(0);
         }
         lift_forward(even_y0, odd_y0);
         lift_forward(even_y1, odd_y1);
 #pragma unroll
-        for (int j = 2; j < 6; ++j) {
-            T ll = even_y0[j] * CDF97::scale<T>;
-            T hl = even_y1[j] * CDF97::scale<T>;
-            T lh = odd_y0[j] * (-CDF97::inv_scale<T>);
-            T hh = odd_y1[j] * (-CDF97::inv_scale<T>);
-            analysis_x<true>(ll, hl);
-            analysis_x<true>(lh, hh);
-            if (lane >= 2 && lane < 30) {
-                const int tile_offset = window_z * tile_area + (j - 2) * 56 + lane - 2;
-                z_buffer[tile_offset] = ll;
-                z_buffer[tile_offset + 28] = hl;
-                z_buffer[tile_offset + 4 * 56] = lh;
-                z_buffer[tile_offset + 4 * 56 + 28] = hh;
-            }
+        for (int pair = 2; pair < 6; ++pair) {
+            write_forward_xy(even_y0[pair] * CDF97::scale<T>, even_y1[pair] * CDF97::scale<T>,
+                             odd_y0[pair] * (-CDF97::inv_scale<T>), odd_y1[pair] * (-CDF97::inv_scale<T>),
+                             start_x + 2 * lane, start_y + 2 * pair - 4, band_z, nx, ny, stridey, stridez, emit);
         }
     }
-    __syncthreads();
+}
 
-    for (int column = threadIdx.x; column < tile_area; column += blockDim.x) {
-        const int local_y = column / 56;
-        const int local_x = column % 56;
-        const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + (local_x / 28);
-        const int global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + (local_y / 4);
-        if (global_x < nx && global_y < ny) {
-            const int band_x = global_x / 2 + (global_x % 2 ? (nx + 1) / 2 : 0);
-            const int band_y = global_y / 2 + (global_y % 2 ? (ny + 1) / 2 : 0);
-            const size_t band_offset = size_t(band_y) * nx + band_x;
-            T even_z[z_pairs], odd_z[z_pairs];
-#pragma unroll
-            for (int j = 0; j < z_pairs; ++j) {
-                even_z[j] = z_buffer[(2 * j) * tile_area + column];
-                odd_z[j] = z_buffer[(2 * j + 1) * tile_area + column];
-            }
-            warp97::analysis_z(even_z, odd_z);
-#pragma unroll
-            for (int j = 2; j < z_pairs - 2; ++j) {
-                const int z = halo_z + 2 * j;
-                if (z < nz)
-                    emit(even_z[j], size_t(z / 2) * stridez + band_offset, band_x, band_y, z / 2);
-                if (z + 1 < nz)
-                    emit(odd_z[j], size_t((nz + 1) / 2 + z / 2) * stridez + band_offset,
-                         band_x, band_y, (nz + 1) / 2 + z / 2);
-            }
-        }
-    }
+template <int tilez, class T, class Emit>
+__global__
+#if !WALTZ_HIP
+__launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3)
+#endif
+void forward(const T* __restrict__ src, int nx, int ny, int nz, Emit emit) {
+    extern __shared__ __align__(16) unsigned char halo_storage[];
+    forward_tile<tilez>(src, reinterpret_cast<T*>(halo_storage), nx, ny, nz, nx, size_t(nx) * ny, emit);
 }
 
 // Dyadic synthesis uses Z, then Y, then X on both the repair and decode paths.
@@ -524,78 +529,14 @@ namespace WALTZ::allhalo {
 using namespace warp97;
 
 template <int tilez, class T, class Emit>
-__global__ void forward_xyz(Read<T> src, dim3 active, Emit emit) {
+__global__
+#if !WALTZ_HIP
+__launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3)
+#endif
+void forward_xyz(Read<T> src, dim3 active, Emit emit) {
     extern __shared__ __align__(16) unsigned char memory[];
-    T* z_buffer = reinterpret_cast<T*>(memory);
-    constexpr int z_pairs = tilez / 2 + 4;
-    constexpr int tile_area = 56 * 8;
-
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const int lane_x = int(blockIdx.x) * 56 + 2 * lane - 4;
-    const int halo_y = int(blockIdx.y) * 8 - 4;
-    const int halo_z = int(blockIdx.z) * tilez - 4;
-    const int x0 = halo3d::mirror(lane_x, active.x);
-    const int x1 = halo3d::mirror(lane_x + 1, active.x);
-
-    for (int window_z = warp; window_z < tilez + 8; window_z += blockDim.x / 32) {
-        const int z = halo3d::mirror(halo_z + window_z, active.z);
-        T even_y0[8], odd_y0[8], even_y1[8], odd_y1[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int y0 = halo3d::mirror(halo_y + 2 * j, active.y);
-            const int y1 = halo3d::mirror(halo_y + 2 * j + 1, active.y);
-            even_y0[j] = src.get(x0, y0, z);
-            even_y1[j] = src.get(x1, y0, z);
-            odd_y0[j] = src.get(x0, y1, z);
-            odd_y1[j] = src.get(x1, y1, z);
-        }
-        lift_forward(even_y0, odd_y0);
-        lift_forward(even_y1, odd_y1);
-#pragma unroll
-        for (int j = 2; j < 6; ++j) {
-            T ll = even_y0[j] * CDF97::scale<T>;
-            T hl = even_y1[j] * CDF97::scale<T>;
-            T lh = odd_y0[j] * (-CDF97::inv_scale<T>);
-            T hh = odd_y1[j] * (-CDF97::inv_scale<T>);
-            analysis_x<true>(ll, hl);
-            analysis_x<true>(lh, hh);
-            if (lane >= 2 && lane < 30) {
-                const int tile_offset = window_z * tile_area + (j - 2) * 56 + lane - 2;
-                z_buffer[tile_offset] = ll;
-                z_buffer[tile_offset + 28] = hl;
-                z_buffer[tile_offset + 4 * 56] = lh;
-                z_buffer[tile_offset + 4 * 56 + 28] = hh;
-            }
-        }
-    }
-    __syncthreads();
-
-    for (int column = threadIdx.x; column < tile_area; column += blockDim.x) {
-        const int local_y = column / 56;
-        const int local_x = column % 56;
-        const int global_x = int(blockIdx.x) * 56 + 2 * (local_x % 28) + local_x / 28;
-        const int global_y = int(blockIdx.y) * 8 + 2 * (local_y % 4) + local_y / 4;
-        if (global_x < active.x && global_y < active.y) {
-            const int band_x = global_x / 2 + (global_x % 2 ? (active.x + 1) / 2 : 0);
-            const int band_y = global_y / 2 + (global_y % 2 ? (active.y + 1) / 2 : 0);
-            T even_z[z_pairs], odd_z[z_pairs];
-#pragma unroll
-            for (int j = 0; j < z_pairs; ++j) {
-                even_z[j] = z_buffer[2 * j * tile_area + column];
-                odd_z[j] = z_buffer[(2 * j + 1) * tile_area + column];
-            }
-            warp97::analysis_z(even_z, odd_z);
-#pragma unroll
-            for (int j = 2; j < z_pairs - 2; ++j) {
-                const int global_z = halo_z + 2 * j;
-                const int low_z = global_z / 2;
-                const int high_z = (active.z + 1) / 2 + low_z;
-                if (global_z < active.z) emit(even_z[j], src.index(band_x, band_y, low_z), band_x, band_y, low_z);
-                if (global_z + 1 < active.z) emit(odd_z[j], src.index(band_x, band_y, high_z), band_x, band_y, high_z);
-            }
-        }
-    }
+    halo3d::forward_tile<tilez>(src.base, reinterpret_cast<T*>(memory), active.x, active.y, active.z,
+                               src.dims.x, size_t(src.dims.x) * src.dims.y, emit);
 }
 
 template <int Z, class T, class Emit, bool SingleFold = false>

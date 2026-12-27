@@ -510,6 +510,53 @@ __global__ void strip(const T* __restrict__ input, dim3 active, Emit emit) {
     }
 }
 
+// The Z pass has already separated its bands. Each wave advances one slice in Y.
+template <int steps, class T, class Emit>
+__global__ void forward_strip(const T* __restrict__ input, dim3 active, Emit emit) {
+    constexpr int wave_width = 64;
+    const int lane = threadIdx.x % wave_width;
+    const int x = int(blockIdx.x) * 120 + 2 * lane - 4;
+    const int start_y = int(blockIdx.y) * steps * 8;
+    const unsigned z = blockIdx.z * (blockDim.x / wave_width) + threadIdx.x / wave_width;
+    if (z >= active.z) return;
+
+    const unsigned z_offset = z * active.x * active.y;
+    const int even_x = sample_index<false>(x, active.x);
+    const int odd_x = sample_index<false>(x + 1, active.x);
+    T even_state[4]{}, odd_state[4]{};
+#pragma unroll 1
+    for (int step = 0; step <= steps; ++step) {
+        const int output_y = start_y + (step - 1) * 8;
+        if (output_y >= int(active.y)) break;
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const int y = output_y + 2 * pair;
+            const T* odd_line = input + z_offset + sample_index<false>(y + 3, active.y) * active.x;
+            const T* even_line = input + z_offset + sample_index<false>(y + 4, active.y) * active.x;
+            T low[2], high[2];
+            halo3d::advance_forward_y(even_state, odd_line[even_x], even_line[even_x], low[0], high[0]);
+            halo3d::advance_forward_y(odd_state, odd_line[odd_x], even_line[odd_x], low[1], high[1]);
+            if (step > 0 && y < int(active.y)) {
+                horizontal<wave_width, false, 1>(low);
+                horizontal<wave_width, false, 1>(high);
+                if (lane >= 2 && lane < wave_width - 2) {
+                    const unsigned low_y = y / 2;
+                    const unsigned high_y = low_y + (active.y + 1) / 2;
+#pragma unroll
+                    for (int side = 0; side < 2; ++side) {
+                        if (unsigned(x + side) < active.x) {
+                            const unsigned band_x = x / 2 + (side ? (active.x + 1) / 2 : 0);
+                            emit(low[side], z_offset + low_y * active.x + band_x, band_x, low_y, z);
+                            if (unsigned(y + 1) < active.y)
+                                emit(high[side], z_offset + high_y * active.x + band_x, band_x, high_y, z);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <class T>
 inline bool valid(const dim3& active, const T* input, T* scratch) {
     return active.x >= 128 && active.y >= 16 && active.z >= 64 &&
@@ -526,8 +573,10 @@ inline void split(const T* input, T* scratch, const dim3& active, const Emit& em
         depth<T, true><<<z_grid, threads, 0, stream>>>(input, active, Store<T>{scratch}, steps);
         strip<T, true><<<xy_grid, 256, 0, stream>>>(scratch, active, emit);
     } else {
-        strip<T, false><<<xy_grid, 256, 0, stream>>>(input, active, Store<T>{scratch});
-        depth<T, false><<<z_grid, threads, 0, stream>>>(scratch, active, emit, steps);
+        constexpr int y_steps = 4;
+        const dim3 strip_grid(xy_grid.x, (xy_grid.y + y_steps - 1) / y_steps, xy_grid.z);
+        depth<T, false><<<z_grid, threads, 0, stream>>>(input, active, Store<T>{scratch}, steps);
+        forward_strip<y_steps><<<strip_grid, 256, 0, stream>>>(scratch, active, emit);
     }
 }
 
@@ -724,13 +773,13 @@ void dwt3d(const T* input, T* data, T* scratch, T* coefficients, const dim3& dim
                 if (split_wave::valid(active, input, scratch))
                     split_wave::split<T, false>(input, scratch, active, fine, stream, steps);
                 else
-                    halo3d::forward<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
+                    halo3d::forward<Z><<<grid, 256, 64 * 15 * Z * sizeof(T), stream>>>(
                         input, active.x, active.y, active.z, fine);
             } else if (level == 0) {
-                halo3d::forward<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
+                halo3d::forward<Z><<<grid, 256, 64 * 15 * Z * sizeof(T), stream>>>(
                     input, active.x, active.y, active.z, emit);
             } else {
-                forward_xyz<Z><<<grid, 256, 56 * 8 * (Z + 8) * sizeof(T), stream>>>(
+                forward_xyz<Z><<<grid, 256, 64 * 15 * Z * sizeof(T), stream>>>(
                     Read<T>{input, nullptr, dims, dim3(0, 0, 0)}, active, emit);
             }
             input = next_low;

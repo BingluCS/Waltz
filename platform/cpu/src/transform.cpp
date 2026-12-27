@@ -304,11 +304,10 @@ inline void itransform_x_edges(int nx, int* edges) {
     }
 }
 
-template <class T, bool FuseZ, bool Stream = false>
-inline void transform_x(const T* __restrict line, T* __restrict low_x, int nx, T* high_x = nullptr) {
+template <class T, bool Stream = false>
+inline void transform_x(const T* __restrict line, T* __restrict low_x, int nx, T* high_x) {
     const int low_count = (nx + 1) / 2;
     const int high_count = nx / 2;
-    if constexpr (FuseZ) high_x = low_x + low_count;
 #ifdef __AVX2__
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     simdvec<T> even{}, odd{}, alpha_state{}, beta_state{}, gamma_state{};
@@ -457,7 +456,7 @@ inline void itransform_x(const T* __restrict low_x, T* __restrict dst_line, int 
 }
 
 // Forward Y lifting across a tiley strip.
-template <class T, bool FuseZ, bool Init = false>
+template <class T>
 inline void transform_y(const T* input, const size_t* y_offsets, T* y_buffer,
                         int buffery_stride, int nx, T* y_state, bool reuse_y) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
@@ -472,7 +471,7 @@ inline void transform_y(const T* input, const size_t* y_offsets, T* y_buffer,
         store_simd(y_buffer + (y + 1) * buffery_stride + x, high_y);
     };
     for (; x + simd_width <= nx; x += simd_width)
-        lifting<T, false>(Init ? 0 : tiley, load_y, save_y, FuseZ ? nullptr : y_state + 4 * x, reuse_y);
+        lifting<T, false>(tiley, load_y, save_y, y_state + 4 * x, reuse_y);
 #ifdef __AVX2__
     if (x < nx) {
         const int valid = nx - x;
@@ -492,7 +491,7 @@ inline void transform_y(const T* input, const size_t* y_offsets, T* y_buffer,
                     _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
 #endif
         };
-        lifting<T, false>(Init ? 0 : tiley, load_y_tail, save_y, FuseZ ? nullptr : y_state + 4 * x, reuse_y);
+        lifting<T, false>(tiley, load_y_tail, save_y, y_state + 4 * x, reuse_y);
     }
 #endif
 }
@@ -525,12 +524,11 @@ __attribute__((noinline)) void itransform_y(const T* input, T* y_state, T* outpu
     }
 }
 
-template <class T, bool FuseZ>
+template <class T>
 inline void dwt_xy(const T* input, T* output, T* y_buffer, const size_t* y_offsets,
-                   int buffery_stride, int nx, int count_y, T* low = nullptr,
-                   size_t stridey = 0, int start_y = 0, int ny = 0,
-                   T* y_state = nullptr, bool reuse_y = false) {
-    transform_y<T, FuseZ>(input, y_offsets, y_buffer, buffery_stride, nx, y_state, reuse_y);
+                   int buffery_stride, int nx, int count_y, T* low,
+                   size_t stridey, int start_y, int ny, T* y_state, bool reuse_y) {
+    transform_y(input, y_offsets, y_buffer, buffery_stride, nx, y_state, reuse_y);
 
     for (int y = 0; y < count_y; ++y) {
         T* line = y_buffer + y * buffery_stride;
@@ -540,97 +538,79 @@ inline void dwt_xy(const T* input, T* output, T* y_buffer, const size_t* y_offse
 
     for (int y = 0; y < count_y; ++y) {
         const T* line = y_buffer + y * buffery_stride;
-        if constexpr (FuseZ) {
-            transform_x<T, true>(line, output + y * nx, nx);
-        } else {
-            const int global_y = start_y + y;
-            const size_t offset = band(global_y, ny) * stridey;
-            T* low_x = (low && !(global_y & 1) ? low : output) + offset;
-            T* high_x = output + offset + (nx + 1) / 2;
-            transform_x<T, false>(line, low_x, nx, high_x);
-        }
+        const int global_y = start_y + y;
+        const size_t offset = band(global_y, ny) * stridey;
+        T* low_x = (low && !(global_y & 1) ? low : output) + offset;
+        T* high_x = output + offset + (nx + 1) / 2;
+        transform_x(line, low_x, nx, high_x);
     }
 }
 
-template <class T>
-__attribute__((noinline)) void transform_zy(const T* input, T* z_buffer, T* y_buffer, T* y_state,
-                                             const size_t* input_offsets, const size_t* z_offsets,
-                                             size_t bufferz_stride, size_t state_stride, int buffery_stride,
-                                             int count_z) {
+// Seven Z-transformed rows prime the Y lifting state. Subsequent strips
+// consume eight new rows per block and write directly into the X input.
+template <class T, bool Init, bool Full>
+__attribute__((noinline)) void transform_zy_block(
+    const T* input, T* z_buffer, T* y_buffer, T* y_state,
+    const size_t* input_offsets, const size_t* z_offsets, size_t bufferz_stride,
+    size_t state_stride, int buffery_stride, int count_z, int count_x) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-    for (int y = 0; y < tiley; ++y) {
-        const T* input_y = input + input_offsets[y + 7];
+    constexpr int first_y = Init ? 0 : 7;
+    const int columns = Full ? block_columns : count_x;
+
+    for (int y = 0; y < (Init ? 7 : tiley); ++y) {
+        const T* input_y = input + input_offsets[y + first_y];
         T* output_y = z_buffer + y * block_columns;
-        for (int x = 0; x < block_columns; x += simd_width) {
-            auto load_z = [&](int z) {
-                simdvec<T> values;
-                load_simd(input_y + z_offsets[z] + x, values);
-                return values;
-            };
+        for (int x = 0; x < columns; x += simd_width) {
             auto save_z = [&](int z, simdvec<T> low_z, simdvec<T> high_z) {
                 store_simd(output_y + z * bufferz_stride + x, low_z);
                 store_simd(output_y + (z + 1) * bufferz_stride + x, high_z);
             };
+            auto load_z = [&](int z) {
+#ifdef __AVX2__
+                if (!Full && x + simd_width > columns) {
+                    const int valid = columns - x;
+                    const T* ptr = input_y + z_offsets[z] + x;
+#ifdef __AVX512F__
+                    if constexpr (std::is_same_v<T, float>)
+                        return _mm512_maskz_loadu_ps((1u << valid) - 1, ptr);
+                    else
+                        return _mm512_maskz_loadu_pd((1u << valid) - 1, ptr);
+#else
+                    if constexpr (std::is_same_v<T, float>)
+                        return _mm256_maskload_ps(ptr, _mm256_cmpgt_epi32(
+                            _mm256_set1_epi32(valid), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+                    else
+                        return _mm256_maskload_pd(ptr, _mm256_cmpgt_epi64(
+                            _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
+#endif
+                }
+#endif
+                simdvec<T> values;
+                load_simd(input_y + z_offsets[z] + x, values);
+                return values;
+            };
             lifting<T, false>(tilez, load_z, save_z);
         }
     }
+
+    // The masked Z load already zeroes unused lanes in the last vector.
     for (int z = 0; z < count_z; ++z) {
         const T* input_z = z_buffer + z * bufferz_stride;
         T* output_z = y_buffer + z * tiley * buffery_stride;
-        for (int x = 0; x < block_columns; x += simd_width) {
+        for (int x = 0; x < columns; x += simd_width) {
             auto load_y = [&](int y) {
                 simdvec<T> values;
-                load_simd(input_z + (y - 7) * block_columns + x, values);
+                load_simd(input_z + (y - first_y) * block_columns + x, values);
                 return values;
             };
             auto save_y = [&](int y, simdvec<T> low_y, simdvec<T> high_y) {
                 store_simd(output_z + y * buffery_stride + x, low_y);
                 store_simd(output_z + (y + 1) * buffery_stride + x, high_y);
             };
-            lifting<T, false>(tiley, load_y, save_y, y_state + z * state_stride + 4 * x, true);
+            lifting<T, false>(Init ? 0 : tiley, load_y, save_y,
+                              y_state + z * state_stride + 4 * x, !Init);
         }
     }
-}
-
-template <class T>
-__attribute__((noinline)) void transform_z_line(const T* input_y, T* output_y, const size_t* z_offsets,
-                                                int nx, size_t bufferz_stride) {
-    constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
-    int x = 0;
-    auto save_z = [&](int z, simdvec<T> low_z, simdvec<T> high_z) {
-        store_simd(output_y + z * bufferz_stride + x, low_z);
-        store_simd(output_y + (z + 1) * bufferz_stride + x, high_z);
-    };
-    for (; x + simd_width <= nx; x += simd_width) {
-        auto load_z = [&](int z) {
-            simdvec<T> values;
-            load_simd(input_y + z_offsets[z] + x, values);
-            return values;
-        };
-        lifting<T, false>(tilez, load_z, save_z);
-    }
-#ifdef __AVX2__
-    if (x < nx) {
-        const int valid = nx - x;
-        auto load_z_tail = [&](int z) {
-            const T* ptr = input_y + z_offsets[z] + x;
-#ifdef __AVX512F__
-            if constexpr (std::is_same_v<T, float>)
-                return _mm512_maskz_loadu_ps((1u << valid) - 1, ptr);
-            else
-                return _mm512_maskz_loadu_pd((1u << valid) - 1, ptr);
-#else
-            if constexpr (std::is_same_v<T, float>)
-                return _mm256_maskload_ps(ptr, _mm256_cmpgt_epi32(
-                    _mm256_set1_epi32(valid), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
-            else
-                return _mm256_maskload_pd(ptr, _mm256_cmpgt_epi64(
-                    _mm256_set1_epi64x(valid), _mm256_setr_epi64x(0, 1, 2, 3)));
-#endif
-        };
-        lifting<T, false>(tilez, load_z_tail, save_z);
-    }
-#endif
 }
 
 inline bool has_active_block(const uint8_t* active_blocks, int block_depth, int blocks_x, int blocks_y,
@@ -1052,8 +1032,8 @@ void dwt2d(const T* input, T* data, T* bands, const WaltzConfig& config, int lxy
                 size_t y_offsets[tiley + 7];
                 for (int y = reuse_y ? 7 : 0; y < tiley + 7; ++y)
                     y_offsets[y] = stridey * mirror(start_y + y - 4, ny);
-                dwt_xy<T, false>(input, data, y_buffer, y_offsets, buffery_stride, nx,
-                                 min(tiley, ny - start_y), low, stridey, start_y, ny, y_state, reuse_y);
+                dwt_xy(input, data, y_buffer, y_offsets, buffery_stride, nx,
+                       min(tiley, ny - start_y), low, stridey, start_y, ny, y_state, reuse_y);
                 reuse_y = true;
             }
             input = low;
@@ -1111,16 +1091,15 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& con
                         for (int y = reuse_y ? 7 : 0; y < tiley + 7; ++y)
                             y_offsets[y] = stridey * mirror(start_y + y - 4, ny);
                         const size_t z_offset = size_t(start_z) * stridez;
-                        dwt_xy<T, false>(input + z_offset, data + z_offset, y_buffer, y_offsets,
-                                         buffery_stride, nx, min(tiley, ny - start_y),
-                                         low ? low + z_offset : nullptr, stridey, start_y, ny, y_state, reuse_y);
+                        dwt_xy(input + z_offset, data + z_offset, y_buffer, y_offsets,
+                               buffery_stride, nx, min(tiley, ny - start_y),
+                               low ? low + z_offset : nullptr, stridey, start_y, ny, y_state, reuse_y);
                         previous_z = start_z;
                     }
                 }
             } else {
-                size_t y_offsets[tiley + 7], z_offsets[tilez + 7];
-                for (int y = 0; y < tiley + 7; ++y)
-                    y_offsets[y] = (y < 7 ? y : y - 7) * block_columns;
+                size_t z_offsets[tilez + 7];
+                T* y_state = thread_scratch + tilez * bufferz_stride;
                 int previous_z = -1;
 #pragma omp for collapse(2) schedule(static) nowait
                 for (int start_z = 0; start_z < nz; start_z += tilez) {
@@ -1136,41 +1115,27 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& con
                         for (int y = reuse_y ? 7 : 0; y < tiley + 7; ++y)
                             input_offsets[y] = stridey * mirror(start_y + y - 4, ny);
 
-                        // Prime the four Y states with seven rows, then reuse the same Z storage.
                         if (!reuse_y) {
-                            for (int x = 0; x < nx; x += block_columns) {
-                                const int count_x = min(block_columns, nx - x);
-                                for (int y = 0; y < 7; ++y) {
-                                    transform_z_line(input + input_offsets[y] + x, thread_scratch + y_offsets[y],
-                                                     z_offsets, count_x, bufferz_stride);
-                                }
-                                for (int z = 0; z < count_z; ++z) {
-                                    T* y_state = thread_scratch + tilez * bufferz_stride + z * state_stride + 4 * x;
-                                    transform_y<T, false, true>(thread_scratch + z * bufferz_stride, y_offsets,
-                                                                y_buffer, buffery_stride, count_x, y_state, false);
-                                }
+                            for (int start_x = 0; start_x < nx; start_x += block_columns) {
+                                const int count_x = min(block_columns, nx - start_x);
+                                transform_zy_block<T, true, false>(
+                                    input + start_x, thread_scratch, y_buffer, y_state + 4 * start_x,
+                                    input_offsets, z_offsets, bufferz_stride, state_stride,
+                                    buffery_stride, count_z, count_x);
                             }
                         }
-                        // Consume each group of Z columns before it leaves L1.
                         int start_x = 0;
                         for (; start_x + block_columns <= nx; start_x += block_columns) {
-                            T* y_state = thread_scratch + tilez * bufferz_stride + 4 * start_x;
-                            transform_zy(input + start_x, thread_scratch, y_buffer + start_x, y_state,
-                                         input_offsets, z_offsets, bufferz_stride, state_stride,
-                                         buffery_stride, count_z);
+                            transform_zy_block<T, false, true>(
+                                input + start_x, thread_scratch, y_buffer + start_x, y_state + 4 * start_x,
+                                input_offsets, z_offsets, bufferz_stride, state_stride,
+                                buffery_stride, count_z, block_columns);
                         }
                         if (start_x < nx) {
-                            const int count_x = min(block_columns, nx - start_x);
-                            for (int y = 7; y < tiley + 7; ++y) {
-                                transform_z_line(input + input_offsets[y] + start_x, thread_scratch + y_offsets[y],
-                                                 z_offsets, count_x, bufferz_stride);
-                            }
-                            for (int z = 0; z < count_z; ++z) {
-                                T* y_state = thread_scratch + tilez * bufferz_stride + z * state_stride + 4 * start_x;
-                                T* output_y = y_buffer + z * tiley * buffery_stride + start_x;
-                                transform_y<T, false>(thread_scratch + z * bufferz_stride, y_offsets,
-                                                      output_y, buffery_stride, count_x, y_state, true);
-                            }
+                            transform_zy_block<T, false, false>(
+                                input + start_x, thread_scratch, y_buffer + start_x, y_state + 4 * start_x,
+                                input_offsets, z_offsets, bufferz_stride, state_stride,
+                                buffery_stride, count_z, nx - start_x);
                         }
 
                         // Only X needs the complete line, including reflected endpoints.
@@ -1189,10 +1154,10 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& con
 #ifdef __AVX2__
                                 if (nx % (2 * simd_width) == 0 &&
                                     ((uintptr_t(low_x) | uintptr_t(high_x)) % sizeof(simdvec<T>) == 0))
-                                    transform_x<T, false, true>(line, low_x, nx, high_x);
+                                    transform_x<T, true>(line, low_x, nx, high_x);
                                 else
 #endif
-                                    transform_x<T, false>(line, low_x, nx, high_x);
+                                    transform_x(line, low_x, nx, high_x);
                             }
                         }
                         previous_z = start_z;

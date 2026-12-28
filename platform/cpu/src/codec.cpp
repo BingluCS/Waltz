@@ -39,6 +39,81 @@ void check_buffers(const WaltzConfig& config, const void* field, const void* arc
         fail("input and output must not overlap");
 }
 
+#ifdef __AVX2__
+template <class T>
+using scanvec = std::conditional_t<std::is_same_v<T, float>, __m256, __m256d>;
+#endif
+
+template <class T>
+bool all_equal(const T* input, size_t n, T value) {
+    size_t i = 0;
+#ifdef __AVX2__
+    constexpr size_t simd_width = sizeof(scanvec<T>) / sizeof(T);
+    for (; i + simd_width <= n; i += simd_width) {
+        scanvec<T> vec;
+        std::memcpy(&vec, input + i, sizeof(vec));
+        if (_mm256_movemask_epi8(reinterpret_cast<__m256i>(vec != value))) return false;
+    }
+#endif
+    for (; i < n; ++i)
+        if (input[i] != value) return false;
+    return true;
+}
+
+template <class T>
+double value_range(const T* input, size_t n) {
+    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
+        throw std::invalid_argument("Expected a nonempty CPU array");
+    T lo = input[0];
+    T hi = input[0];
+    size_t i = 0;
+#ifdef __AVX2__
+    constexpr size_t simd_width = sizeof(scanvec<T>) / sizeof(T);
+    // Scan independent contiguous spans to overlap loads and min/max reductions.
+    constexpr size_t spans = 3;
+    const size_t length = n / (spans * simd_width) * simd_width;
+    if (length) {
+        scanvec<T> minima[spans], maxima[spans];
+        for (size_t part = 0; part < spans; ++part) {
+            if constexpr (std::is_same_v<T, float>)
+                minima[part] = maxima[part] = _mm256_set1_ps(lo);
+            else
+                minima[part] = maxima[part] = _mm256_set1_pd(lo);
+        }
+        __m256i has_nan = _mm256_setzero_si256();
+        for (size_t offset = 0; offset < length; offset += simd_width) {
+            for (size_t part = 0; part < spans; ++part) {
+                scanvec<T> values;
+                std::memcpy(&values, input + part * length + offset, sizeof(values));
+                has_nan = _mm256_or_si256(has_nan, reinterpret_cast<__m256i>(values != values));
+                minima[part] = minima[part] < values ? minima[part] : values;
+                maxima[part] = maxima[part] > values ? maxima[part] : values;
+            }
+        }
+        if (!_mm256_testz_si256(has_nan, has_nan)) throw std::invalid_argument("Non-finite input");
+        for (size_t part = 0; part < spans; ++part) {
+            for (size_t lane = 0; lane < simd_width; ++lane) {
+                lo = std::min(lo, minima[part][lane]);
+                hi = std::max(hi, maxima[part][lane]);
+            }
+        }
+        i = spans * length;
+    }
+#endif
+    for (; i < n; ++i) {
+        const T sample = input[i];
+        if (!std::isfinite(sample)) throw std::invalid_argument("Non-finite input");
+        lo = std::min(lo, sample);
+        hi = std::max(hi, sample);
+    }
+    if (!std::isfinite(lo) || !std::isfinite(hi))
+        throw std::invalid_argument("Non-finite input");
+    const double range = double(hi) - double(lo);
+    if (!std::isfinite(range))
+        throw std::range_error("Field range exceeds double");
+    return range == 0 ? 0.0 : range;
+}
+
 void build_morton_ranks(uint16_t* rank, const WaltzConfig& config, uint32_t block_depth) {
     for (unsigned shape_id = 0; shape_id < 8; ++shape_id) {
         const uint32_t nx = (shape_id & 1) ? config.dimx % 16 : 16;

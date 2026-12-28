@@ -67,11 +67,6 @@ template <class T>
 bool all_finite(const T* values, uint32_t n) noexcept;
 
 template <class T>
-double value_range(const T* input, size_t n);
-template <class T>
-bool all_equal(const T* input, size_t n, T value);
-
-template <class T>
 uint64_t transform_work_bytes(const WaltzConfig& config, bool dyadic, size_t& thread_stride);
 
 template <class T>

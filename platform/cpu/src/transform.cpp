@@ -191,39 +191,6 @@ template <class V>
 inline V concat_shifted(V prev_vec, V curr_vec) {
     return (V)_mm512_alignr_epi32((__m512i)curr_vec, (__m512i)prev_vec, sizeof(prev_vec[0]));
 }
-
-template <int Odd, class V>
-inline V deinterleave_x(V first, V second) {
-    if constexpr (std::is_same_v<V, simdvec<float>>)
-        return (V)_mm512_permutex2var_epi32(
-            (__m512i)first,
-            _mm512_setr_epi32(0 + Odd, 2 + Odd, 4 + Odd, 6 + Odd, 8 + Odd, 10 + Odd, 12 + Odd, 14 + Odd,
-                              16 + Odd, 18 + Odd, 20 + Odd, 22 + Odd, 24 + Odd, 26 + Odd, 28 + Odd, 30 + Odd),
-            (__m512i)second);
-    else
-        return (V)_mm512_permutex2var_epi64(
-            (__m512i)first,
-            _mm512_setr_epi64(0 + Odd, 2 + Odd, 4 + Odd, 6 + Odd, 8 + Odd, 10 + Odd, 12 + Odd, 14 + Odd),
-            (__m512i)second);
-}
-
-template <int Half, class V>
-inline V interleave_x(V even, V odd) {
-    if constexpr (std::is_same_v<V, simdvec<float>>)
-        return (V)_mm512_permutex2var_epi32(
-            (__m512i)even,
-            _mm512_setr_epi32(0 + Half * 8, 16 + Half * 8, 1 + Half * 8, 17 + Half * 8,
-                              2 + Half * 8, 18 + Half * 8, 3 + Half * 8, 19 + Half * 8,
-                              4 + Half * 8, 20 + Half * 8, 5 + Half * 8, 21 + Half * 8,
-                              6 + Half * 8, 22 + Half * 8, 7 + Half * 8, 23 + Half * 8),
-            (__m512i)odd);
-    else
-        return (V)_mm512_permutex2var_epi64(
-            (__m512i)even,
-            _mm512_setr_epi64(0 + Half * 4, 8 + Half * 4, 1 + Half * 4, 9 + Half * 4,
-                              2 + Half * 4, 10 + Half * 4, 3 + Half * 4, 11 + Half * 4),
-            (__m512i)odd);
-}
 #else
 template <class V>
 inline V shift_prev_lane(V prev_vec, V curr_vec) {
@@ -239,6 +206,36 @@ inline V concat_shifted(V prev_vec, V curr_vec) {
         return curr_vec;
 }
 #endif
+
+template <class T>
+inline void interleave_x(const simdvec<T>& even, const simdvec<T>& odd,
+                         simdvec<T>& first, simdvec<T>& second) {
+#ifdef __AVX512F__
+    if constexpr (std::is_same_v<T, float>) {
+        const __m512i first_indices = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        const __m512i second_indices = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        first = (simdvec<T>)_mm512_permutex2var_epi32((__m512i)even, first_indices, (__m512i)odd);
+        second = (simdvec<T>)_mm512_permutex2var_epi32((__m512i)even, second_indices, (__m512i)odd);
+    } else {
+        const __m512i first_indices = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+        const __m512i second_indices = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+        first = (simdvec<T>)_mm512_permutex2var_epi64((__m512i)even, first_indices, (__m512i)odd);
+        second = (simdvec<T>)_mm512_permutex2var_epi64((__m512i)even, second_indices, (__m512i)odd);
+    }
+#else
+    if constexpr (std::is_same_v<T, float>) {
+        const simdvec<T> lo = _mm256_unpacklo_ps(even, odd);
+        const simdvec<T> hi = _mm256_unpackhi_ps(even, odd);
+        first = _mm256_permute2f128_ps(lo, hi, 0x20);
+        second = _mm256_permute2f128_ps(lo, hi, 0x31);
+    } else {
+        const simdvec<T> lo = _mm256_unpacklo_pd(even, odd);
+        const simdvec<T> hi = _mm256_unpackhi_pd(even, odd);
+        first = _mm256_permute2f128_pd(lo, hi, 0x20);
+        second = _mm256_permute2f128_pd(lo, hi, 0x31);
+    }
+#endif
+}
 
 template <class T>
 inline simdvec<T> gather_edge(const T* base, const int* indices) {
@@ -261,8 +258,17 @@ __attribute__((always_inline)) inline simdvec<T> transform_x_step(
     simdvec<T>& alpha_state, simdvec<T>& beta_state, simdvec<T>& gamma_state) {
     simdvec<T> next_even, next_odd;
 #ifdef __AVX512F__
-    next_even = deinterleave_x<0>(first, second);
-    next_odd = deinterleave_x<1>(first, second);
+    if constexpr (std::is_same_v<T, float>) {
+        const __m512i even_indices = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i odd_indices = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        next_even = (simdvec<T>)_mm512_permutex2var_epi32((__m512i)first, even_indices, (__m512i)second);
+        next_odd = (simdvec<T>)_mm512_permutex2var_epi32((__m512i)first, odd_indices, (__m512i)second);
+    } else {
+        const __m512i even_indices = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        const __m512i odd_indices = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        next_even = (simdvec<T>)_mm512_permutex2var_epi64((__m512i)first, even_indices, (__m512i)second);
+        next_odd = (simdvec<T>)_mm512_permutex2var_epi64((__m512i)first, odd_indices, (__m512i)second);
+    }
 #else
     if constexpr (std::is_same_v<T, float>) {
         const simdvec<T> lo = _mm256_permute2f128_ps(first, second, 0x20);
@@ -276,6 +282,7 @@ __attribute__((always_inline)) inline simdvec<T> transform_x_step(
         next_odd = _mm256_unpackhi_pd(lo, hi);
     }
 #endif
+
     const simdvec<T> prev_even = shift_prev_lane(even, next_even);
     const simdvec<T> next_alpha = fmadd(CDF97::alpha<T>, prev_even + next_even, shift_prev_lane(odd, next_odd));
     const simdvec<T> prev_alpha = shift_prev_lane(alpha_state, next_alpha);
@@ -406,22 +413,7 @@ inline void itransform_x(const T* __restrict low_x, T* __restrict dst_line, int 
             const simdvec<T> even = concat_shifted(even_state, next_even);
             const simdvec<T> odd = concat_shifted(odd_state, next_odd);
             simdvec<T> first, second;
-#ifdef __AVX512F__
-            first = interleave_x<0>(even, odd);
-            second = interleave_x<1>(even, odd);
-#else
-            if constexpr (std::is_same_v<T, float>) {
-                const simdvec<T> lo = _mm256_unpacklo_ps(even, odd);
-                const simdvec<T> hi = _mm256_unpackhi_ps(even, odd);
-                first = _mm256_permute2f128_ps(lo, hi, 0x20);
-                second = _mm256_permute2f128_ps(lo, hi, 0x31);
-            } else {
-                const simdvec<T> lo = _mm256_unpacklo_pd(even, odd);
-                const simdvec<T> hi = _mm256_unpackhi_pd(even, odd);
-                first = _mm256_permute2f128_pd(lo, hi, 0x20);
-                second = _mm256_permute2f128_pd(lo, hi, 0x31);
-            }
-#endif
+            interleave_x<T>(even, odd, first, second);
             T* out_ptr = dst_line + 2 * (i - simd_width);
             if (2 * i <= nx) {
                 store_simd(out_ptr, first);

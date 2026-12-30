@@ -20,7 +20,7 @@ WALTZ_BLOB_HD constexpr uint64_t align_bytes(uint64_t bytes, uint64_t boundary =
 // Little-endian archive header. Bits 7..3 identify the format.
 // Bits 2..0 select FP64, packed PWE and dyadic lifting, respectively.
 struct WaltzHeader {
-    static constexpr uint8_t Magic = 0x98;
+    static constexpr uint8_t Magic = 0xb0;
     uint8_t flags;
     uint8_t levels_xy;
     uint8_t levels_z;

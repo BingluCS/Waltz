@@ -11,6 +11,7 @@
 // Deliberately use caller-owned malloc storage, not STL containers. The public
 // C API is the only codec interface used by this acceptance test.
 namespace {
+constexpr unsigned clip_magic = 0xb0;
 unsigned checks = 0, failures = 0, cases = 0;
 
 void check(bool condition, const char* what) {
@@ -139,7 +140,7 @@ void roundtrip(uint32_t nx, uint32_t ny, uint32_t nz, unsigned pattern, double b
     check(written >= 32 && written <= capacity, "archive written length within capacity");
     check(archive.guards() && input.guards(), "compress buffer guards");
     check(std::memcmp(input.data, saved.data, bytes) == 0, "compression preserves caller input");
-    check((archive.data[0] & ~3U) == (std::is_same_v<T, double> ? 0x9cU : 0x98U), "32-byte header flags");
+    check((archive.data[0] & ~3U) == (std::is_same_v<T, double> ? clip_magic + 4 : clip_magic), "32-byte header flags");
     const unsigned lxy = levels(nx < ny ? nx : ny), lz = levels(nz);
     check(archive.data[1] == lxy && archive.data[2] == lz && (archive.data[0] & 1U) == (lxy == lz),
           "dimension-only dyadic/plane schedule");
@@ -224,7 +225,7 @@ void malformed_archives() {
         {0, 1, 0, "reject unset synthesis"}, {0, 1, 0x57, "reject obsolete 40-byte header flags"},
         {0, 1, 0xdc, "reject legacy transform tag"},
         {0, 1, 0x90u | (archive.data[0] & 7u), "reject previous format"},
-        {0, 1, 0x98, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
+        {0, 1, clip_magic, "reject mismatched element width"}, {0, 1, 0x3c, "reject reserved flag bits"},
         {0, 1, 204, "reject unsupported convolution synthesis"},
         {1, 1, 255, "reject excess XY levels"}, {2, 1, 255, "reject excess Z levels"},
         {3, 1, 0, "reject zero reorder band"}, {3, 1, 33, "reject excessive reorder band"},
@@ -283,7 +284,7 @@ void malformed_archives() {
         copy.data[first + 5] = 0;
         rejected(c, copy, written, output, "reject zero residual width");
         std::memcpy(copy.data, archive.data, written);
-        copy.data[first + 7] = 1;
+        copy.data[first + 7] = 255;
         rejected(c, copy, written, output, "reject reserved PWE byte");
     }
     if (repairs) {

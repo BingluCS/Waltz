@@ -15,472 +15,619 @@
 
 namespace WALTZ::lossless {
 namespace {
+#define __syncwarp() __builtin_amdgcn_wave_barrier()
+#define __shfl_up_sync(mask, x, n) __shfl_up(x, n, 32)
+#define __shfl_xor_sync(mask, x, n) __shfl_xor(x, n, 32)
+#define __shfl_sync(mask, x, n) __shfl(x, n, 32)
+#define __ballot_sync(mask, pred) (unsigned(__ballot(pred) >> (threadIdx.x & 32)))
+#define __any_sync(mask, x) __any(x)
+__device__ __forceinline__ unsigned sum32(unsigned v) {
+#pragma unroll
+    for (int k = 16; k; k /= 2)
+        v += __shfl_xor(v, k, 32);
+    return v;
+}
+#define __reduce_add_sync(mask, x) sum32(x)
+__device__ __forceinline__ uint32_t morton_block_index(uint32_t pos, uint32_t nx, uint32_t ny, uint32_t nz,
+                                                       uint32_t block_depth) {
+    const uint32_t blocks_x = (nx + 15u) / 16u;
+    const uint32_t blocks_y = (ny + 15u) / 16u;
+    const uint32_t stridez = nx * ny;
+    const uint32_t zb = (pos / stridez) / block_depth;
+    const uint32_t dz = min(block_depth, nz - zb * block_depth);
+    pos -= zb * block_depth * stridez;
 
-constexpr uint32_t ITEMS_PER_THREAD = (ELEMS_PER_CHUNK + TPB - 1u) / TPB;
-
-// Decoupled lookback at WZP group granularity. Dynamic chunk tickets are issued in
-// increasing order, so every predecessor group has an active producer or has published.
-__device__ __forceinline__ uint32_t group_lookback(unsigned long long* desc, uint32_t group, uint32_t length) {
-    constexpr unsigned long long partial = 1ull << 32;
-    constexpr unsigned long long complete = 2ull << 32;
-    uint32_t base = 0;
-    if (group) {
-        __atomic_store_n(desc + group, partial | length, __ATOMIC_RELEASE);
-        for (uint32_t prev_group = group; prev_group != 0;) {
-            --prev_group;
-            unsigned long long word;
-            do {
-                word = __atomic_load_n(desc + prev_group, __ATOMIC_ACQUIRE);
-            } while (!word);
-            base += static_cast<uint32_t>(word);
-            if (word & complete) break;
-        }
-    }
-    __atomic_store_n(desc + group, complete | (base + length), __ATOMIC_RELEASE);
-    return base;
+    const uint32_t yb = (pos / (nx * dz)) / 16u;
+    const uint32_t dy = min(16u, ny - yb * 16u);
+    pos -= yb * 16u * nx * dz;
+    return (zb * blocks_y + yb) * blocks_x + pos / (16u * dy * dz);
 }
 
-__global__ __launch_bounds__(TPB) void encode_kernel(
-    const uint8_t* __restrict__ mag_data, uint32_t mag_bytes_total, const uint32_t* __restrict__ signs,
-    uint8_t* __restrict__ slots, uint8_t* __restrict__ sign_slots, uint8_t* __restrict__ meta,
-    uint8_t* __restrict__ wzp_data, unsigned int* __restrict__ group_done,
-    unsigned long long* __restrict__ group_carry, unsigned long long* ticket, uint32_t* wzp_bytes) {
-    const uint32_t chunks = mag_bytes_total / CS + (mag_bytes_total % CS != 0U);
-    __shared__ __align__(16) long long storage[(CS + TEMP_BYTES) / sizeof(long long)];
-    constexpr int counter_slot = (CS + TEMP_BYTES) / sizeof(long long) - 2 - WS;
-    auto* const raw = reinterpret_cast<uint8_t*>(storage);
-    uint8_t* const transformed = raw;
-    uint8_t* const temp = raw + CS;
-
-    __shared__ bool pack_ready;
-    while (true) {
-        if (threadIdx.x == 0)
-            storage[counter_slot] = static_cast<long long>(atomicAdd(ticket, 1ull));
-        __syncthreads();
-        const uint32_t chunk = static_cast<uint32_t>(storage[counter_slot]);
-        if (chunk >= chunks) {
-            // Keep wavefronts converged at loop exit to prevent gfx936 hangs on folded back edges.
-            __syncthreads();
-            return;
-        }
-
-        const uint32_t base = chunk * CS;
-        const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), mag_bytes_total - base);
-        uint32_t any = 0;
-        if ((reinterpret_cast<uintptr_t>(mag_data) & 15U) == 0U) {
-            const auto* source128 = reinterpret_cast<const uint4*>(mag_data + base);
-            auto* shared128 = reinterpret_cast<uint4*>(raw);
-            for (uint32_t i = threadIdx.x; i < raw_bytes / 16u; i += blockDim.x) {
-                const uint4 value = source128[i];
-                shared128[i] = value;
-                any |= value.x | value.y | value.z | value.w;
-            }
-            const uint32_t extra = raw_bytes & 15u;
-            if (threadIdx.x < extra) {
-                const uint8_t value = mag_data[base + raw_bytes - extra + threadIdx.x];
-                raw[raw_bytes - extra + threadIdx.x] = value;
-                any |= value;
-            }
-        } else {
-            for (uint32_t i = threadIdx.x; i < raw_bytes; i += blockDim.x) {
-                const uint8_t value = mag_data[base + i];
-                raw[i] = value;
-                any |= value;
-            }
-        }
-        if (raw_bytes < CS) {
-            for (uint32_t i = raw_bytes + threadIdx.x; i < CS; i += TPB)
-                raw[i] = 0;
-        }
-        const bool is_zero = __syncthreads_or(any != 0) == 0;
-
-        uint32_t chunk_nnz = 0;
-        uint32_t local_nnz = 0;
-        uint32_t local_negative = 0;
-        uint32_t sign_exclusive = 0;
-        uint8_t* const chunk_sign_slot = sign_slots + static_cast<size_t>(chunk) * SIGN_SLOT_BYTES;
-
-        if (!is_zero) {
-            auto* sign_stage = reinterpret_cast<uint32_t*>(temp + 512);
-            for (uint32_t i = threadIdx.x; i < SIGN_SLOT_BYTES / sizeof(uint32_t); i += blockDim.x)
-                sign_stage[i] = 0;
-            __syncthreads();
-
-            const auto* mag = reinterpret_cast<const uint16_t*>(raw);
-            const uint32_t elements = raw_bytes / sizeof(uint16_t);
-            const uint32_t start = threadIdx.x * ITEMS_PER_THREAD;
-#if WALTZ_DCU_TUNED
-            static_assert(32 % ITEMS_PER_THREAD == 0);
-            const unsigned first = base / 2u + start;
-            const unsigned sign_bits = start < elements ? (signs[first >> 5] >> (first & 31u)) : 0u;
-#endif
-#pragma unroll
-            for (uint32_t j = 0; j < ITEMS_PER_THREAD; ++j) {
-                const uint32_t idx = start + j;
-                if (idx < elements && mag[idx] != 0) {
-#if WALTZ_DCU_TUNED
-                    if ((sign_bits >> j) & 1u)
-#else
-                    const uint32_t global = base / 2u + idx;
-                    if ((signs[global >> 5u] >> (global & 31u)) & 1u)
-#endif
-                        local_negative |= 1u << local_nnz;
-                    ++local_nnz;
-                }
-            }
-            sign_exclusive = prefix_sum(local_nnz, temp, chunk_nnz);
-            if (local_negative != 0) {
-                const uint32_t word = sign_exclusive >> 5u;
-                const uint32_t shift = sign_exclusive & 31u;
-                atomicOr(sign_stage + word, local_negative << shift);
-                if (shift + local_nnz > 32u)
-                    atomicOr(sign_stage + word + 1u, local_negative >> (32u - shift));
-            }
-            __syncthreads();
-
-            const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
-            if (threadIdx.x * 4u < sign_bytes)
-                reinterpret_cast<uint32_t*>(chunk_sign_slot)[threadIdx.x] = sign_stage[threadIdx.x];
-            __syncthreads();
-        }
-
-        uint32_t stored_bytes = 0;
-        const uint8_t* encoded = raw;
-        bool stored_raw = false;
-        if (!is_zero) {
-            stored_bytes = pack_planes(raw, transformed, temp);
-            if (stored_bytes >= raw_bytes || stored_bytes >= 16383u) {
-                stored_raw = true;
-                stored_bytes = raw_bytes;
-                encoded = mag_data + base;
-            }
-        }
-
-        uint8_t* const destination = slots + static_cast<size_t>(chunk) * CS;
-        if (!stored_raw) {
-            auto* dst_words = reinterpret_cast<uint32_t*>(destination);
-            const auto* src_words = reinterpret_cast<const uint32_t*>(encoded);
-            for (uint32_t i = threadIdx.x; i < stored_bytes / 4u; i += TPB)
-                dst_words[i] = src_words[i];
-            const uint32_t tail = stored_bytes & 3u;
-            if (tail && threadIdx.x < 4u) {
-                const uint32_t aligned_end = stored_bytes & ~3u;
-                destination[aligned_end + threadIdx.x] =
-                    threadIdx.x < tail ? encoded[aligned_end + threadIdx.x] : 0;
-            }
-        } else {
-            const uint32_t padded_bytes = (stored_bytes + 3u) & ~3u;
-            for (uint32_t i = threadIdx.x; i < padded_bytes; i += TPB)
-                destination[i] = i < stored_bytes ? encoded[i] : 0;
-        }
-
-        if (threadIdx.x == 0) {
-            const uint32_t sign_bytes = (chunk_nnz + 7u) / 8u;
-            const uint32_t mag_code = stored_raw ? 0x3fffu : stored_bytes;
-            const uint32_t sign_code = sign_bytes == SIGN_SLOT_BYTES ? 0u : sign_bytes;
-            const uint32_t meta_word = mag_code | (sign_code << 14u);
-            uint8_t* meta_entry = meta + static_cast<size_t>(chunk) * 3u;
-            meta_entry[0] = static_cast<uint8_t>(meta_word);
-            meta_entry[1] = static_cast<uint8_t>(meta_word >> 8u);
-            meta_entry[2] = static_cast<uint8_t>(meta_word >> 16u);
-        }
-        if (!is_zero) __syncthreads();
-
-        if (threadIdx.x == 0) {
-            const uint32_t group = chunk / GROUP_CHUNKS;
-            const uint32_t count = min(GROUP_CHUNKS, chunks - group * GROUP_CHUNKS);
-            pack_ready = __atomic_fetch_add(group_done + group, 1U, __ATOMIC_ACQ_REL) + 1U == count;
-        }
-        __syncthreads();
-
-        if (pack_ready) {
-            __shared__ uint32_t group_prefix[GROUP_CHUNKS + 1];
-            __shared__ uint32_t group_offset;
-            __shared__ unsigned group_mask;
-
-            auto* const group_offsets = reinterpret_cast<uint32_t*>(wzp_data);
-            uint8_t* const payload = wzp_data + sizeof(uint32_t) * ((chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS);
-            const uint32_t group = chunk / GROUP_CHUNKS;
-            const uint32_t first = group * GROUP_CHUNKS;
-            const uint32_t group_count = min(GROUP_CHUNKS, chunks - first);
-
-            if (threadIdx.x < 32) {
-                const uint32_t lane = threadIdx.x;
-                uint32_t bytes = 0;
-                if (lane < group_count) {
-                    const uint32_t meta_word = load_meta24(meta, first + lane);
-                    const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), mag_bytes_total - (first + lane) * CS);
-                    bytes = decode_mag_bytes(meta_word, chunk_raw) + decode_sign_bytes(meta_word);
-                }
-                const uint32_t mask = uint32_t(__ballot(bytes != 0));
-                uint32_t inclusive = bytes;
-#pragma unroll
-                for (uint32_t delta = 1; delta < GROUP_CHUNKS; delta <<= 1u) {
-                    const uint32_t prior = __shfl_up(inclusive, delta, 32);
-                    if (lane >= delta) inclusive += prior;
-                }
-                if (lane == 0) group_prefix[0] = 0;
-                if (lane < group_count) group_prefix[lane + 1u] = inclusive;
-                if (lane + 1u == group_count) {
-                    group_mask = mask;
-                    const unsigned header = mask ? 2 + 3 * __popc(mask) : 0;
-                    group_offset = group_lookback(group_carry, group, inclusive + header);
-                    group_offsets[group] = mask ? group_offset : UINT32_MAX;
-                    if (first + group_count == chunks)
-                        *wzp_bytes = uint32_t(payload - wzp_data) + group_offset + inclusive + header;
-                }
-            }
-            __syncthreads();
-
-            const uint32_t local = threadIdx.x >> 5u;
-            const uint32_t lane = threadIdx.x & 31u;
-            if (group_prefix[group_count] != 0U && local < group_count) {
-                const uint32_t member_chunk = first + local;
-                const uint32_t meta_word = load_meta24(meta, member_chunk);
-                const uint32_t chunk_raw = min(static_cast<uint32_t>(CS), mag_bytes_total - member_chunk * CS);
-                const uint32_t mag_bytes = decode_mag_bytes(meta_word, chunk_raw);
-                const uint32_t sign_bytes = decode_sign_bytes(meta_word);
-                uint8_t* record = payload + group_offset;
-                if (local == 0 && lane < 2)
-                    record[lane] = uint8_t(group_mask >> (8 * lane));
-                const unsigned rank = __popc(group_mask & ((1u << local) - 1));
-                if (mag_bytes && lane < 3)
-                    record[2 + rank * 3 + lane] = uint8_t(meta_word >> (8 * lane));
-
-                uint8_t* member_dst = record + 2 + 3 * __popc(group_mask) + group_prefix[local];
-                const uint8_t* mag_source = slots + static_cast<size_t>(member_chunk) * CS;
-                const uint8_t* sign_source = sign_slots + static_cast<size_t>(member_chunk) * SIGN_SLOT_BYTES;
-#pragma unroll
-                for (uint32_t part = 0; part < 2u; ++part) {
-                    const uint32_t count = part ? sign_bytes : mag_bytes;
-                    const uint8_t* src = part ? sign_source : mag_source;
-                    uint8_t* dst = member_dst + (part ? mag_bytes : 0u);
-                    const uint32_t head = min(count, uint32_t(-uintptr_t(dst)) & 3u);
-                    if (lane < head) dst[lane] = src[lane];
-
-                    const uint32_t body = (count - head) & ~3u;
-                    const auto* src_words = reinterpret_cast<const uint32_t*>(src);
-                    for (uint32_t i = 4u * lane; i < body; i += 128u) {
-                        uint32_t word = src_words[i / 4u];
-                        if (head) word = (word >> (head * 8u)) | (src_words[i / 4u + 1u] << (32u - head * 8u));
-                        *reinterpret_cast<uint32_t*>(dst + head + i) = word;
-                    }
-                    if (head + body + lane < count)
-                        dst[head + body + lane] = src[head + body + lane];
-                }
-            }
-            __syncthreads();
-        }
-    }
-}
-
-// Fast 2D XY plane store when a Morton block has depth 1 (whole 16x16 blocks written row-major).
-template <bool Zero, class T>
-__device__ __forceinline__ void store_plane_chunks(
-    T* coefficients, const uint32_t* offsets, unsigned nx, unsigned first, unsigned count,
-    const uint16_t* mag, const uint16_t* signs, T q) {
-    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) {
-        const unsigned pos = first + i;
-        const unsigned strip = pos / (16u * nx);
-        const unsigned within = pos - strip * 16u * nx;
-        const unsigned start_x = (within >> 8u) * 16u;
-        const unsigned rank = within & 255u;
-        const unsigned origin = strip * 16u * nx + start_x;
-        const bool full_x = start_x + 16u <= nx;
-
-        unsigned src_idx = i;
-        unsigned dst_idx;
-        if (full_x && rank <= i && 256u - rank <= count - i) {
-            dst_idx = origin + (rank & 15u) + (rank >> 4u) * nx;
-            if constexpr (!Zero) src_idx = i - rank + rank_16x16x2(rank);
-        } else {
-            dst_idx = origin + offsets[(full_x ? 0u : 256u) + rank];
-        }
-
-        if constexpr (Zero) {
-            coefficients[dst_idx] = T(0);
-        } else {
-            const T value = T(mag[src_idx]) * q;
-            coefficients[dst_idx] = ((signs[src_idx >> 4u] >> (src_idx & 15u)) & 1u) ? -value : value;
-        }
-    }
-}
-
-template <bool Plane, typename T>
-__global__ __launch_bounds__(TPB) void decode_kernel(
-    const uint8_t* __restrict__ wzp_data, uint32_t chunks, uint32_t groups, uint32_t mag_bytes_total,
-    T* __restrict__ coefficients, const uint32_t* __restrict__ offsets, T q,
-    uint32_t nx, uint32_t ny, uint32_t nz, uint32_t block_depth,
-    T* coarse = nullptr, LowRouting route = LowRouting::Linear,
-    StoreLayout layout = StoreLayout::General) {
-    const CoefficientTarget<T> target{coefficients, coarse, dim3(nx, ny, nz), route};
-    __shared__ __align__(16) long long storage[STORAGE_BYTES / sizeof(long long)];
-    auto* const encoded = reinterpret_cast<uint8_t*>(storage);
-    uint8_t* const expanded = encoded + CS;
-    uint8_t* const temp = expanded + CS;
-
-    const uint32_t chunk = blockIdx.x;
-    if (chunk >= chunks) return;
-
-    const auto* group_offsets = reinterpret_cast<const uint32_t*>(wzp_data);
-    const uint32_t group = chunk / GROUP_CHUNKS;
-    const uint32_t local = chunk % GROUP_CHUNKS;
-    const uint32_t group_off = group_offsets[group];
-    const auto* body = reinterpret_cast<const uint8_t*>(group_offsets + groups);
-    const uint8_t* record = group_off == UINT32_MAX ? wzp_data : body + group_off;
-    const unsigned mask = group_off == UINT32_MAX ? 0u : (uint32_t(record[0]) | (uint32_t(record[1]) << 8));
-    const uint8_t* metadata = record + 2;
-    const uint8_t* payload = metadata + 3 * __popc(mask);
-    const uint32_t base = chunk * CS;
-    const uint32_t raw_bytes = min(static_cast<uint32_t>(CS), mag_bytes_total - base);
-
-    const unsigned active_before = __popc(mask & ((1u << local) - 1));
-    const uint32_t meta_word = (mask & (1u << local)) ? load_meta24(metadata, active_before) : 0u;
-    const uint32_t stored_bytes = decode_mag_bytes(meta_word, raw_bytes);
-
-    auto* const shared_begin = reinterpret_cast<uint32_t*>(storage);
-    uint32_t chunk_begin = 0;
-    if (stored_bytes != 0U) {
-        if (threadIdx.x < 32) {
-            const uint32_t lane = threadIdx.x;
-            uint32_t bytes = 0;
-            if (lane < active_before) {
-                const uint32_t prev_meta = load_meta24(metadata, lane);
-                bytes = decode_mag_bytes(prev_meta, CS) + decode_sign_bytes(prev_meta);
-            }
-            for (int delta = 16; delta; delta >>= 1)
-                bytes += __shfl_xor(bytes, delta, 32);
-            if (lane == 0) *shared_begin = bytes;
-        }
-        __syncthreads();
-        chunk_begin = *shared_begin;
-        __syncthreads();
-    }
-
-    const uint32_t elements = raw_bytes / sizeof(uint16_t);
-    const uint32_t elem_base = base / sizeof(uint16_t);
-    if (stored_bytes == 0) {
-        if constexpr (Plane)
-            store_plane_chunks<true>(coefficients, offsets, nx, elem_base, elements, nullptr, nullptr, q);
-        else
-            clear_decoded_chunk(target, coefficients, offsets, expanded, elem_base, elements,
-                                nx, ny, nz, block_depth, layout);
+__device__ __forceinline__ void mark_active_blocks(uint32_t *active_blocks, uint32_t begin, uint32_t end,
+                                                   uint32_t nx, uint32_t ny, uint32_t nz,
+                                                   uint32_t block_depth) {
+    if (((nx | ny) & 15u) == 0u && nz % block_depth == 0u) {
+        atomicOr(active_blocks + (begin >> 8u) / block_depth, 1u);
         return;
     }
+    const uint32_t first = morton_block_index(begin, nx, ny, nz, block_depth);
+    const uint32_t last = morton_block_index(end, nx, ny, nz, block_depth);
+    for (uint32_t idx = first; idx <= last; ++idx)
+        atomicOr(active_blocks + idx, 1u);
+}
 
-    const uint8_t* source = payload + chunk_begin;
-    for (uint32_t i = threadIdx.x; i < stored_bytes; i += blockDim.x)
-        encoded[i] = source[i];
-    __syncthreads();
+using U = uint32_t;
+using H = uint16_t;
+using B = uint8_t;
+constexpr U ALL = ~0u;
 
-    uint32_t nz_mask = 0;
-    if (stored_bytes < raw_bytes) {
-        nz_mask = unpack_planes(encoded, expanded, temp);
-    } else {
-        const auto* raw_mag = reinterpret_cast<const uint16_t*>(encoded);
-        for (uint32_t j = 0; j < 16u; ++j) {
-            const uint32_t idx = 16u * threadIdx.x + j;
-            nz_mask |= uint32_t(idx < elements && raw_mag[idx] != 0) << j;
-        }
+__device__ __forceinline__ U maskb(U w) { return w >= 32 ? ALL : ((1u << w) - 1); }
+__device__ __forceinline__ U readb(const B *p, U at, U w) {
+    if (!w) return 0;
+    const B *ptr = p + (at >> 3);
+    const U *a = (const U *)(uintptr_t(ptr) & ~uintptr_t(3));
+    U shift = (uintptr_t(ptr) & 3) * 8 + (at & 7);
+    return U(((uint64_t(shift + w > 32 ? a[1] : 0) << 32) | a[0]) >> shift) & maskb(w);
+}
+template <int Count = 32>
+__device__ __forceinline__ U prefix(U n, U lane) {
+    U value = n;
+#pragma unroll
+    for (int d = 1; d < Count; d *= 2) {
+        U x = __shfl_up_sync(ALL, value, d);
+        if (lane >= d) value += x;
     }
-    __syncthreads();
+    return value - n;
+}
 
-    const auto* mag = reinterpret_cast<const uint16_t*>(encoded);
-    const uint8_t* packed_sign = source + stored_bytes;
-    const uint32_t local_nnz = __popc(nz_mask);
-    uint32_t total_nnz = 0;
-    const uint32_t sign_bit_off = prefix_sum(local_nnz, expanded, total_nnz);
-    uint32_t neg_bits = 0;
-    if (local_nnz) {
-        const uint32_t byte_idx = sign_bit_off / 8u;
-        const uint32_t bit_shift = sign_bit_off % 8u;
-        uint32_t packed = packed_sign[byte_idx];
-        if (bit_shift + local_nnz > 8u) packed |= uint32_t(packed_sign[byte_idx + 1u]) << 8u;
-        if (bit_shift + local_nnz > 16u) packed |= uint32_t(packed_sign[byte_idx + 2u]) << 16u;
-        packed >>= bit_shift;
-        if (nz_mask == 65535u) {
-            neg_bits = packed & 65535u;
-        } else {
-            for (uint32_t rem = nz_mask; rem; rem &= rem - 1u) {
-                if (packed & 1u) neg_bits |= rem & (0u - rem);
-                packed >>= 1u;
+__device__ __forceinline__ U bits(U v) { return 32 - __clz(v); }
+__global__ void directory(U groups, const U *length, U tiles, U *wire, U *size) {
+    __shared__ U sums[8], carry;
+    U i = threadIdx.x, lane = i % 32, warp = i / 32;
+    if (!i) carry = 4 * groups;
+    __syncthreads();
+    for (U b = 0; b < groups; b += 256) {
+        U g = b + i, n = 0;
+        if (g * 32 + 32 <= tiles) {
+#pragma unroll
+            for (U j = 0; j < 32; j += 4) {
+                uint4 entry = *reinterpret_cast<const uint4 *>(length + g * 32 + j);
+                n += (entry.x & 65535) + (entry.y & 65535) + (entry.z & 65535) + (entry.w & 65535);
+                n += 3 * ((entry.x != 0) + (entry.y != 0) + (entry.z != 0) + (entry.w != 0));
+            }
+        } else if (g < groups)
+            for (U j = g * 32; j < tiles; ++j) {
+                U a = length[j] & 65535;
+                if (a) n += a + 3;
+            }
+        if (n) n += 4;
+        U start = prefix(n, lane);
+        if (lane == 31) sums[warp] = start + n;
+        __syncthreads();
+        if (!warp) {
+            U v = lane < 8 ? sums[lane] : 0;
+            U a = prefix(v, lane);
+            if (lane < 8) sums[lane] = v + a;
+        }
+        __syncthreads();
+        if (g < groups) wire[g] = n ? carry + start + (warp ? sums[warp - 1] : 0) : ALL;
+        __syncthreads();
+        if (i == 0) carry += sums[7];
+        __syncthreads();
+    }
+    if (!i) *size = carry;
+}
+__device__ __forceinline__ U packsign(U sg, U lane) {
+    sg <<= (lane % 4) * 8;
+    sg |= __shfl_xor_sync(ALL, sg, 1);
+    sg |= __shfl_xor_sync(ALL, sg, 2);
+    return sg;
+}
+
+using L = unsigned long long;
+__device__ __forceinline__ void patch(U *buf, U at, U len, U value) {
+    if (!len || !value) return;
+    U shift = at & 31;
+    atomicOr(buf + (at >> 5), value << shift);
+    if (shift + len > 32) atomicOr(buf + (at >> 5) + 1, value >> (32 - shift));
+}
+__device__ __forceinline__ U peak8(const U *w) {
+    U p = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+        p = max(w[k], p);
+    return p;
+}
+__device__ __forceinline__ U label_bits(U p, bool cut) {
+    return !p ? 0 : p == 1 ? (cut ? 1 : 8) : p == 2 ? 13 : 16;
+}
+__device__ __forceinline__ U tag8(U p, const U *widths, bool cut, U &auxLen, U &aux, bool leaf) {
+    U v = 0;
+    if (!p) return 0;
+    if (p <= 2) {
+#pragma unroll
+        for (int k = 7; k >= 0; k--)
+            v = v * (p + 1) + widths[k];
+        if (p == 1 && cut) {
+            bool lone = (v & (v - 1)) == 0;
+            aux = lone ? __ffs(v) - 1 : v;
+            auxLen = lone ? 3 : 8;
+            return lone;
+        }
+    } else {
+        U d = bits(p - 3);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            U sub = p - widths[k];
+            v |= min(3u, sub) << (2 * k);
+            if (!leaf && sub >= 3) {
+                aux |= widths[k] << auxLen;
+                auxLen += d;
             }
         }
     }
-    reinterpret_cast<uint16_t*>(temp)[threadIdx.x] = static_cast<uint16_t>(neg_bits);
-    __syncthreads();
-
-    if constexpr (Plane) {
-        store_plane_chunks<false>(coefficients, offsets, nx, elem_base, elements, mag,
-                                  reinterpret_cast<const uint16_t*>(temp), q);
-    } else {
-        store_decoded_chunk(target, mag, reinterpret_cast<const uint16_t*>(temp), offsets, expanded,
-                            q, elem_base, elements, nx, ny, nz, block_depth, route, layout);
+    return v;
+}
+__device__ __forceinline__ U scan64(U length, U &total) {
+    U lane = threadIdx.x & 63;
+    U v = length;
+#pragma unroll
+    for (int d = 1; d < 64; d *= 2) {
+        U prior = __shfl_up(v, d, 64);
+        if (lane >= d) v += prior;
     }
+    total = __shfl(v, 63, 64);
+    return v - length;
 }
 
+// One byte per plane for eight Morton neighbors. Low and high bytes use the same transpose.
+__device__ __forceinline__ L transpose_planes(L values) {
+    L swap = (values ^ (values >> 7)) & 0x00aa00aa00aa00aaull;
+    values ^= swap ^ (swap << 7);
+    swap = (values ^ (values >> 14)) & 0x0000cccc0000ccccull;
+    values ^= swap ^ (swap << 14);
+    swap = (values ^ (values >> 28)) & 0x00000000f0f0f0f0ull;
+    return values ^ swap ^ (swap << 28);
+}
+__device__ __forceinline__ U count_before(L mask) {
+    const U lower = __builtin_amdgcn_mbcnt_lo(U(mask), 0);
+    return __builtin_amdgcn_mbcnt_hi(U(mask >> 32), lower);
+}
+// Combine the eight wave totals once each wave has published its count.
+__device__ __forceinline__ U wave_offset(const U *counts, U &total) {
+    const U index = threadIdx.x & 7;
+    total = counts[index];
+    U before = index < threadIdx.x / 64 ? total : 0;
+#pragma unroll
+    for (int step = 4; step; step >>= 1) {
+        total += __shfl_xor(total, step, 8);
+        before += __shfl_xor(before, step, 8);
+    }
+    return before;
+}
+__device__ __forceinline__ U scan_leaves(U length, U *scratch, U &total) {
+    // Eight wavefronts contribute one sum each. Each scan uses independent scratch.
+    const U lane = threadIdx.x % 64;
+    const U wave = threadIdx.x / 64;
+    U wave_total;
+    const U local = scan64(length, wave_total);
+    if (!lane) scratch[wave] = wave_total;
+    __syncthreads();
+    return local + wave_offset(scratch, total);
+}
+
+__global__ __launch_bounds__(512) void tree_encode(const H *mag, const U *signs, U n, U *work, U *rec) {
+    __shared__ U width[584], buf[2176], tmp[16];
+    U t = threadIdx.x, b = blockIdx.x * 4096, idx = b + t * 8, valid = min(n - b, 4096u);
+    alignas(16) H values[8] = {};
+    if (idx + 8 <= n && !(uintptr_t(mag) & 15))
+        *reinterpret_cast<uint4 *>(values) = *reinterpret_cast<const uint4 *>(mag + idx);
+    else if (idx < n)
+        for (int k = 0; k < 8; k++)
+            if (idx + k < n) values[k] = mag[idx + k];
+    U sg = 0, top = 0, nonzero = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        top |= values[k];
+        nonzero |= U(values[k] != 0) << k;
+    }
+    top = bits(top);
+    width[t] = top;
+    if (!__syncthreads_or(top != 0)) {
+        if (!t) rec[blockIdx.x] = 0;
+        return;
+    }
+    if (t < 64) width[512 + t] = peak8(width + t * 8);
+    for (U i = t; i < 2176; i += 512) buf[i] = 0;
+    __syncthreads();
+    if (t < 8) width[576 + t] = peak8(width + 512 + t * 8);
+    __syncthreads();
+    U at = 5;
+    if (idx < n) sg = (signs[idx / 32] >> ((t % 4) * 8)) & nonzero;
+    // Four 32-lane slices price the three upper levels concurrently.
+    __shared__ U upper[4];
+    U cap = 0, child = 0, more = 0, desc = 0, head = 0, relative = 0;
+    if (t < 128) {
+        U slot = t / 32, item = slot < 2 ? t : t % 32;
+        const U *children = width + (slot < 2 ? 0u : (slot == 2 ? 512u : 576u));
+        U limit = slot < 2 ? 64u : (slot == 2 ? 8u : 1u);
+        // The root label writer can reduce its eight children directly.
+        if (slot == 3 && item == 0) {
+            cap = peak8(children);
+            buf[0] = cap;
+        } else if (item < limit) {
+            cap = children[8 * limit + item];
+        }
+        desc = cap ? tag8(cap, children + 8 * item, false, more, child, false) : 0;
+        head = label_bits(cap, false);
+        U sizes = head | (more << 16);
+        relative = prefix(sizes, t % 32);
+        if (t % 32 == 31) upper[slot] = relative + sizes;
+    }
+    // Only a singleton on the highest plane gets a three-bit coordinate.
+    U highest = 0;
+#pragma unroll
+    for (U index = 0; index < 8; ++index)
+        highest |= U((2u * values[index]) >> top) << index;
+    const U single = __popc(highest) == 1;
+    const U length = top - single;
+    const U lane = t & 63, wave = t >> 6;
+    const L live = __ballot(top != 0);
+    const L singles = __ballot(single);
+    const U local = count_before(live) | (count_before(singles) << 16);
+    if (!lane) tmp[8 + wave] = __popcll(live) | (__popcll(singles) << 16);
+    // scan_leaves also synchronizes the live and singleton counts above.
+    U totals;
+    const U offset = scan_leaves(length | (__popc(nonzero) << 16), tmp, totals);
+    U metadata;
+    const U rank = local + wave_offset(tmp + 8, metadata);
+    U root = upper[3], mid = upper[2], lower = upper[0] + upper[1];
+    U mid_start = 5 + (root & 65535) + (root >> 16);
+    U low_start = mid_start + (mid & 65535) + (mid >> 16);
+    at = low_start + (lower & 65535) + (lower >> 16);
+    if (t < 128) {
+        U level = t < 64 ? low_start : t < 96 ? mid_start : 5;
+        U labels = t < 64 ? lower : t < 96 ? mid : root;
+        if (t / 32 == 1) relative += upper[0];
+        patch(buf, level + (relative & 65535), head, desc);
+        patch(buf, level + (labels & 65535) + (relative >> 16), more, child);
+    }
+    const U coordinates = at + (metadata & 65535);
+    const U planes = (coordinates + 3*(metadata >> 16) + 7) / 8;
+    if (single) {
+        patch(buf, at + (rank & 65535), 1, 1);
+        patch(buf, coordinates + 3*(rank >> 16), 3, __ffs(highest) - 1);
+    }
+    const U sign_bit = (planes + (totals & 65535)) * 8;
+    const U bytes = (sign_bit + (totals >> 16) + 7) / 8;
+    const U raw_bytes = (valid * 17 + 7) / 8;
+    const bool raw = bytes >= raw_bytes;
+    __syncthreads();
+    if (raw) {
+        for (U i = t; i < 2176; i += 512) buf[i] = 0;
+        __syncthreads();
+        for (U j = 0; j < 8 && idx + j < n; ++j)
+            patch(buf, (8 * t + j) * 17, 17, 2 * values[j] + ((sg >> j) & 1));
+    } else {
+        if (length) {
+            B *dest = reinterpret_cast<B *>(buf) + planes + (offset & 65535);
+#pragma unroll
+            for (U part = 0; part < 2; ++part) {
+                if (part * 8 < length) {
+                    const uint4 words = *reinterpret_cast<const uint4 *>(values);
+                    const U select = part ? 0x07050301u : 0x06040200u;
+                    const L packed = __builtin_amdgcn_perm(words.y, words.x, select)
+                                   | (L(__builtin_amdgcn_perm(words.w, words.z, select)) << 32);
+                    const L transposed = transpose_planes(packed);
+#pragma unroll
+                    for (U bit = 0; bit < 8; ++bit)
+                        if (part * 8 + bit < length) dest[part * 8 + bit] = transposed >> (8 * bit);
+                }
+            }
+        }
+        U packed_sign = 0;
+#pragma unroll
+        for (U j = 0; j < 8; ++j)
+            packed_sign |= ((sg >> j) & 1) << __popc(nonzero & maskb(j));
+        __syncthreads();
+        patch(buf, sign_bit + (offset >> 16), __popc(nonzero), packed_sign);
+    }
+    __syncthreads();
+    const U written = raw ? raw_bytes : bytes;
+    if (!t) rec[blockIdx.x] = written | (U(raw) << 23);
+    for (U j = t; j < (written + 3) / 4; j += 512)
+        work[blockIdx.x * 2176 + j] = buf[j];
+}
+__global__ void tree_join(U tiles, const U *rec, const U *pool, B *wire) {
+    U tile = blockIdx.x, id = tile % 32, group = tile / 32, t = threadIdx.x, lane = t % 32;
+    const U record = rec[tile];
+    if (id && !record) return;
+    U cursor = ((U *)wire)[group];
+    if (cursor == ALL) return;
+    U entry = group * 32 + lane < tiles ? rec[group * 32 + lane] : 0;
+    U live = __ballot_sync(ALL, entry != 0);
+    U offset = __reduce_add_sync(ALL, lane < id ? (entry & 65535u) : 0u);
+    if (!id && t < 4) wire[cursor + t] = live >> (8 * t);
+    if (!record) return;
+    U location = offset | (record & 0xc00000);
+    if (t < 3) wire[cursor + 4 + 3 * __popc(live & maskb(id)) + t] = location >> (8 * t);
+    B *dst = wire + cursor + 4 + 3 * __popc(live) + offset;
+    const B *src = (const B *)(pool + tile * 2176);
+
+    const U bytes = record & 65535;
+    const U first = min(bytes, U(-uintptr_t(dst)) & 3u);
+    const U last = first + ((bytes - first) & ~3u);
+    if (t < first) dst[t] = src[t];
+    if (t < bytes - last) dst[last + t] = src[last + t];
+    const U *words = reinterpret_cast<const U *>(src);
+    for (U j = t; j < (last - first) / 4; j += blockDim.x) {
+        U lo = words[j], hi = first ? words[j + 1] : 0u;
+        reinterpret_cast<U *>(dst + first)[j] = first ? ((lo >> (first * 8)) | (hi << (32 - first * 8))) : lo;
+    }
+}
+__device__ __forceinline__ const B *tree_ptr(const B *wire, U tile, U &raw, U *extent = nullptr) {
+    U off = ((const U *)wire)[tile / 32];
+    if (off == ALL) return nullptr;
+    U id = tile % 32;
+    auto p = wire + off;
+    U mask = readb(p, 0, 32);
+    if (!(mask >> id & 1)) return nullptr;
+    U r = readb(p + 4 + 3 * __popc(mask & maskb(id)), 0, 24);
+    if (extent && (mask & ~maskb(id + 1))) {
+        U next = readb(p + 7 + 3 * __popc(mask & maskb(id)), 0, 24);
+        *extent = (next & 0x3fffff) - (r & 0x3fffff);
+    }
+    raw = r >> 22;
+    return p + 4 + 3 * __popc(mask) + (r & 0x3fffff);
+}
+template <int Parents>
+__device__ __forceinline__ U level_offset(U len, U &total) {
+    if constexpr (Parents == 64) {
+        return scan64(len, total);
+    } else {
+        const U offset = prefix<Parents>(len, threadIdx.x & 31);
+        total = __shfl_sync(ALL, offset + len, Parents - 1);
+        return offset;
+    }
+}
+__device__ __constant__ U trit4[81] = {
+    0u, 1u, 2u, 256u, 257u, 258u, 512u, 513u,
+    514u, 65536u, 65537u, 65538u, 65792u, 65793u, 65794u, 66048u,
+    66049u, 66050u, 131072u, 131073u, 131074u, 131328u, 131329u, 131330u,
+    131584u, 131585u, 131586u, 16777216u, 16777217u, 16777218u, 16777472u, 16777473u,
+    16777474u, 16777728u, 16777729u, 16777730u, 16842752u, 16842753u, 16842754u, 16843008u,
+    16843009u, 16843010u, 16843264u, 16843265u, 16843266u, 16908288u, 16908289u, 16908290u,
+    16908544u, 16908545u, 16908546u, 16908800u, 16908801u, 16908802u, 33554432u, 33554433u,
+    33554434u, 33554688u, 33554689u, 33554690u, 33554944u, 33554945u, 33554946u, 33619968u,
+    33619969u, 33619970u, 33620224u, 33620225u, 33620226u, 33620480u, 33620481u, 33620482u,
+    33685504u, 33685505u, 33685506u, 33685760u, 33685761u, 33685762u, 33686016u, 33686017u,
+    33686018u
+};
+template <int Parents>
+__device__ __forceinline__ void fetch(const B *p, U top, U &at, U *out) {
+    U total, len = label_bits(top, false), off = level_offset<Parents>(len, total);
+    U tag = readb(p, at + off, len);
+    at += total;
+    U extra = 0, d = top >= 3 ? bits(top - 3) : 0;
+    if (top >= 4)
+        extra = d * __popc(tag & (tag >> 1) & 0x5555);
+    const U offset = level_offset<Parents>(extra, total);
+    U aux = readb(p, at + offset, extra);
+    at += total;
+    if (top == 2) {
+        U upper = (tag * 6473u) >> 19;
+        U low = trit4[tag - 81 * upper], high = trit4[upper];
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            out[k] = ((k < 4 ? low : high) >> (8 * (k % 4))) & 255;
+        return;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        U v = 0;
+        if (top == 1)
+            v = tag >> k & 1;
+        else if (top >= 3) {
+            U delta = tag >> (2 * k) & 3;
+            v = top - delta;
+            if (delta == 3) {
+                v = aux & maskb(d);
+                aux >>= d;
+            }
+        }
+        out[k] = v;
+    }
+}
+template <int Parents>
+__device__ __forceinline__ void takelevel(const B *p, U *node, U *child, U &at) {
+    U t = threadIdx.x, top = t < Parents ? node[t] : 0, values[8];
+
+    fetch<Parents>(p, top, at, values);
+    if (t < Parents) {
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+            child[t * 8 + k] = values[k];
+    }
+    __syncwarp();
+}
+__device__ __forceinline__ U decode4096(const B *p, U raw, U count, U *width, U *scan, H *values,
+                                        const B *header = nullptr) {
+    if (!header) header = p;
+    U t = threadIdx.x, neg = 0;
+    if (!p) return 0;
+    if (raw & 2) {
+
+#pragma unroll
+        for (U j = 0; j < 8; j++)
+            if (t * 8 + j < count) {
+                U x = readb(p, (t * 8 + j) * 17, 17);
+                values[j] = x >> 1;
+                neg |= (x & 1) << j;
+            }
+        return neg;
+    }
+    if (t < 64) {
+        if (!t) width[584] = header[0] & 31;
+        __syncwarp();
+        U start = 5;
+        takelevel<1>(header, width + 584, width + 576, start);
+        takelevel<8>(header, width + 576, width + 512, start);
+        start = __shfl(start, 0, 64);
+        takelevel<64>(header, width + 512, width, start);
+        if (!t) width[584] = start;
+    }
+    __syncthreads();
+    const U full = width[t];
+    const U flags = width[584];
+    U metadata;
+    const U rank = scan_leaves(U(full != 0) | (full << 16), scan, metadata);
+    const U flag = flags + (rank & 65535);
+    const U single = full ? (p[flag >> 3] >> (flag & 7)) & 1u : 0;
+    const U lane = t & 63, wave = t >> 6;
+    const L selected = __ballot(single);
+    if (!lane) scan[16 + wave] = __popcll(selected);
+    __syncthreads();
+    U singles;
+    const U before = wave_offset(scan + 16, singles) + count_before(selected);
+    const U coordinates = flags + (metadata & 65535);
+    const U highest = single << readb(p, coordinates + 3*before, single*3);
+    const U planes = (coordinates + 3*singles + 7) / 8;
+    const U length = full - single;
+    const U first = (planes + (rank >> 16) - before) * 8;
+    const U plane_bytes = (metadata >> 16) - singles;
+    const U sign_bit = (planes + plane_bytes) * 8;
+    L parts[2] = {};
+#pragma unroll
+    for (U part = 0; part < 2; ++part) {
+        if (length > 8 * part) {
+            const U bytes = min(length - 8 * part, 8u);
+            const U at = first + 64 * part;
+            L packed = readb(p, at, 8 * min(bytes, 4u));
+            if (bytes > 4) packed |= L(readb(p, at + 32, 8 * (bytes - 4))) << 32;
+            parts[part] = transpose_planes(packed);
+        }
+    }
+    alignas(16) H decoded[8];
+    U nonzero = 0;
+#pragma unroll
+    for (U j = 0; j < 8; ++j) {
+        decoded[j] = ((parts[0] >> (j * 8)) & 255) | ((parts[1] >> (j * 8)) << 8) | (((highest >> j) & 1) << length);
+        nonzero |= U(decoded[j] != 0) << j;
+    }
+    U total_signs;
+    const U start_sign = scan_leaves(__popc(nonzero), scan + 32, total_signs);
+    const U packed_sign = readb(p, sign_bit + start_sign, __popc(nonzero));
+    U expanded_sign = 0;
+#pragma unroll
+    for (U j = 0; j < 8; ++j)
+        expanded_sign |= ((packed_sign >> __popc(nonzero & maskb(j))) & 1u) << j;
+    expanded_sign &= nonzero;
+#pragma unroll
+    for (U j = 0; j < 8; ++j) values[j] = decoded[j];
+    return expanded_sign;
+}
+
+__global__ __launch_bounds__(512) void tree_decode(const B *wire, U n, H *mag, U *signs) {
+    __shared__ U width[585], scan[48];
+    U raw = 0, t = threadIdx.x, x = blockIdx.x * 4096 + t * 8;
+    const B *p = tree_ptr(wire, blockIdx.x, raw);
+    alignas(16) H sample[8] = {};
+    U sg = decode4096(p, raw, min(n - blockIdx.x * 4096, 4096u), width, scan, sample);
+    sg = packsign(sg, t % 32);
+    if (x + 8 <= n)
+        *reinterpret_cast<uint4 *>(mag + x) = *reinterpret_cast<uint4 *>(sample);
+    else
+        for (U k = 0; k < 8 && x + k < n; k++)
+            mag[x + k] = sample[k];
+    if (!(t % 4) && x < n) signs[x / 32] = sg;
+}
+} // namespace
+void wzp_encode(const H *mag, const U *signs, U n, B *wire, B *work, U *out, gpu::Stream s) {
+    U tiles = (n + 4095) / 4096, groups = (tiles + 31) / 32;
+    U *tmp = (U *)work, *rec = tmp + tiles * 2176;
+    tree_encode<<<tiles, 512, 0, s>>>(mag, signs, n, tmp, rec);
+    directory<<<1, 256, 0, s>>>(groups, rec, tiles, (U *)wire, out);
+    tree_join<<<tiles, 64, 0, s>>>(tiles, rec, tmp, wire);
+    gpu::check(hipGetLastError());
+}
+extern "C" void separate(const B *wire, U n, H *dst, U *sg, hipStream_t s) {
+    tree_decode<<<(n + 4095) / 4096, 512, 0, s>>>(wire, n, dst, sg);
+}
+namespace {
+
+template <typename T>
+__global__ __launch_bounds__(TPB) void decode_kernel(
+    const uint8_t *__restrict__ wzp_data, uint32_t payload_bytes, uint32_t mag_bytes_total,
+    T *__restrict__ coefficients, const uint32_t *__restrict__ offsets, T q, uint32_t nx, uint32_t ny,
+    uint32_t nz, uint32_t block_depth, T *coarse = nullptr, LowRouting route = LowRouting::Linear,
+    StoreLayout layout = StoreLayout::General, uint32_t *active_blocks = nullptr) {
+    const CoefficientTarget<T> target{coefficients, coarse, dim3(nx, ny, nz), route};
+    __shared__ __align__(16) long long storage[14864 / sizeof(long long)];
+    auto *const encoded = reinterpret_cast<uint8_t *>(storage);
+    uint8_t *const expanded = encoded + 8720;
+    uint8_t *const temp = expanded + 5632;
+
+    const U elem_base = blockIdx.x * 4096, elements = min(U(4096), mag_bytes_total / 2 - elem_base),
+            t = threadIdx.x;
+    U raw = 0;
+    U extent = 8704;
+    const B *address = tree_ptr(wzp_data, blockIdx.x, raw, &extent);
+    if (!address) {
+        clear_decoded_chunk(target, coefficients, offsets, expanded, elem_base, elements, nx, ny, nz,
+                            block_depth, layout);
+        return;
+    }
+    alignas(16) H v[8] = {};
+    const U lead = uintptr_t(address) & 3u;
+    const U available = payload_bytes - U(address - wzp_data);
+    const U words = (min(available, extent) + lead + 3) / 4;
+    const U *source = reinterpret_cast<const U *>(address - lead);
+    for (U i = t; i < words; i += blockDim.x)
+        reinterpret_cast<U *>(encoded)[i] = source[i];
+    __syncthreads();
+    const B *cached = encoded + lead;
+    U neg = decode4096(cached, raw, elements, (U *)expanded, (U *)expanded + 592, v, cached);
+    __syncthreads();
+    reinterpret_cast<uint4 *>(encoded)[t] = *reinterpret_cast<uint4 *>(v);
+    U sg = packsign(neg, t % 32);
+    if (!(t % 4)) reinterpret_cast<U *>(temp)[t / 4] = sg;
+    U nonzero = 0;
+    for (U j = 0; j < 8; j++)
+        nonzero |= v[j];
+    if (active_blocks && __any_sync(ALL, nonzero != 0) && !(t % 32)) {
+        U first = elem_base + t * 8;
+        mark_active_blocks(active_blocks, first, min(elem_base + elements, first + 256) - 1, nx, ny, nz,
+                           block_depth);
+    }
+    __syncthreads();
+    store_decoded_chunk(target, reinterpret_cast<const H *>(encoded), reinterpret_cast<const H *>(temp),
+                        offsets, expanded, q, elem_base, elements, nx, ny, nz, block_depth, route, layout);
+}
 } // namespace
 
-void wzp_encode(const uint16_t* mag, const uint32_t* signs, uint32_t n, uint8_t* wzp_data,
-                uint8_t* wzp_work, uint32_t* wzp_bytes, gpu::Stream stream) {
-    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
-    const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
-    uint8_t* sign_slots = wzp_work + size_t(chunks) * CS;
-    uint8_t* meta = sign_slots + size_t(chunks) * SIGN_SLOT_BYTES;
-    uint8_t* counters = meta + align_bytes(chunks * 3, 256);
-    auto* group_done = reinterpret_cast<uint32_t*>(counters);
-    auto* group_carry = reinterpret_cast<unsigned long long*>(counters + align_bytes(groups * sizeof(uint32_t), 256));
-    unsigned long long* ticket = group_carry + groups;
-
-    static thread_local int cached_device = -1;
-    static thread_local int compute_units = 0;
-    int device;
-    gpu::check(hipGetDevice(&device));
-    if (cached_device != device) {
-        gpu::check(hipDeviceGetAttribute(&compute_units, hipDeviceAttributeMultiprocessorCount, device));
-        cached_device = device;
-    }
-    const unsigned blocks = WALTZ_DCU_TUNED ? std::min(chunks, 2u * unsigned(compute_units)) : 512u;
-
-    gpu::check(hipMemsetAsync(counters, 0, wzp_work_bytes(n) - (counters - wzp_work), stream));
-    encode_kernel<<<blocks, TPB, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(mag), n * sizeof(uint16_t),
-        signs, wzp_work, sign_slots, meta, wzp_data, group_done, group_carry, ticket, wzp_bytes);
-    gpu::check(hipGetLastError());
-}
-
 template <class T>
-void wzp_decode(const void* wzp_data, uint32_t n, T* coefficients, const uint32_t* offsets, T q,
-                const dim3& dims, uint32_t block_depth, T* coarse, gpu::Stream stream,
-                uint32_t* active_blocks) {
-    (void)active_blocks;
-    const uint32_t chunks = (n + ELEMS_PER_CHUNK - 1) / ELEMS_PER_CHUNK;
-    const uint32_t groups = (chunks + GROUP_CHUNKS - 1) / GROUP_CHUNKS;
+void wzp_decode(const void *wzp_data, uint32_t n, uint32_t payload_bytes, T *coefficients,
+                const uint32_t *offsets, T q, const dim3 &dims, uint32_t block_depth, T *coarse,
+                gpu::Stream stream, uint32_t *active_blocks) {
     const uint32_t mag_bytes_total = n * sizeof(uint16_t);
-    if (!coarse && dims.z == 1 && block_depth == 1 && !(dims.y & 15u) && dims.x <= UINT32_MAX / 16) {
-        decode_kernel<true, T><<<chunks, TPB, 0, stream>>>(
-            static_cast<const uint8_t*>(wzp_data), chunks, groups, mag_bytes_total, coefficients, offsets, q,
-            dims.x, dims.y, 1, 1);
-        gpu::check(hipGetLastError());
-        return;
-    }
     const bool aligned_low = dims.x % 32 == 0 && dims.y % 32 == 0 && dims.z % (2 * block_depth) == 0;
-    const LowRouting route = !coarse ? LowRouting::Linear
-                           : aligned_low ? LowRouting::PerMortonBlock
-                           : LowRouting::PerElement;
+    const LowRouting route = !coarse       ? LowRouting::Linear
+                             : aligned_low ? LowRouting::PerMortonBlock
+                                           : LowRouting::PerElement;
     const bool full = dims.x % 16 == 0 && dims.y % 16 == 0 && dims.z % block_depth == 0;
     const StoreLayout layout = (full && block_depth == 2) ? StoreLayout::RegularBz2
-                             : (full && block_depth == 16 && std::is_same_v<T, float>) ? StoreLayout::RegularBz16
-                             : StoreLayout::General;
-    decode_kernel<false, T><<<chunks, TPB, 0, stream>>>(
-        static_cast<const uint8_t*>(wzp_data), chunks, groups, mag_bytes_total, coefficients, offsets, q,
-        dims.x, dims.y, dims.z, block_depth, coarse, route, layout);
+                               : (full && block_depth == 16 && std::is_same_v<T, float>)
+                                   ? StoreLayout::RegularBz16
+                                   : StoreLayout::General;
+    decode_kernel<T><<<(n + 4095) / 4096, TPB, 0, stream>>>(
+        static_cast<const uint8_t *>(wzp_data), payload_bytes, mag_bytes_total, coefficients, offsets,
+        q, dims.x, dims.y, dims.z, block_depth, coarse, route, layout, active_blocks);
     gpu::check(hipGetLastError());
 }
 
-template void wzp_decode<float>(const void*, uint32_t, float*, const uint32_t*, float,
-                                const dim3&, uint32_t, float*, gpu::Stream, uint32_t*);
-template void wzp_decode<double>(const void*, uint32_t, double*, const uint32_t*, double,
-                                 const dim3&, uint32_t, double*, gpu::Stream, uint32_t*);
+template void wzp_decode<float>(const void *, uint32_t, uint32_t, float *, const uint32_t *, float,
+                                const dim3 &, uint32_t, float *, gpu::Stream, uint32_t *);
+template void wzp_decode<double>(const void *, uint32_t, uint32_t, double *, const uint32_t *, double,
+                                 const dim3 &, uint32_t, double *, gpu::Stream, uint32_t *);
 
 } // namespace WALTZ::lossless

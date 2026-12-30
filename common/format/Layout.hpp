@@ -69,9 +69,7 @@ inline uint16_t morton_rank(uint32_t x, uint32_t y, uint32_t z, uint32_t nx, uin
 
 namespace lossless {
 inline size_t wzp_maxsize(uint32_t n) {
-    const size_t chunks = (size_t(n) + 8191) / 8192;
-    const size_t groups = (chunks + 15) / 16;
-    return groups * 6 + chunks * 3 + size_t(n) * sizeof(uint16_t) + (size_t(n) + 7) / 8;
+    return ((size_t(n) + 255) / 256) * 560 + 128;
 }
 } // namespace lossless
 

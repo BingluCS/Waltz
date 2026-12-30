@@ -48,7 +48,7 @@ void run(unsigned n, unsigned pattern) {
     out.read(wire);
     if (wire != expected) throw std::runtime_error("archive bytes");
     archive.load(expected);
-    if (!waltz_test::FusedLine(n).verify(archive.p, mag, signs))
+    if (!waltz_test::FusedLine(n).verify(archive.p, written, mag, signs))
         throw std::runtime_error("decoded magnitudes or signs");
 }
 }

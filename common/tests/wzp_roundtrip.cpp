@@ -63,7 +63,7 @@ static void run(WALTZ::gpu::Stream stream, uint32_t n,
         check(WALTZ_GPU(Memcpy)(wire.data(), archive, bytes, WALTZ_GPU(MemcpyDeviceToHost)));
         uint32_t nnz = 0;
         if (!ordered_wire(wire, n) || (rep && wire != reference) ||
-            !line.verify(archive, input, signs, stream, nullptr, &nnz) || nnz != expected_nnz) {
+            !line.verify(archive, bytes, input, signs, stream, nullptr, &nnz) || nnz != expected_nnz) {
             std::fprintf(stderr, "n=%u pattern=%d offset=%u rep=%u\n", n, int(pattern), offset, rep);
             throw std::runtime_error("WZP round-trip mismatch");
         }

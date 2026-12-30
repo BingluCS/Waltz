@@ -38,6 +38,19 @@ if(isa STREQUAL "NATIVE")
       int main() {}" WALTZ_NATIVE_AVX2)
     if(WALTZ_NATIVE_AVX2)
       set(isa AVX2)
+      # GFNI is independent of AVX-512. Only NATIVE may assume host support.
+      check_cxx_source_compiles("
+        #ifndef __GFNI__
+        #error Missing native GFNI
+        #endif
+        #include <immintrin.h>
+        int main() {
+          __m128i data = _mm_setzero_si128();
+          return _mm_cvtsi128_si32(_mm_gf2p8affine_epi64_epi8(data, data, 0));
+        }" WALTZ_NATIVE_GFNI)
+      if(WALTZ_NATIVE_GFNI)
+        set_property(SOURCE src/lossless.cpp APPEND PROPERTY COMPILE_OPTIONS -mgfni)
+      endif()
       check_cxx_source_compiles("
         #if !defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512DQ__) || !defined(__AVX512VL__)
         #error Missing AVX-512 prerequisites
@@ -59,7 +72,7 @@ if(isa STREQUAL "AVX2" OR isa STREQUAL "AVX512")
     target_compile_options(waltz_cpu PRIVATE -Wno-ignored-attributes)
   endif()
   if(isa STREQUAL "AVX512")
-    set_property(SOURCE src/transform.cpp src/quantize.cpp tests/bench_cpu.cpp APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE src/lossless.cpp src/transform.cpp src/quantize.cpp tests/bench_cpu.cpp APPEND PROPERTY COMPILE_OPTIONS
       -mavx512f -mavx512bw -mavx512dq -mavx512vl -mprefer-vector-width=256)
   else()
     # Keep an inherited -march=native from enabling a wider backend.

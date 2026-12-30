@@ -94,13 +94,13 @@ WALTZ_PWE_HD inline Desc describe(uint64_t common, uint64_t any, unsigned gaps) 
 
 template <class U>
 WALTZ_PWE_HD inline U token(U bits, Desc d) {
-    const U varying = (bits & ~U(signbit_v<U>)) ^ U(d.base);
+    const U varying = (bits & ~U(signbit_v<U>)) - U(d.base);
     return ((varying >> d.shift) << 1) | (bits >> (8 * sizeof(U) - 1));
 }
 
 template <class T>
 WALTZ_PWE_HD inline T restore(uint64_t encoded_token, Desc d) {
-    return real<T>(d.base ^ ((encoded_token >> 1) << d.shift) ^ ((encoded_token & 1) * signbit_v<T>));
+    return real<T>((d.base + ((encoded_token >> 1) << d.shift)) ^ ((encoded_token & 1) * signbit_v<T>));
 }
 
 template <class T>

@@ -197,10 +197,11 @@ struct Stats {
     unsigned long long common;
     unsigned long long any;
     unsigned gaps;
+    unsigned long long lower, upper;
 };
 
 __device__ inline Stats merge(Stats a, Stats b) {
-    return {a.common & b.common, a.any | b.any, a.gaps | b.gaps};
+    return {a.common & b.common, a.any | b.any, a.gaps | b.gaps, min(a.lower, b.lower), max(a.upper, b.upper)};
 }
 
 template <class U>
@@ -234,9 +235,10 @@ __global__ void encode_groups(const unsigned* pwe_index, const T* pwe_error,
 
     const Word<T> bits = raw(sample);
     const uint64_t mag = bits & ~signbit_v<T>;
-    Stats stats{tid < count ? mag : UINT64_MAX, mag, gap};
+    Stats stats{tid < count ? mag : UINT64_MAX, mag, gap, tid < count ? mag : UINT64_MAX, mag};
     for (unsigned d = lanes / 2; d; d /= 2)
-        stats = merge(stats, {gpu::down(stats.common, d), gpu::down(stats.any, d), gpu::down(stats.gaps, d)});
+        stats = merge(stats, {gpu::down(stats.common, d), gpu::down(stats.any, d), gpu::down(stats.gaps, d),
+                              gpu::down(stats.lower, d), gpu::down(stats.upper, d)});
     if (!lane) warps[warp] = stats;
     __syncthreads();
 
@@ -245,31 +247,31 @@ __global__ void encode_groups(const unsigned* pwe_index, const T* pwe_error,
         for (unsigned w = 1; w < block / lanes; ++w)
             all = merge(all, warps[w]);
         spec = describe(all.common, all.any, all.gaps);
+        spec.base = all.lower;
+        spec.value_width = 1 + width((all.upper - all.lower) >> spec.shift);
         sizes[group] = record_size<T>(spec, count);
     }
     __syncthreads();
 
     const Desc desc = spec;
+    uint8_t* record = slots + size_t(group) * slot_bytes<T>;
+    if (!tid) header<T>(record, desc, pwe_index[first]);
     if (tid < count) tokens[tid] = token(bits, desc);
     __syncthreads();
 
-    uint8_t* record = slots + size_t(group) * slot_bytes<T>;
-    if (!tid) header<T>(record, desc, pwe_index[first]);
-    uint8_t* payload = record + 8 + sizeof(T);
     const unsigned gap_bytes = bitbytes(count - 1, desc.gap_width);
-    const unsigned value_bytes = bitbytes(count, desc.value_width);
-    auto* words = reinterpret_cast<uint32_t*>(payload);
-
-    for (unsigned j = 4 * tid; j < gap_bytes + value_bytes; j += 4 * block) {
-        uint32_t word;
-        if (j < gap_bytes) {
-            word = packed_word(gaps, count - 1, desc.gap_width, 8 * j);
-            if (j + 4 > gap_bytes)
-                word |= packed_word(tokens, count, desc.value_width, 0) << (8 * (gap_bytes - j));
-        } else {
-            word = packed_word(tokens, count, desc.value_width, 8 * (j - gap_bytes));
+    const unsigned payload_bytes = gap_bytes + bitbytes(count, desc.value_width);
+    auto* words = reinterpret_cast<uint32_t*>(record + 8 + sizeof(T));
+    // Only the word straddling the two streams reads both arrays.
+    for (unsigned byte = 4 * tid; byte < payload_bytes; byte += 4 * block) {
+        unsigned word = 0;
+        if (byte < gap_bytes)
+            word = packed_word(gaps, count - 1, desc.gap_width, byte * 8);
+        if (byte + 4 > gap_bytes) {
+            const unsigned begin = max(byte, gap_bytes);
+            word |= packed_word(tokens, count, desc.value_width, (begin - gap_bytes) * 8) << ((begin - byte) * 8);
         }
-        words[j / 4] = word;
+        words[byte / 4] = word;
     }
 }
 
@@ -342,14 +344,9 @@ __global__ void apply(T* output, const uint8_t* pwe_section, unsigned num_pwe,
 
     const uint8_t* record = pwe_section + offset;
     const Desc desc = descriptor<T>(record);
-    if (record[7] || desc.gap_width > 32 || !desc.value_width ||
-        desc.value_width + desc.shift > 8 * sizeof(T) ||
-        desc.base >= signbit_v<T> || record_size<T>(desc, count) != end - offset)
-        return;
-
     const uint8_t* gaps = record + 8 + sizeof(T);
     const uint8_t* values = gaps + bitbytes(count - 1, desc.gap_width);
-    unsigned step = (tid && tid < count) ? (unsigned(unpack(gaps, tid - 1, desc.gap_width)) + 1) : 0;
+    unsigned step = tid && tid < count ? 1 + unsigned(unpack(gaps, tid - 1, desc.gap_width)) : 0;
     for (unsigned delta = 1; delta < lanes; delta *= 2) {
         const unsigned prior = gpu::up(step, delta);
         if (lane >= delta) step += prior;

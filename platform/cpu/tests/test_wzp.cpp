@@ -85,6 +85,7 @@ void check_decode(const std::vector<std::uint8_t>& archive,
 void malformed(const std::vector<std::uint8_t>& archive, std::uint32_t n) {
     std::vector<std::uint16_t> mag(std::size_t(n) + 2u, 0xbeef);
     std::vector<std::uint32_t> sign((std::size_t(n) + 31u) / 32u + 2u, 0x12345678);
+    require(!WALTZ::planes::valid(archive.data(), archive.size(), n), "validator accepted malformed WZP");
     bool threw = false;
     try {
         wzp_decode(archive.data(), archive.size(), n, mag.data() + 1u, sign.data() + 1u);
@@ -102,13 +103,13 @@ std::vector<std::uint8_t> reverse_groups(const std::vector<std::uint8_t>& archiv
     const std::uint32_t groups = (chunks + 15u) / 16u;
     const std::size_t header = groups*4;
     std::vector<std::uint8_t> output=archive;
-    size_t cursor=0,end=archive.size()-header;
+    size_t cursor=header,end=archive.size();
     for(unsigned g=groups;g--;) {
         const unsigned off=get32(archive.data()+g*4);
         if(off==UINT32_MAX)continue;
         const size_t len=end-off;
         put32(output.data()+g*4,static_cast<unsigned>(cursor));
-        std::memcpy(output.data()+header+cursor,archive.data()+header+off,len);
+        std::memcpy(output.data()+cursor,archive.data()+off,len);
         cursor+=len;end=off;
     }
     return output;
@@ -142,6 +143,7 @@ void round_trips() {
             const auto archive = encode(mag, signs);
             require(archive == encode(mag, signs), "encode is nondeterministic");
             require(archive.size() <= wzp_max_bytes(n), "maximum size bound is wrong");
+            require(WALTZ::planes::valid(archive.data(),archive.size(),n),"invalid encoder output");
             check_decode(archive, mag, signs);
             if (n > 16u * 8192u)
                 check_decode(reverse_groups(archive, n), mag, signs);
@@ -172,67 +174,61 @@ void round_trips() {
 }
 
 void malformed_tests() {
-    // One active tile, one literal bit plane. The first bit beyond the field
-    // must be rejected, even when it shares a byte with the last valid bit.
-    for (unsigned count = 1; count <= 256; ++count) {
-        uint8_t plane[6 + 32] = {1, 0, 0, 0, 0, 1};
-        unsigned signs = 0;
-        plane[6 + (count - 1) / 8] = 1u << ((count - 1) % 8);
-        require(WALTZ::planes::count_signs(plane, sizeof(plane), count, signs) && signs == 1,
-                "last valid coefficient rejected");
-        if (count == 256) continue;
-        plane[6 + count / 8] |= 1u << (count % 8);
-        require(!WALTZ::planes::count_signs(plane, sizeof(plane), count, signs),
-                "coefficient outside the last tile accepted");
-    }
-
-    std::vector<std::uint16_t> mag(8192, 1);
-    std::vector<std::uint32_t> sign(256, 0x55555555);
+    // A full group uses an absolute byte offset, a live mask and 24-bit tile records.
+    std::vector<uint16_t> mag(8192, 1);
+    std::vector<uint32_t> sign(256, 0xaaaaaaaa);
     const auto valid = encode(mag, sign);
-    require((get24(valid.data() + 6) & 0x3fffu) != 0x3fffu, "ones did not select compressed path");
-    require((get24(valid.data() + 6) >> 14u) == 0, "full sign slot did not use code zero");
-    for (std::size_t cut = 0; cut != valid.size(); ++cut)
-        malformed(std::vector<std::uint8_t>(valid.begin(), valid.begin() + cut), 8192);
-    auto bad = valid;
+    require(!(get24(valid.data()+8)&0x800000u),"ones must use a tree");
+    for (size_t cut=0;cut<valid.size();cut++)
+        malformed(std::vector<uint8_t>(valid.begin(),valid.begin()+cut),8192);
+    auto bad=valid;
+    put32(bad.data(), 3);
+    malformed(bad,8192);
+    bad=valid;
+    put32(bad.data()+4, 5);
+    malformed(bad,8192);
+    bad=valid;
+    put24(bad.data()+11, 0);
+    malformed(bad,8192);
+    bad=valid;
+    bad[14]=0;
+    malformed(bad,8192);
+    bad=valid;
+    bad[10]|=0x20;
+    malformed(bad,8192);
+    bad=valid;
+    bad[10] |= 0x40;  // Offset bit 22 is no longer a mode flag.
+    malformed(bad, 8192);
+    bad = valid;
     bad.push_back(0);
-    malformed(bad, 8192);
-    bad = valid;
-    put32(bad.data(), 1);
-    malformed(bad, 8192);
-    bad = valid;
-    put24(bad.data() + 6, 1);
-    malformed(bad, 8192);
-    bad = valid;
-    put24(bad.data() + 6, 1u << 14u);
-    malformed(bad, 8192);
-    bad = valid;
-    const std::uint32_t stored = get24(bad.data() + 6) & 0x3fffu;
-    std::memset(bad.data() + 9u + stored - 4u, 0, 4);
-    malformed(bad, 8192);
-    bad = valid;
-    bad[9] = 0;
-    malformed(bad, 8192);
-    mag.assign(1, 1);
-    sign.assign(1, 1);
-    const auto small = encode(mag, sign);
-    require((get24(small.data() + 6) & 0x3fffu) == 0x3fffu, "tiny chunk did not use raw fallback");
-    bad = small;
-    bad.back() = 0x80;
-    malformed(bad, 1);
-    bad = small;
-    bad[9] = bad[10] = 0;
-    malformed(bad, 1);
-    bad = small;
-    put24(bad.data() + 6, 0x3fffu);
-    malformed(bad, 1);
-    mag.assign(33u * 8192u, 7);
-    sign.assign((mag.size() + 31u) / 32u, 0);
-    bad = encode(mag, sign);
-    put32(bad.data() + 4, 0);
-    malformed(bad, static_cast<std::uint32_t>(mag.size()));
-    bad = encode(mag, sign);
-    put32(bad.data() + 4, get32(bad.data() + 4) + 1u);
-    malformed(bad, static_cast<std::uint32_t>(mag.size()));
+    malformed(bad,8192);
+    // Single width-1 leaf. 11 directory bytes, 29 tree bits, then the singleton flag.
+    auto pair = encode({1, 1, 0, 0, 0, 0, 0}, {0});
+    require(pair.size() == 17 && pair[15] == 3, "unexpected P8 plane layout");
+    for (unsigned plane : {0u, 1u, 0x81u}) {
+        pair[15] = plane;  // Empty top, unpruned singleton, or padding lane.
+        malformed(pair, 7);
+    }
+    auto single = encode({1, 0, 0, 0, 0, 0, 0}, {0});
+    require(single.size() == 17 && (single[14] & 0x20), "missing P8 coordinate");
+    single[14] |= 0xc0;
+    single[15] |= 1;  // Coordinate 7 in a seven-element leaf.
+    malformed(single, 7);
+    auto padded = encode({1, 1, 0, 0, 0, 0, 0}, {0});
+    padded[14] |= 0x80;
+    malformed(padded, 7);
+
+    for (unsigned count=1;count<=7;++count) {
+        auto small=encode(std::vector<uint16_t>(count,65535),{1});
+        require(get24(small.data()+8)&0x800000u,"tiny dense tile must use raw fallback");
+        small.back()|=0x80;
+        malformed(small,count);
+    }
+    mag.assign(2*131072,1);
+    sign.resize(mag.size()/32);
+    bad=encode(mag,sign);
+    put32(bad.data()+4,get32(bad.data()+4)+1);
+    malformed(bad,mag.size());
     bool threw = false;
     try { (void)wzp_max_bytes(std::numeric_limits<std::uint32_t>::max()); }
     catch (const std::runtime_error&) { threw = true; }

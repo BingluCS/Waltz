@@ -16,187 +16,139 @@ inline T read(const uint8_t* src) {
     return value;
 }
 
-inline bool count_signs(const uint8_t* src, size_t bytes, uint32_t count, unsigned& signs) {
-    if (bytes < 4) return false;
-    uint32_t active_mask = read<uint32_t>(src);
-    const unsigned num_active = __builtin_popcount(active_mask);
-    if (!num_active || (active_mask >> ((count - 1) / 256)) > 1 || bytes < 4 + (num_active + 1) / 2)
-        return false;
-
-    const uint8_t* widths = src + 4;
-    const uint8_t* tags = widths + (num_active + 1) / 2;
-    const uint8_t* end = src + bytes;
-
-    unsigned num_planes = 0;
-    for (unsigned i = 0; i < num_active; ++i)
-        num_planes += 1u + ((widths[i / 2] >> (4 * (i % 2))) & 15u);
-    if (size_t(end - tags) < (num_planes + 3) / 4) return false;
-
-    unsigned desc_bytes = 0;
-    unsigned num_short = 0;
-    for (unsigned i = 0; i < num_planes; ++i) {
-        const unsigned tag = (tags[i / 4] >> (2 * (i % 4))) & 3u;
-        if (tag >= 2) desc_bytes += 2 * (tag - 1);
-        if (tag == 2) ++num_short;
+inline bool clip_tile(const uint8_t* data, size_t available, unsigned count, uint32_t record, size_t& bytes) {
+    if (record & 0x800000u) {
+        bytes = (17u * count + 7) / 8;
+        return bytes <= available && (!(count & 7) || !(data[bytes - 1] >> (count & 7)));
     }
-    if (size_t(end - tags) < (num_planes + num_short + 3) / 4 + desc_bytes) return false;
-
-    const uint8_t* descriptors = tags + (num_planes + num_short + 3) / 4;
-    const uint8_t* literals = descriptors + desc_bytes;
-    unsigned tile_rank = 0;
-    unsigned plane_index = 0;
-    unsigned short_index = num_planes;
-
-    while (active_mask) {
-        const unsigned tile = __builtin_ctz(active_mask);
-        active_mask &= active_mask - 1;
-        const unsigned bit_width = 1u + ((widths[tile_rank / 2] >> (4 * (tile_rank % 2))) & 15u);
-        ++tile_rank;
-
-        uint8_t nonzero[32] = {};
-        for (unsigned bit = 0; bit < bit_width; ++bit) {
-            const unsigned tag = (tags[plane_index / 4] >> (2 * (plane_index % 4))) & 3u;
-            ++plane_index;
-            if (tag == 0) {
-                if (bit + 1 == bit_width) return false;
-            } else if (tag == 1) {
-                if (end - literals < 32) return false;
-                for (int i = 0; i < 32; ++i) nonzero[i] |= literals[i];
-                literals += 32;
-            } else {
-                uint32_t byte_mask = 0;
-                bool fill_ones = false;
-                if (tag == 3) {
-                    byte_mask = read<uint32_t>(descriptors);
-                    descriptors += 4;
-                } else {
-                    const uint32_t desc = read<uint16_t>(descriptors);
-                    const unsigned side = (tags[short_index / 4] >> (2 * (short_index % 4))) & 3u;
-                    ++short_index;
-                    if (side == 0) {
-                        byte_mask = desc;
-                    } else if (side == 1) {
-                        byte_mask = desc << 16;
-                    } else if (side == 3) {
-                        byte_mask = desc * 65537u;
-                    } else if (desc == 0x8000u) {
-                        if (end - literals < 4) return false;
-                        byte_mask = read<uint32_t>(literals);
-                        literals += 4;
-                        fill_ones = true;
-                    } else {
-                        if (descriptors[0] >= 32 || descriptors[1] >= 32) return false;
-                        byte_mask = (1u << descriptors[0]) | (1u << descriptors[1]);
+    const unsigned limit = static_cast<unsigned>(std::min<size_t>(available, 8704)) * 8;
+    unsigned cursor = 0;
+    auto take = [&](unsigned& position, unsigned length) {
+        if (position + length > limit) {
+            position = limit + 1;
+            return 0u;
+        }
+        unsigned value = 0;
+        for (unsigned bit = 0; bit < length; ++bit, ++position) {
+            value |= unsigned((data[position / 8] >> (position % 8)) & 1) << bit;
+        }
+        return value;
+    };
+    uint8_t levels[2][512]{};
+    unsigned level = 0;
+    levels[0][0] = take(cursor, 5);
+    if (!levels[0][0] || levels[0][0] > 16) return false;
+    for (unsigned parents = 1; parents < 512; parents *= 8, level ^= 1) {
+        unsigned side = cursor;
+        for (unsigned index = 0; index < parents; ++index) {
+            const unsigned top = levels[level][index];
+            side += !top ? 0 : top == 1 ? 8 : top == 2 ? 13 : 16;
+        }
+        const unsigned end_labels = side;
+        if (side > limit) return false;
+        for (unsigned index = 0; index < parents; ++index) {
+            const unsigned top = levels[level][index];
+            unsigned tag = 0;
+            if (top == 1) {
+                tag = take(cursor, 8);
+            } else if (top == 2) {
+                tag = take(cursor, 13);
+                if (tag >= 6561) return false;
+            } else if (top) {
+                tag = take(cursor, 16);
+            }
+            unsigned largest = 0;
+            for (unsigned child = 0; child < 8; ++child) {
+                const unsigned pos = index * 8 + child;
+                unsigned width = 0;
+                if (top == 1) width = (tag >> child) & 1;
+                else if (top == 2) {
+                    width = tag % 3;
+                    tag /= 3;
+                } else if (top >= 3) {
+                    const unsigned delta = (tag >> (2 * child)) & 3;
+                    width = top - delta;
+                    if (delta == 3 && top > 3) {
+                        width = take(side, 32 - __builtin_clz(top - 3));
+                        if (width > top - 3) return false;
                     }
-                    descriptors += 2;
                 }
-                if (!byte_mask || (!fill_ones && end - literals < __builtin_popcount(byte_mask)))
-                    return false;
-                while (byte_mask) {
-                    nonzero[__builtin_ctz(byte_mask)] |= fill_ones ? 255u : *literals++;
-                    byte_mask &= byte_mask - 1;
-                }
+                largest = std::max(largest, width);
+                levels[level ^ 1][pos] = width;
             }
+            if (largest != top) return false;
         }
-
-        const unsigned remaining = count - tile * 256;
-        if (remaining < 256) {
-            const unsigned tail = remaining / 8;
-            if (nonzero[tail] >> (remaining % 8)) return false;
-            for (unsigned i = tail + 1; i < sizeof(nonzero); ++i)
-                if (nonzero[i]) return false;
-        }
-        for (unsigned i = 0; i < sizeof(nonzero); i += sizeof(uint64_t))
-            signs += __builtin_popcountll(read<uint64_t>(nonzero + i));
+        if (cursor != end_labels || side > limit) return false;
+        cursor = side;
     }
-    return literals == end;
+
+    // One flag per active leaf, then three bits per singleton, then whole plane bytes.
+    const auto* widths = levels[level];
+    unsigned flags = cursor;
+    unsigned singles = 0;
+    for (unsigned leaf = 0; leaf < 512; ++leaf) {
+        if (!widths[leaf]) continue;
+        if (leaf * 8 >= count) return false;
+        singles += take(cursor, 1);
+    }
+    unsigned coordinates = cursor;
+    cursor += 3 * singles;
+    if (cursor > limit || ((cursor & 7) && (data[cursor / 8] >> (cursor & 7)))) return false;
+    cursor = (cursor + 7) & ~7u;
+
+    unsigned signs = 0;
+    for (unsigned leaf = 0; leaf < (count + 7) / 8; ++leaf) {
+        if (!widths[leaf]) continue;
+        const bool single = take(flags, 1);
+        const unsigned planes = widths[leaf] - single;
+        if (cursor + planes * 8 > limit) return false;
+        const auto* payload = data + cursor / 8;
+        if (!single && __builtin_popcount(payload[planes - 1]) < 2) return false;
+        unsigned active = single ? 1u << take(coordinates, 3) : 0;
+        for (unsigned plane = 0; plane < planes; ++plane) active |= payload[plane];
+        const unsigned remaining = count - 8 * leaf;
+        if (remaining < 8 && (active >> remaining)) return false;
+        signs += __builtin_popcount(active);
+        cursor += planes * 8;
+    }
+    cursor += signs;
+    if (cursor > limit) return false;
+    bytes = (cursor + 7) / 8;
+    if (bytes > available || ((cursor & 7) && (data[cursor / 8] >> (cursor & 7)))) return false;
+    return bytes < (17u * count + 7) / 8;
 }
-
-template <bool CheckPayload>
-inline bool check(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
-    if (!n) return wzp_bytes == 0;
-    if (!wzp_data || n > UINT32_MAX / 2 || wzp_bytes > UINT32_MAX) return false;
-    const uint32_t num_groups = (n + 131071u) / 131072u;
-    if (wzp_bytes < size_t(num_groups) * 4) return false;
-
-    const uint8_t* body = wzp_data + size_t(num_groups) * 4;
-    const uint8_t* cursor = body;
-    const uint8_t* end = wzp_data + wzp_bytes;
-
-    AlignedBuffer sorted;
-    uint32_t* order = nullptr;
-    uint32_t last_offset = 0;
-    for (uint32_t g = 0; g < num_groups; ++g) {
-        const uint32_t offset = read<uint32_t>(wzp_data + 4 * g);
-        if (offset != UINT32_MAX) {
-            if (offset < last_offset) {
-                order = sorted.get<uint32_t>(num_groups);
-                for (uint32_t i = 0; i < num_groups; ++i) order[i] = i;
-                std::sort(order, order + num_groups, [&](uint32_t a, uint32_t b) {
-                    return read<uint32_t>(wzp_data + 4 * a) < read<uint32_t>(wzp_data + 4 * b);
-                });
-                break;
-            }
-            last_offset = offset;
+inline bool valid(const uint8_t* data, size_t length, uint32_t count) {
+    constexpr unsigned group_size = 32 * 4096;
+    const unsigned groups = count / group_size + (count % group_size != 0);
+    size_t cursor = 4ull * groups;
+    if (length < cursor) return false;
+    for (unsigned group = 0; group < groups; ++group) {
+        const unsigned entry = read<uint32_t>(data + 4 * group);
+        if (entry == UINT32_MAX) continue;
+        if (entry != cursor || length - cursor < 4) return false;
+        const uint32_t mask = read<uint32_t>(data + cursor);
+        if (!mask) return false;
+        const uint8_t* directory = data + cursor + 4;
+        cursor += 4 + 3 * __builtin_popcount(mask);
+        if (cursor > length) return false;
+        const size_t start = cursor;
+        for (unsigned tile = 0; tile < 32; ++tile) {
+            if (!((mask >> tile) & 1)) continue;
+            const unsigned position = group * group_size + tile * 4096;
+            const uint32_t record = directory[0] | (directory[1] << 8) | (directory[2] << 16);
+            if (position >= count || (record & 0x7fffffu) != cursor - start) return false;
+            size_t bytes = 0;
+            if (!clip_tile(data + cursor, length - cursor, std::min(4096u, count - position), record, bytes))
+                return false;
+            cursor += bytes;
+            directory += 3;
         }
     }
-
-    for (uint32_t i = 0; i < num_groups; ++i) {
-        const uint32_t g = order ? order[i] : i;
-        const uint32_t offset = read<uint32_t>(wzp_data + g * 4);
-        if (offset != UINT32_MAX) {
-            if (offset != size_t(cursor - body) || end - cursor < 2) return false;
-            uint32_t chunk_mask = read<uint16_t>(cursor);
-            cursor += 2;
-            const int record_bytes = 3 * __builtin_popcount(chunk_mask);
-            if (!chunk_mask || end - cursor < record_bytes) return false;
-            const uint8_t* records = cursor;
-            cursor += record_bytes;
-
-            while (chunk_mask) {
-                const uint32_t chunk_base = (16 * g + __builtin_ctz(chunk_mask)) * 8192;
-                chunk_mask &= chunk_mask - 1;
-                if (chunk_base >= n) return false;
-                const uint32_t chunk_count = std::min(8192u, n - chunk_base);
-                const uint32_t code = read<uint16_t>(records) | (uint32_t(records[2]) << 16);
-                records += 3;
-
-                uint32_t mag_bytes = code & 16383u;
-                uint32_t sign_bytes = code >> 14;
-                if (!sign_bytes) sign_bytes = 1024;
-                const bool is_raw = mag_bytes == 16383u;
-                if (is_raw)
-                    mag_bytes = chunk_count * 2;
-                else if (!mag_bytes || mag_bytes >= chunk_count * 2)
-                    return false;
-                if (size_t(end - cursor) < mag_bytes + sign_bytes) return false;
-
-                if constexpr (CheckPayload) {
-                    unsigned nnz = 0;
-                    if (is_raw) {
-                        for (uint32_t k = 0; k < chunk_count; ++k)
-                            nnz += read<uint16_t>(cursor + 2 * k) != 0;
-                    } else if (!count_signs(cursor, mag_bytes, chunk_count, nnz)) {
-                        return false;
-                    }
-                    cursor += mag_bytes + sign_bytes;
-                    if (!nnz || (nnz + 7) / 8 != sign_bytes || ((nnz % 8) && cursor[-1] >> (nnz % 8)))
-                        return false;
-                } else {
-                    cursor += mag_bytes + sign_bytes;
-                }
-            }
-        }
-    }
-    return cursor == end;
-}
-
-inline bool valid(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
-    return check<true>(wzp_data, wzp_bytes, n);
+    return cursor == length;
 }
 
 inline bool valid_directory(const uint8_t* wzp_data, size_t wzp_bytes, uint32_t n) {
-    return check<false>(wzp_data, wzp_bytes, n);
+    return valid(wzp_data, wzp_bytes, n);
 }
 
 } // namespace WALTZ::planes

@@ -226,7 +226,7 @@ size_t decompress(const WaltzConfig& config, const char* archive, size_t bytes,
 
     T* coarse = (dyadic && lxy > 1) ? data : nullptr;
     if (Waltz_report_enabled) wzp_timer.start(stream);
-    lossless::wzp_decode(wzp_data, n, coefficients, offsets, T(hdr.q), dims, block_depth, coarse, stream, active_blocks);
+    lossless::wzp_decode(wzp_data, n, hdr.wzp_bytes, coefficients, offsets, T(hdr.q), dims, block_depth, coarse, stream, active_blocks);
     if (Waltz_report_enabled) wzp_timer.record_stop(stream);
 
     if (hdr.num_quant_outliers) {

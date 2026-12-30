@@ -19,12 +19,12 @@ public:
         for (unsigned i = 0; i < table.size(); ++i) table[i] = i % 256;
         offsets.load(table);
     }
-    bool verify(const void* archive, const std::vector<uint16_t>& magnitudes,
+    bool verify(const void* archive, uint32_t bytes, const std::vector<uint16_t>& magnitudes,
                 const std::vector<uint32_t>& signs, WALTZ::gpu::Stream stream = 0,
                 double* ms = nullptr, uint32_t* nnz = nullptr) {
         const auto n = static_cast<uint32_t>(host.size());
         if (ms) timer.start(stream);
-        WALTZ::lossless::wzp_decode<float>(archive, n, device.p, offsets.p, 1.0f, dim3(n, 1, 1), 1, nullptr, stream);
+        WALTZ::lossless::wzp_decode<float>(archive, n, bytes, device.p, offsets.p, 1.0f, dim3(n, 1, 1), 1, nullptr, stream);
         if (ms) timer.record_stop(stream);
         WALTZ::gpu::check(WALTZ_GPU(MemcpyAsync)(host.data(), device.p, n * sizeof(float),
                                                 WALTZ_GPU(MemcpyDeviceToHost), stream));

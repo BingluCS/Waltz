@@ -412,7 +412,8 @@ void decode_morton_avx512(const uint16_t* rank, const uint16_t* mag, const uint3
 template <class T>
 uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_t block_depth, T q, T inv_q,
                          const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* quant_index,
-                         uint32_t* quant_value, uint32_t* strip_counts, uint8_t* active_blocks) {
+                         uint32_t* quant_value, uint32_t* strip_counts, uint8_t* active_blocks,
+                         uint8_t* wire, size_t* wire_bytes) {
     const size_t sign_words = (size_t(config.num) + 31) / 32;
     const size_t stridez = size_t(config.dimx) * config.dimy;
     const uint32_t blocks_x = (config.dimx + 15) / 16;
@@ -422,11 +423,16 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_
 
     int bad = 0;
     int32_t* codes = reinterpret_cast<int32_t*>(scratch);
+    constexpr uint32_t group_points = 32 * 4096;
+    const uint32_t n = config.num;
+    const uint32_t groups = (n + group_points - 1) / group_points;
+    size_t written = groups * sizeof(uint32_t);
+    uint32_t next = 0, origin = 0;
 
 #pragma omp parallel reduction(| : bad)
     {
 #pragma omp for schedule(static)
-        for (size_t i = 0; i < sign_words; i += 8192)
+        for (size_t i = 0; i < (wire ? 0 : sign_words); i += 8192)
             std::memset(signs + i, 0, sizeof(uint32_t) * std::min<size_t>(8192, sign_words - i));
 
 #pragma omp for schedule(static)
@@ -443,10 +449,16 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_
                 bad |= !quantize(data + at, config.dimx * extent_y, q, inv_q, codes + at);
             }
 
+            const uint32_t end = out_start + size_t(config.dimx) * extent_y * extent_z;
+            if (wire) {
+                uint32_t first_word = (out_start - origin + 31) / 32;
+                uint32_t last_word = (end - origin + 31) / 32;
+                std::memset(signs + first_word, 0, (last_word - first_word) * sizeof(uint32_t));
+            }
             if (!bad) {
                 for (uint32_t start_x = 0; start_x < config.dimx; start_x += 16) {
                     const uint32_t extent_x = std::min(16u, config.dimx - start_x);
-                    const size_t base = out_start + size_t(start_x) * extent_y * extent_z;
+                    const size_t base = out_start - origin + size_t(start_x) * extent_y * extent_z;
                     const unsigned shape = (extent_x != 16) + 2 * (extent_y != 16) + 4 * (extent_z != block_depth);
                     active_blocks[strip * blocks_x + start_x / 16] = pack_morton_block(
                         codes, offset + start_x, config.dimx, stridez, extent_x, extent_y, extent_z,
@@ -455,8 +467,22 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_
                 }
             }
             strip_counts[strip] = outlier_count;
+            if (wire && !bad) {
+                // Retire complete groups while the packed coefficients are hot.
+                while (next < end && (end == n || end - next >= group_points)) {
+                    const uint32_t local = next - origin;
+                    const uint32_t points = std::min(group_points, n - next);
+                    const uint32_t bytes = encode_morton_group(mag + local, signs + local / 32, points, wire + written);
+                    const uint32_t offset = bytes ? uint32_t(written) : UINT32_MAX;
+                    std::memcpy(wire + sizeof(offset) * (next / group_points), &offset, sizeof(offset));
+                    written += bytes;
+                    next += points;
+                }
+                if (next == end) origin = next;
+            }
         }
     }
+    if (wire) *wire_bytes = written;
     if (bad) throw std::runtime_error("coefficient out of domain");
 
     uint32_t num_quant_outliers = 0;
@@ -476,64 +502,102 @@ uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_
 }
 
 template <class T>
-void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
-                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks) {
+static inline void dequantize_strip(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
+                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks, uint32_t strip, uint32_t origin) {
     const size_t stridez = size_t(config.dimx) * config.dimy;
     const uint32_t blocks_x = (config.dimx + 15) / 16;
+    const uint32_t blocks_y = (config.dimy + 15) / 16;
+    const uint32_t start_y = strip % blocks_y * 16;
+    const uint32_t start_z = strip / blocks_y * block_depth;
+    const uint32_t ny = std::min(16u, config.dimy - start_y);
+    const uint32_t nz = std::min(block_depth, config.dimz - start_z);
+    const size_t offset = stridez * start_z + size_t(start_y) * config.dimx * nz;
+    T* strip_data = data + stridez * start_z + size_t(start_y) * config.dimx;
+    uint32_t zero_width = 0;
+
+    for (uint32_t start_x = 0; start_x < config.dimx; start_x += 16) {
+        const uint32_t nx = std::min(16u, config.dimx - start_x);
+        const size_t base = offset - origin + size_t(start_x) * ny * nz;
+        const unsigned shape = (nx != 16) + 2 * (ny != 16) + 4 * (nz != block_depth);
+        const uint16_t* block_ranks = rank + shape * 8192;
+        T* tile = strip_data + start_x;
+        const uint16_t* block_mag = mag + base;
+#ifdef __AVX512F__
+        const bool paired = nx == 16 && ny % 2 == 0;
+        const bool empty = paired && block_all_zero(block_mag, nx * ny * nz);
+#else
+        const bool empty = nx == 16 && block_all_zero(block_mag, nx * ny * nz);
+#endif
+        active_blocks[strip * blocks_x + start_x / 16] = !empty;
+
+        // Coalesce adjacent all-zero X blocks into a single clear per Y line.
+        if (zero_width && !empty) {
+            zero_tile(tile - zero_width, config.dimx, stridez, zero_width, ny, nz);
+            zero_width = 0;
+        }
+        if (empty) {
+            zero_width += 16;
+#ifdef __AVX512F__
+        } else if (paired && !(base & 31)) {
+            decode_morton_avx512(block_ranks, block_mag, signs + base / 32, tile, config.dimx, stridez, ny, nz, q);
+#endif
+        } else if (!morton_decode(block_ranks, block_mag, signs, base, tile, config.dimx, stridez, nx, ny, nz, q)) {
+            for (uint32_t z = 0; z < nz; ++z) {
+                for (uint32_t y = 0; y < ny; ++y) {
+                    T* dst = tile + z * stridez + y * config.dimx;
+                    decode_morton_tail(block_ranks, block_mag, signs, base, dst, 0, nx, q);
+                    block_ranks += nx;
+                }
+            }
+        }
+    }
+    if (zero_width)
+        zero_tile(strip_data + config.dimx - zero_width, config.dimx, stridez, zero_width, ny, nz);
+}
+
+template <class T>
+void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
+                       const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks) {
     const uint32_t blocks_y = (config.dimy + 15) / 16;
     const uint32_t blocks_z = (config.dimz + block_depth - 1) / block_depth;
     const uint32_t num_strips = blocks_y * blocks_z;
 
 #pragma omp parallel for schedule(static)
-    for (uint32_t strip = 0; strip < num_strips; ++strip) {
-        const uint32_t start_y = strip % blocks_y * 16;
-        const uint32_t start_z = strip / blocks_y * block_depth;
-        const uint32_t ny = std::min(16u, config.dimy - start_y);
-        const uint32_t nz = std::min(block_depth, config.dimz - start_z);
-        const size_t offset = stridez * start_z + size_t(start_y) * config.dimx * nz;
-        T* strip_data = data + stridez * start_z + size_t(start_y) * config.dimx;
-        uint32_t zero_width = 0;
-
-        for (uint32_t start_x = 0; start_x < config.dimx; start_x += 16) {
-            const uint32_t nx = std::min(16u, config.dimx - start_x);
-            const size_t base = offset + size_t(start_x) * ny * nz;
-            const unsigned shape = (nx != 16) + 2 * (ny != 16) + 4 * (nz != block_depth);
-            const uint16_t* block_ranks = rank + shape * 8192;
-            T* tile = strip_data + start_x;
-            const uint16_t* block_mag = mag + base;
-#ifdef __AVX512F__
-            const bool paired = nx == 16 && ny % 2 == 0;
-            const bool empty = paired && block_all_zero(block_mag, nx * ny * nz);
-#else
-            const bool empty = nx == 16 && block_all_zero(block_mag, nx * ny * nz);
-#endif
-            active_blocks[strip * blocks_x + start_x / 16] = !empty;
-
-            // Coalesce adjacent all-zero X blocks into a single clear per Y line.
-            if (zero_width && !empty) {
-                zero_tile(tile - zero_width, config.dimx, stridez, zero_width, ny, nz);
-                zero_width = 0;
-            }
-            if (empty) {
-                zero_width += 16;
-#ifdef __AVX512F__
-            } else if (paired && !(base & 31)) {
-                decode_morton_avx512(block_ranks, block_mag, signs + base / 32, tile, config.dimx, stridez, ny, nz, q);
-#endif
-            } else if (!morton_decode(block_ranks, block_mag, signs, base, tile, config.dimx, stridez, nx, ny, nz, q)) {
-                for (uint32_t z = 0; z < nz; ++z) {
-                    for (uint32_t y = 0; y < ny; ++y) {
-                        T* dst = tile + z * stridez + y * config.dimx;
-                        decode_morton_tail(block_ranks, block_mag, signs, base, dst, 0, nx, q);
-                        block_ranks += nx;
-                    }
-                }
-            }
-        }
-        if (zero_width)
-            zero_tile(strip_data + config.dimx - zero_width, config.dimx, stridez, zero_width, ny, nz);
-    }
+    for (uint32_t strip = 0; strip < num_strips; ++strip)
+        dequantize_strip(data, config, block_depth, q, rank, mag, signs, active_blocks, strip, 0);
 }
+
+// Decode complete groups ahead of the current strip. A partially consumed group
+// stays in the buffer until the strip and group boundaries coincide.
+template <class T>
+void decode_morton_stream(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
+                          uint16_t* mag, uint32_t* signs, uint8_t* active_blocks, const uint8_t* wire, size_t bytes) {
+    constexpr uint32_t group_points = 32 * 4096;
+    const uint32_t n = config.num;
+    const uint32_t blocks_y = (config.dimy + 15) / 16;
+    const uint32_t blocks_z = (config.dimz + block_depth - 1) / block_depth;
+    uint32_t next_group = 0, origin = 0, end = 0;
+    size_t consumed = sizeof(uint32_t) * ((n + group_points - 1) / group_points);
+    for (uint32_t strip = 0; strip < blocks_y * blocks_z; ++strip) {
+        const uint32_t ny = std::min(16u, config.dimy - (strip % blocks_y) * 16);
+        const uint32_t nz = std::min(block_depth, config.dimz - (strip / blocks_y) * block_depth);
+        end += config.dimx * ny * nz;
+        const uint32_t limit = (end + group_points - 1) / group_points;
+        if (limit > next_group) {
+            consumed += decode_morton_groups(wire, bytes, n, mag, signs, next_group, limit, origin);
+            next_group = limit;
+        }
+        dequantize_strip(data, config, block_depth, q, rank, mag, signs, active_blocks, strip, origin);
+        if (end == next_group * group_points) origin = end;
+    }
+    if (consumed != bytes) throw std::runtime_error("invalid Clip1 group extent");
+}
+
+template void decode_morton_stream(float*, const WaltzConfig&, uint32_t, float, const uint16_t*,
+                                   uint16_t*, uint32_t*, uint8_t*, const uint8_t*, size_t);
+template void decode_morton_stream(double*, const WaltzConfig&, uint32_t, double, const uint16_t*,
+                                   uint16_t*, uint32_t*, uint8_t*, const uint8_t*, size_t);
+
 
 #else
 
@@ -570,7 +634,7 @@ void traverse_morton_blocks(const uint16_t* rank, const WaltzConfig& config, uin
 template <class T>
 uint32_t quantize_morton(T* data, T*, const WaltzConfig& config, uint32_t block_depth, T q, T inv_q,
                          const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* quant_index,
-                         uint32_t* quant_value, uint32_t*, uint8_t* active_blocks) {
+                         uint32_t* quant_value, uint32_t*, uint8_t* active_blocks, uint8_t*, size_t*) {
     const uint32_t n = uint32_t(config.num);
     uint32_t num_quant_outliers = 0;
     std::memset(signs, 0, ((size_t(n) + 31) / 32) * sizeof(uint32_t));
@@ -603,12 +667,12 @@ void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth,
 #endif
 
 template uint32_t quantize_morton(float*, float*, const WaltzConfig&, uint32_t, float, float,
-                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*);
+                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*, uint8_t*, size_t*);
 template void dequantize_morton(float*, const WaltzConfig&, uint32_t, float, const uint16_t*,
                                 const uint16_t*, const uint32_t*, uint8_t*);
 
 template uint32_t quantize_morton(double*, double*, const WaltzConfig&, uint32_t, double, double,
-                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*);
+                                  const uint16_t*, uint16_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint8_t*, uint8_t*, size_t*);
 template void dequantize_morton(double*, const WaltzConfig&, uint32_t, double, const uint16_t*,
                                 const uint16_t*, const uint32_t*, uint8_t*);
 

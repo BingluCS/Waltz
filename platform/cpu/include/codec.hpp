@@ -79,10 +79,17 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& con
 template <class T>
 uint32_t quantize_morton(T* data, T* scratch, const WaltzConfig& config, uint32_t block_depth, T q, T inv_q,
                          const uint16_t* rank, uint16_t* mag, uint32_t* signs, uint32_t* quant_index,
-                         uint32_t* quant_value, uint32_t* strip_counts, uint8_t* active_blocks);
+                         uint32_t* quant_value, uint32_t* strip_counts, uint8_t* active_blocks,
+                         uint8_t* wire = nullptr, size_t* wire_bytes = nullptr);
 template <class T>
 void dequantize_morton(T* data, const WaltzConfig& config, uint32_t block_depth, T q, const uint16_t* rank,
                        const uint16_t* mag, const uint32_t* signs, uint8_t* active_blocks);
+
+uint32_t encode_morton_group(const uint16_t*, const uint32_t*, uint32_t, uint8_t*);
+size_t decode_morton_groups(const uint8_t*, size_t, uint32_t, uint16_t*, uint32_t*, uint32_t, uint32_t, uint32_t);
+template <class T>
+void decode_morton_stream(T*, const WaltzConfig&, uint32_t, T, const uint16_t*, uint16_t*, uint32_t*,
+                          uint8_t*, const uint8_t*, size_t);
 
 template <class T>
 T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const WaltzConfig& config, int lxy,

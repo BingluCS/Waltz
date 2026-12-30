@@ -322,8 +322,14 @@ size_t compress(const WaltzConfig& config, const T* input, uint8_t* archive, siz
         dwt3d(input, data, scratch, pwe_error, config, hdr.levels_xy, hdr.levels_z, dyadic,
               transform_scratch, thread_stride);
 
+    uint8_t* wire = nullptr;
+    size_t wire_bytes = 0;
+#ifdef __AVX2__
+    if (omp_get_max_threads() == 1 && capacity - BlobSize >= wzp_max_bytes(n))
+        wire = archive + BlobSize;
+#endif
     hdr.num_quant_outliers = quantize_morton(data, scratch, config, hdr.reorder_bz, q, inv_q,
-                                             rank, mag, signs, quant_index, quant_value, pwe_index, active_blocks);
+                                             rank, mag, signs, quant_index, quant_value, pwe_index, active_blocks, wire, &wire_bytes);
     const T* reconstructed = config.ndims == 2
         ? idwt2d(data, scratch, pwe_error, active_blocks, config, hdr.levels_xy, transform_scratch, thread_stride)
         : idwt3d(data, scratch, pwe_error, active_blocks, hdr.reorder_bz, config, hdr.levels_xy, hdr.levels_z,
@@ -331,8 +337,10 @@ size_t compress(const WaltzConfig& config, const T* input, uint8_t* archive, siz
 
     hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, pwe_index, pwe_error, outlier_flags);
     order_quant_outliers(quant_index, quant_value, n, hdr.num_quant_outliers, outlier_flags, scratch);
-    hdr.wzp_bytes = uint32_t(wzp_encode(mag, signs, n, archive + BlobSize, capacity - BlobSize,
-                                        reinterpret_cast<uint8_t*>(data)));
+    if (!wire)
+        wire_bytes = wzp_encode(mag, signs, n, archive + BlobSize, capacity - BlobSize,
+                                reinterpret_cast<uint8_t*>(data));
+    hdr.wzp_bytes = uint32_t(wire_bytes);
 
     size_t archive_bytes;
     compress_gather(archive, capacity, hdr, pwe_index, pwe_error, quant_index, quant_value, archive_bytes);
@@ -408,8 +416,15 @@ size_t decompress(const WaltzConfig& config, const uint8_t* archive, size_t byte
     allocate(config, hdr, transform_scratch, thread_stride, data, scratch, pwe_error, mag, signs,
              quant_index, quant_value, pwe_index, outlier_flags, rank, active_blocks);
 
-    wzp_decode(wzp_data, hdr.wzp_bytes, n, mag, signs);
-    dequantize_morton(data, config, block_depth, q, rank, mag, signs, active_blocks);
+#ifdef __AVX2__
+    if (omp_get_max_threads() == 1) {
+        decode_morton_stream(data, config, block_depth, q, rank, mag, signs, active_blocks, wzp_data, hdr.wzp_bytes);
+    } else
+#endif
+    {
+        wzp_decode(wzp_data, hdr.wzp_bytes, n, mag, signs);
+        dequantize_morton(data, config, block_depth, q, rank, mag, signs, active_blocks);
+    }
 
     validate_indices(quant_index_data, hdr.num_quant_outliers, n, outlier_flags);
     for (uint32_t i = 0; i < hdr.num_quant_outliers; ++i) {

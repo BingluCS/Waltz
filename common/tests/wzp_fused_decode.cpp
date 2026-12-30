@@ -76,7 +76,9 @@ static unsigned run(bool small) {
                 for (unsigned shift = 0; shift < (bz == 2U ? 2U : 1U); ++shift) {
                     T* const destination = output.p + shift;
                     check(WALTZ_GPU(Memset)(destination, 0xff, n * sizeof(T)));
-                    wzp_decode<T>(archive.p, n, destination, table.p, q, dims, bz, nullptr, nullptr);
+                    uint32_t used;
+                    check(WALTZ_GPU(Memcpy)(&used, bytes.p, sizeof(used), WALTZ_GPU(MemcpyDeviceToHost)));
+                    wzp_decode<T>(archive.p, n, used, destination, table.p, q, dims, bz, nullptr, nullptr);
                     output.read(actual, shift);
                     for (uint32_t i = 0; i < n; ++i) {
                         if (actual[i] != expected[i]) {

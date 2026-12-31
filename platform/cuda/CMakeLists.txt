@@ -43,7 +43,7 @@ target_compile_options(
     PRIVATE $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>
             $<$<COMPILE_LANGUAGE:CUDA>:-O3>
             $<$<COMPILE_LANGUAGE:CXX>:-O3>)
-target_include_directories(waltz_shared PRIVATE "${WALTZ_ROOT}/common/gpu")
+target_include_directories(waltz_shared PRIVATE include)
 target_link_libraries(
     waltz_shared
     PUBLIC CUDA::cudart
@@ -53,8 +53,7 @@ waltz_add_cli(cuda "${WALTZ_BUILD_TESTS}")
 
 if(WALTZ_BUILD_TOOLS)
     add_executable(wzp_gpu_bench tools/wzp_gpu_bench.cu)
-    target_include_directories(wzp_gpu_bench PRIVATE "${WALTZ_ROOT}/common"
-        "${WALTZ_ROOT}/common/gpu" "${WALTZ_ROOT}/common/tests")
+    target_include_directories(wzp_gpu_bench PRIVATE include "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/tests")
     target_link_libraries(wzp_gpu_bench PRIVATE Waltz::cuda)
 endif()
 
@@ -64,8 +63,7 @@ if(WALTZ_BUILD_TESTS)
     function(waltz_cuda_regression name target source)
         set_source_files_properties("${source}" PROPERTIES LANGUAGE CUDA)
         add_executable(${target} "${source}")
-        target_include_directories(${target} PRIVATE "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/gpu"
-            "${WALTZ_ROOT}/common/tests" "${WALTZ_ROOT}/platform/cpu/include")
+        target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common" "${WALTZ_ROOT}/common/tests")
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--extended-lambda;--expt-relaxed-constexpr;--fmad=false>)
         target_link_libraries(${target} PRIVATE Waltz::cuda)
@@ -79,6 +77,7 @@ if(WALTZ_BUILD_TESTS)
     set_tests_properties(wzp_roundtrip wzp_fused_decode PROPERTIES TIMEOUT 180)
     if(WALTZ_BUILD_CPU AND NOT PROJECT_IS_TOP_LEVEL)
         waltz_cuda_regression(cuda_wzp_interop cuda_wzp_interop "${tests}/wzp_interop.cpp")
+        target_include_directories(cuda_wzp_interop PRIVATE "${WALTZ_ROOT}/platform/cpu/include")
         target_link_libraries(cuda_wzp_interop PRIVATE waltz_cpu)
     endif()
     waltz_cuda_regression(small_pwe_unit small_pwe_unit_test "${tests}/small_pwe.cpp")

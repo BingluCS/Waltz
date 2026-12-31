@@ -1,4 +1,4 @@
-#include "runtime.cuh"
+#include "codec.cuh"
 #include "waltz.h"
 #include "format/Blob.hpp"
 #include "format/Layout.hpp"
@@ -395,7 +395,7 @@ int main(int argc, char** argv) {
     if (identity_only) return failures ? 1 : 0; // Does not call the GPU API.
     if ((plane && custom && nz != 1) || !nx || !ny || !nz || !(bound > 0) || !std::isfinite(bound)) return 2;
     if (!gpu_ok(WALTZ_GPU(SetDevice)(device), "select GPU")) return 2;
-#if WALTZ_HIP
+#if defined(__HIPCC__)
     hipDeviceProp_t prop{};
 #else
     cudaDeviceProp prop{};

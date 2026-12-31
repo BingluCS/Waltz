@@ -40,7 +40,6 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [include](include/) | Shared C and C++ API, sample types, configuration, quality analysis, timing and file I/O |
 | [common/api.hpp](common/api.hpp) | Per-thread diagnostics and error-bound conversion shared by all three backends |
 | [common/format](common/format/) | Shared transform layout, Morton ranks, archive validation, bitplanes and repair records |
-| [common/gpu](common/gpu/) | Shared CUDA/HIP pipeline, lifting kernels, quantization, bitplanes, error correction and archive layout |
 | [common/tests](common/tests/) | Public API, analysis, GPU regression and interchange tests |
 | [docs](docs/) | Bitplane stream specification |
 | [platform/cuda](platform/cuda/) | CUDA scheduling, transforms, lossless kernels, tests and diagnostic tool |
@@ -49,13 +48,15 @@ See the [CPU interoperability tests](platform/cpu/README.md#gpu-interchange).
 | [examples/waltz.cpp](examples/waltz.cpp) | Command-line driver shared by CPU, CUDA and HIP |
 | [cmake](cmake/) | CLI targets, public header installation and CUDA package configuration |
 
-Both GPU implementations use the same source layout.
+Each backend has one private header in its `include/` directory. The GPU
+backends implement the same pipeline in three source files each.
 
-| Stage | CUDA | HIP | Shared implementation |
-| --- | --- | --- | --- |
-| Compression and decompression | [codec.cu](platform/cuda/src/codec.cu) | [codec.hip](platform/hip/src/codec.hip) | [codec.cuh](common/gpu/codec.cuh) runs the pipeline and [assembles the archive](common/gpu/archive.cuh). The platform files schedule WZP encoding and verification on separate streams. |
-| CDF 9/7 | [transform.cu](platform/cuda/src/transform.cu) | [transform.hip](platform/hip/src/transform.hip) | Both backends use the [same lifting steps and halo kernels](common/gpu/transform.cuh). The DWT [quantizes](common/gpu/quantize.cuh) each finished subband. The verification IDWT [checks the error](common/gpu/pwe.cuh) as it produces each sample. |
-| Lossless coding | [lossless.cu](platform/cuda/src/lossless.cu) | [lossless.hip](platform/hip/src/lossless.hip) | [WZP](common/gpu/lossless.cuh) decodes bitplanes, restores signs, reverses Morton ordering and dequantizes in one kernel. |
+| Responsibility | CUDA | HIP |
+| --- | --- | --- |
+| Internal declarations and GPU runtime types | [codec.cuh](platform/cuda/include/codec.cuh) | [codec.cuh](platform/hip/include/codec.cuh) |
+| Stream scheduling, pointwise repair records and archive assembly | [codec.cu](platform/cuda/src/codec.cu) | [codec.hip](platform/hip/src/codec.hip) |
+| CDF 9/7 transforms, fused quantization and error detection | [transform.cu](platform/cuda/src/transform.cu) | [transform.hip](platform/hip/src/transform.hip) |
+| WZP, Morton tables and fused dequantization | [lossless.cu](platform/cuda/src/lossless.cu) | [lossless.hip](platform/hip/src/lossless.hip) |
 
 Every backend installs the same public headers from `include/`. Link the
 libraries for the backends you use. Applications need no include path into

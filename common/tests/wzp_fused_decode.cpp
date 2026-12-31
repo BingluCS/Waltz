@@ -1,5 +1,5 @@
 // Check fused inverse reorder/dequant against an independent CPU octree traversal.
-#include "lossless.cuh"
+#include "format/Layout.hpp"
 #include "gpu_test.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -48,8 +48,7 @@ static unsigned run(bool small) {
             Device<uint32_t> signs(sign_words), table(8U * 256U * bz);
             Device<T> output(n + 1U);
             Device<uint8_t> archive(wzp_maxsize(n)), work(wzp_work_bytes(n));
-            build_morton_table<true><<<dim3(bz, 8), 256>>>(
-                table.p, bz, dims);
+            build_morton_table<true>(table.p, bz, 8, dims, nullptr);
             check(WALTZ_GPU(GetLastError)());
             std::vector<uint16_t> values(n);
             std::vector<uint32_t> bits(sign_words);

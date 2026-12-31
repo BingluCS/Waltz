@@ -3,12 +3,14 @@
 Start in [codec.cu](src/codec.cu) for stream scheduling. CUDA runs
 [WZP encoding](src/lossless.cu) on the caller stream and the verification
 IDWT on a second stream. [transform.cu](src/transform.cu) selects
-CUDA's sliding, sparse and plane kernels for each CDF 9/7 level. CUDA and HIP
-share the [lifting steps and halo kernels](../../common/gpu/transform.cuh)
-and [bitplane and Morton operations](../../common/gpu/lossless.cuh).
+CUDA's sliding, sparse and plane kernels for each CDF 9/7 level.
+The forward kernels quantize coefficients as they finish each subband.
+The verification kernels detect pointwise errors during reconstruction.
+[codec.cuh](include/codec.cuh) contains the private declarations and GPU runtime types.
+
 The [independent lifting test](tests/all_halo_transform.cu) checks the transform.
 CUDA uses the shared [C and C++ API](../../include/waltz.h),
-[device code](../../common/gpu/), [GPU regression and interchange tests](../../common/tests/)
+[archive format](../../common/format/), [GPU regression and interchange tests](../../common/tests/)
 and [CLI](../../examples/waltz.cpp).
 
 ## Standalone build

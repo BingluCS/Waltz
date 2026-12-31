@@ -10,11 +10,13 @@ writes the group payload directly into the final archive. The standard
 Start in [codec.hip](src/codec.hip) for stream scheduling. HIP runs
 the verification IDWT on the caller stream and [WZP encoding](src/lossless.hip)
 on a second stream. [transform.hip](src/transform.hip) selects the wave64
-and streaming Z kernels. HIP and CUDA share the
-[lifting steps and halo kernels](../../common/gpu/transform.cuh) and
-[bitplane and Morton operations](../../common/gpu/lossless.cuh).
+and streaming Z kernels.
+The forward kernels quantize coefficients as they finish each subband.
+The verification kernels detect pointwise errors during reconstruction.
+[codec.cuh](include/codec.cuh) contains the private declarations and GPU runtime types.
+
 The [GPU regression tests](../../common/tests/),
-[shared GPU kernels](../../common/gpu/),
+[archive format](../../common/format/),
 [CLI](../../examples/waltz.cpp) and [CPU codec](../cpu/) are built from this same
 checkout. The [top-level build](../../README.md#hip-and-cpu) also enables
 CPU interoperability tests when both backends and tests are enabled.

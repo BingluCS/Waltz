@@ -1,12 +1,33 @@
-#include "pwe.cuh"
-#include "format/Archive.hpp"
 #include "gpu_test.hpp"
+#include "format/Archive.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <vector>
-namespace pw=WALTZ::packed_pwe;
+namespace waltz_test {
+void pwe_directory(const unsigned* sizes, unsigned* offsets, unsigned groups);
+template <class T>
+void pack_pwe(const unsigned* indices, const T* residual, unsigned count, uint8_t* slots,
+              unsigned* sizes, unsigned* offsets);
+template <class T>
+void apply_pwe(T* output, const uint8_t* archive, unsigned count, unsigned bytes, unsigned volume);
+} // namespace waltz_test
+
+namespace pw = WALTZ::packed_pwe;
+
+template <class T>
+__global__ void assemble(const uint8_t* slots, const unsigned* offsets, uint8_t* output) {
+    const unsigned group = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned begin = offsets[group];
+    const unsigned bytes = offsets[group + 1] - begin;
+    if (!tid) reinterpret_cast<uint32_t*>(output)[group] = begin;
+    const auto* src = reinterpret_cast<const uint32_t*>(slots + size_t(group) * pw::slot_bytes<T>);
+    auto* dst = reinterpret_cast<uint32_t*>(output + begin);
+    for (unsigned j = tid; j < bytes / 4; j += blockDim.x)
+        dst[j] = src[j];
+}
 
 using waltz_test::Device;
 using WALTZ::gpu::check;
@@ -42,16 +63,15 @@ template<class T> void test(unsigned n,unsigned pattern) {
     Device<T> values(n),out(volume);Device<uint8_t> slots(ng*pw::slot_bytes<T>),archive(length);
     keys.load(ix);
     values.load(residual);
-    pw::encode_groups<T><<<ng,128>>>(keys.p,values.p,n,slots.p,sizes.p);
-    pw::directory<<<1,256>>>(sizes.p,offsets.p,ng);
+    waltz_test::pack_pwe(keys.p, values.p, n, slots.p, sizes.p, offsets.p);
     unsigned bytes;check(WALTZ_GPU(Memcpy)(&bytes,offsets.p+ng,4,WALTZ_GPU(MemcpyDeviceToHost)));
     if(bytes!=length)throw std::runtime_error("CPU/GPU PWE size mismatch");
-    pw::assemble<T><<<ng,128>>>(slots.p,offsets.p,archive.p);
+    assemble<T><<<ng,128>>>(slots.p,offsets.p,archive.p);
     archive.read(wire);
     if(wire!=expected)throw std::runtime_error("CPU/GPU PWE wire mismatch");
     std::fill(restored.begin(),restored.end(),T(10));
     out.load(restored);
-    pw::apply<T><<<ng,128>>>(out.p,archive.p,n,bytes,volume);
+    waltz_test::apply_pwe(out.p, archive.p, n, bytes, volume);
     out.read(restored);
     if(std::memcmp(ref.data(),restored.data(),volume*sizeof(T)))throw std::runtime_error("nonidentical PWE reconstruction");
 }
@@ -62,7 +82,7 @@ int main()try {
         const unsigned groups = 512;
         Device<unsigned> sizes(groups), offsets(groups + 1);
         sizes.load(std::vector<unsigned>(groups, 1u << 23));
-        pw::directory<<<1,256>>>(sizes.p, offsets.p, groups);
+        waltz_test::pwe_directory(sizes.p, offsets.p, groups);
         std::vector<unsigned> end(1);
         offsets.read(end, groups);
         if (end[0] != 0) throw std::runtime_error("PWE directory size wrapped");

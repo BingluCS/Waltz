@@ -1,5 +1,5 @@
 #pragma once
-#include "runtime.cuh"
+#include "codec.cuh"
 #include <vector>
 
 namespace waltz_test {

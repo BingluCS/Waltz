@@ -3,13 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
-#include "transform.cuh"
+#include "codec.cuh"
+#include "format/Layout.hpp"
 #include <type_traits>
 static void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
-template<class T>struct Emit {
- T* p;
- __device__ void operator()(T v,size_t i,int,int,int)const{p[i]=v;}
-};
+namespace waltz_test {
+template <class T>
+void forward_level(const T* input, T* output, dim3 dims, dim3 active, int axes);
+} // namespace waltz_test
+
 static int levels(int n){int l=0;while(n>8 && l<5){n=(n+1)/2;++l;}return l;}
 template<class T>void line(std::vector<T>& v){
  const int ne=(v.size()+1)/2,no=v.size()/2;if(!no)return;
@@ -44,20 +46,14 @@ template<class T>void check(dim3 d,int ndims){
  const auto step=[&](dim3 active,int axes){
   // Untimed reference fixture preserves every untouched high band explicitly.
   ck(cudaMemcpy(b,a,bytes,cudaMemcpyDeviceToDevice));
-  const Read<T> read{a,nullptr,d,dim3(0,0,0)};
+  waltz_test::forward_level(a, b, d, active, axes);
   if(axes==3){
-   constexpr int Z=std::is_same_v<T, float>?8:4;
-   const dim3 grid((active.x + 55) / 56, (active.y + 7) / 8, (active.z + Z - 1) / Z);
-   forward_xyz<Z><<<grid, 256, 64 * 16 * Z * sizeof(T)>>>(read, active, Emit<T>{b});
    axis(cpu, d, active, 2);
    axis(cpu, d, active, 1);
    axis(cpu, d, active, 0);
   }else if(axes==2){
-   transform_xy<T><<<dim3((active.x+55)/56,(active.y+7)/8,(active.z+3)/4),128>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,1);axis(cpu,d,active,0);
   }else{
-   constexpr int Z=std::is_same_v<T, float>?16:8;
-   zline<Z,T,false><<<dim3((active.x*active.y+255)/256,(active.z+Z-1)/Z),256>>>(read,active,Emit<T>{b});
    axis(cpu,d,active,2);
   }
   ck(cudaGetLastError());ck(cudaDeviceSynchronize());std::swap(a,b);
@@ -74,8 +70,22 @@ template<class T>void check(dim3 d,int ndims){
  const double tol=std::is_same_v<T, float>?2e-5:2e-13;
  if(max_coeff>tol*(1+scale))throw std::runtime_error("independent lifting coefficient mismatch");
  ck(cudaMemset(b,0xff,bytes));ck(cudaMemset(work,0xff,bytes));
- if(ndims==2) idwt2d<CoefficientLayout::Contiguous>(a,work,b,d,lxy,Store<T>{b},0);
- else idwt3d<CoefficientLayout::Contiguous>(a,work,b,d,lxy,lz,dyadic,Store<T>{b},0);
+ if (ndims == 2) {
+   idwt2d<CoefficientLayout::Decode>(a, work, b, d, lxy, Store<T>{b}, nullptr, 1, nullptr);
+ } else {
+   // Match the decoder's separate coarse workspace for multilevel Dyadic data.
+   if (dyadic && lxy > 1) {
+     const dim3 low = shrink(d, 3);
+     const size_t pitch = size_t(d.x) * sizeof(T);
+     cudaMemcpy3DParms copy{};
+     copy.srcPtr = make_cudaPitchedPtr(a, pitch, pitch, d.y);
+     copy.dstPtr = make_cudaPitchedPtr(work, pitch, pitch, d.y);
+     copy.extent = make_cudaExtent(size_t(low.x) * sizeof(T), low.y, low.z);
+     copy.kind = cudaMemcpyDeviceToDevice;
+     ck(cudaMemcpy3D(&copy));
+   }
+   idwt3d<CoefficientLayout::Decode>(a, work, b, d, lxy, lz, dyadic, Store<T>{b}, nullptr, 1, nullptr);
+ }
  ck(cudaDeviceSynchronize());
  ck(cudaMemcpy(back.data(),b,bytes,cudaMemcpyDeviceToHost));double worst=0;
  for(size_t i=0;i<count;++i){if(!std::isfinite(back[i]))throw std::runtime_error("nonfinite inverse");worst=std::max(worst,std::abs(double(back[i])-double(input[i])));}

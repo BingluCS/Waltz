@@ -15,7 +15,7 @@ function(waltz_add_cli backend tests)
   target_link_libraries(${target} PRIVATE Waltz::${backend})
   if(NOT backend STREQUAL "cpu")
     set_source_files_properties("${source}" PROPERTIES LANGUAGE ${language})
-    target_include_directories(${target} PRIVATE "${WALTZ_ROOT}/common/gpu")
+    target_include_directories(${target} PRIVATE include "${WALTZ_ROOT}/common")
   endif()
   set_target_properties(${target} PROPERTIES OUTPUT_NAME "waltz_${backend}"
                         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

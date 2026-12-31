@@ -16,7 +16,7 @@
 #include <chrono>
 #define WALTZ_API(name) Waltz_cpu_##name
 #else
-#include "runtime.cuh"
+#include "codec.cuh"
 #include <optional>
 
 #define WALTZ_API(name) WALTZ_GPU_API(name)

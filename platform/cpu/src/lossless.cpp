@@ -521,7 +521,8 @@ template <bool FastBMI2> static inline U encode_group(const H *m, const U *s, U 
                 const auto zero = _mm_setzero_si128();
                 const U single = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_cvtsi32_si128(multiple), zero)) & 15;
                 const U live = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_cvtsi32_si128(lengths), zero));
-                flags.put(__builtin_popcount(live), sparse[0][16 * live + single]);
+                const U packed_flags = FastBMI2 ? _pext_u32(single, live) : sparse[0][16 * live + single];
+                flags.put(__builtin_popcount(live), packed_flags);
                 U indices = 0;
                 #pragma GCC unroll 4
                 for (U part = 0; part < 4; ++part) {
@@ -849,7 +850,9 @@ static size_t unpack_clips(const B *wire, size_t length, U n, H *dm, U *ds,
                     if (lengths) {
                         const auto zero = _mm_setzero_si128();
                         const U live = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_cvtsi32_si128(lengths), zero));
-                        const U single = sparse[1][16 * live + popbits(src, flags, __builtin_popcount(live))];
+                        const U packed_flags = popbits(src, flags, __builtin_popcount(live));
+                        const U single = FastBMI2 ? _pdep_u32(packed_flags, live)
+                                                  : sparse[1][16 * live + packed_flags];
                         const U indices = popbits(src, coordinates, 3 * __builtin_popcount(single));
                         #pragma GCC unroll 4
                         for (U part = 0; part < 4; ++part) {

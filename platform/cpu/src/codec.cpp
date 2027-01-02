@@ -61,11 +61,8 @@ bool all_equal(const T* input, size_t n, T value) {
 }
 
 template <class T>
-double value_range(const T* input, size_t n) {
-    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
-        throw std::invalid_argument("Expected a nonempty CPU array");
-    T lo = input[0];
-    T hi = input[0];
+bool scan_extrema(const T* input, size_t n, T& lo, T& hi) {
+    lo = hi = input[0];
     size_t i = 0;
 #ifdef __AVX2__
     constexpr size_t simd_width = sizeof(scanvec<T>) / sizeof(T);
@@ -90,7 +87,7 @@ double value_range(const T* input, size_t n) {
                 maxima[part] = maxima[part] > values ? maxima[part] : values;
             }
         }
-        if (!_mm256_testz_si256(has_nan, has_nan)) throw std::invalid_argument("Non-finite input");
+        if (!_mm256_testz_si256(has_nan, has_nan)) return false;
         for (size_t part = 0; part < spans; ++part) {
             for (size_t lane = 0; lane < simd_width; ++lane) {
                 lo = std::min(lo, minima[part][lane]);
@@ -102,12 +99,39 @@ double value_range(const T* input, size_t n) {
 #endif
     for (; i < n; ++i) {
         const T sample = input[i];
-        if (!std::isfinite(sample)) throw std::invalid_argument("Non-finite input");
+        if (!std::isfinite(sample)) return false;
         lo = std::min(lo, sample);
         hi = std::max(hi, sample);
     }
     if (!std::isfinite(lo) || !std::isfinite(hi))
-        throw std::invalid_argument("Non-finite input");
+        return false;
+    return true;
+}
+
+template <class T>
+double value_range(const T* input, size_t n) {
+    if (!input || uintptr_t(input) % alignof(T) || !n || n > SIZE_MAX / sizeof(T))
+        throw std::invalid_argument("Expected a nonempty CPU array");
+    T lo = input[0], hi = input[0];
+    const int threads = std::min<size_t>(omp_get_max_threads(), 1 + (n - 1) / 65536);
+    int invalid = 0;
+    if (threads == 1) {
+        invalid = !scan_extrema(input, n, lo, hi);
+    } else {
+        const size_t span = (n - 1) / threads + 1;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(min : lo) reduction(max : hi) reduction(| : invalid)
+        for (int part = 0; part < threads; ++part) {
+            const size_t offset = size_t(part) * span;
+            T lower, upper;
+            if (!scan_extrema(input + offset, std::min(span, n - offset), lower, upper)) {
+                invalid = 1;
+            } else {
+                lo = std::min(lo, lower);
+                hi = std::max(hi, upper);
+            }
+        }
+    }
+    if (invalid) throw std::invalid_argument("Non-finite input");
     const double range = double(hi) - double(lo);
     if (!std::isfinite(range))
         throw std::range_error("Field range exceeds double");
@@ -133,7 +157,7 @@ template <class T>
 void allocate(const WaltzConfig& config, const WaltzHeader& hdr, T*& transform_scratch, size_t& thread_stride,
               T*& data, T*& scratch, T*& pwe_error, uint16_t*& mag,
               uint32_t*& signs, uint32_t*& quant_index, uint32_t*& quant_value, uint32_t*& pwe_index,
-              uint8_t*& outlier_flags, uint16_t*& rank, uint8_t*& active_blocks) {
+              uint8_t*& outlier_flags, uint16_t*& rank, uint8_t*& active_blocks, bool decoding = false) {
     const uint32_t block_depth = hdr.reorder_bz;
     const uint64_t n = config.num;
     const uint64_t data_span = align_bytes(n * sizeof(T), 64);
@@ -150,8 +174,14 @@ void allocate(const WaltzConfig& config, const WaltzHeader& hdr, T*& transform_s
 
     const uint64_t transform_bytes = transform_work_bytes<T>(config, hdr.dyadic(), thread_stride);
     const uint64_t shared_span = std::max(2 * data_span, align_bytes(wzp_work_bytes(n), 64));
-    const uint64_t total = rank_bytes + shared_span + data_span + mag_span + sign_span +
-                           3 * index_span + outlier_flag_span + block_flag_span + transform_bytes;
+    // During decode, Morton storage is dead before IDWT needs its low bands.
+    const uint64_t repair_count = decoding ? hdr.num_pwe : n;
+    const uint64_t error_span = align_bytes(repair_count * sizeof(T), 64);
+    const uint64_t repair_span = align_bytes(repair_count * sizeof(uint32_t), 64);
+    const uint64_t morton_span = decoding ? std::max(data_span, mag_span + sign_span)
+                                          : mag_span + sign_span + 2 * index_span;
+    const uint64_t total = rank_bytes + shared_span + error_span + morton_span + repair_span +
+                           (decoding ? 0 : outlier_flag_span) + block_flag_span + transform_bytes;
     if (total > SIZE_MAX) fail("workspace exceeds address space");
     if (total > storage.capacity) rank_block_depth = 0;
 
@@ -169,18 +199,17 @@ void allocate(const WaltzConfig& config, const WaltzHeader& hdr, T*& transform_s
     scratch = reinterpret_cast<T*>(ptr + data_span);
     ptr += shared_span;
     pwe_error = reinterpret_cast<T*>(ptr);
-    ptr += data_span;
+    ptr += error_span;
     mag = reinterpret_cast<uint16_t*>(ptr);
-    ptr += mag_span;
-    signs = reinterpret_cast<uint32_t*>(ptr);
-    ptr += sign_span;
-    quant_index = reinterpret_cast<uint32_t*>(ptr);
-    ptr += index_span;
-    quant_value = reinterpret_cast<uint32_t*>(ptr);
-    ptr += index_span;
+    signs = reinterpret_cast<uint32_t*>(ptr + mag_span);
+    quant_index = reinterpret_cast<uint32_t*>(decoding ? ptr : ptr + mag_span + sign_span);
+    quant_value = decoding ? nullptr : reinterpret_cast<uint32_t*>(ptr + mag_span + sign_span + index_span);
+    ptr += morton_span;
     pwe_index = reinterpret_cast<uint32_t*>(ptr);
-    outlier_flags = ptr + index_span;
-    active_blocks = outlier_flags + outlier_flag_span;
+    ptr += repair_span;
+    // Index checks finish before the first use of synthesis scratch.
+    outlier_flags = decoding ? reinterpret_cast<uint8_t*>(scratch) : ptr;
+    active_blocks = decoding ? ptr : ptr + outlier_flag_span;
     transform_scratch = reinterpret_cast<T*>(active_blocks + block_flag_span);
 }
 
@@ -330,12 +359,36 @@ size_t compress(const WaltzConfig& config, const T* input, uint8_t* archive, siz
 #endif
     hdr.num_quant_outliers = quantize_morton(data, scratch, config, hdr.reorder_bz, q, inv_q,
                                              rank, mag, signs, quant_index, quant_value, pwe_index, active_blocks, wire, &wire_bytes);
+    const T* reference = hdr.levels_xy ? input : nullptr;
+    auto* counts = reinterpret_cast<uint32_t*>(outlier_flags);
     const T* reconstructed = config.ndims == 2
-        ? idwt2d(data, scratch, pwe_error, active_blocks, config, hdr.levels_xy, transform_scratch, thread_stride)
-        : idwt3d(data, scratch, pwe_error, active_blocks, hdr.reorder_bz, config, hdr.levels_xy, hdr.levels_z,
-                 dyadic, transform_scratch, thread_stride);
+        ? idwt2d<T>(data, scratch, pwe_error, active_blocks, config, hdr.levels_xy, transform_scratch, thread_stride,
+                    nullptr, reference, bound, pwe_index, counts)
+        : idwt3d<T>(data, scratch, pwe_error, active_blocks, hdr.reorder_bz, config, hdr.levels_xy, hdr.levels_z,
+                    dyadic, transform_scratch, thread_stride, nullptr, reference, bound, pwe_index, counts);
 
-    hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, pwe_index, pwe_error, outlier_flags);
+    if (reference) {
+        // Final synthesis emitted one sorted run per strip. Flatten in index order.
+        const uint32_t width = counts[0];
+        const uint32_t runs = (stridez - 1) / width + 1;
+        uint32_t written = 0;
+        for (uint32_t z = 0; z < config.dimz; ++z) {
+            for (uint32_t run = 0; run < runs; ++run) {
+                const uint32_t count = counts[1 + size_t(z) * runs + run];
+                if (count == UINT32_MAX) fail("nonfinite or unrecoverable repair");
+                if (count) {
+                    const uint32_t offset = z * stridez + run * width;
+                    for (uint32_t i = 0; i < count; ++i)
+                        pwe_index[written + i] = offset + pwe_index[offset + i];
+                    std::memcpy(pwe_error + written, reconstructed + offset, size_t(count) * sizeof(T));
+                    written += count;
+                }
+            }
+        }
+        hdr.num_pwe = written;
+    } else {
+        hdr.num_pwe = collect_pwe(input, reconstructed, n, bound, pwe_index, pwe_error, outlier_flags);
+    }
     order_quant_outliers(quant_index, quant_value, n, hdr.num_quant_outliers, outlier_flags, scratch);
     if (!wire)
         wire_bytes = wzp_encode(mag, signs, n, archive + BlobSize, capacity - BlobSize,
@@ -414,7 +467,7 @@ size_t decompress(const WaltzConfig& config, const uint8_t* archive, size_t byte
     uint32_t *signs, *quant_index, *quant_value, *pwe_index;
     uint8_t *outlier_flags, *active_blocks;
     allocate(config, hdr, transform_scratch, thread_stride, data, scratch, pwe_error, mag, signs,
-             quant_index, quant_value, pwe_index, outlier_flags, rank, active_blocks);
+             quant_index, quant_value, pwe_index, outlier_flags, rank, active_blocks, true);
 
 #ifdef __AVX2__
     if (omp_get_max_threads() == 1) {
@@ -450,7 +503,7 @@ size_t decompress(const WaltzConfig& config, const uint8_t* archive, size_t byte
         direct = std::fabs(pwe_error[i]) <= largest / 2;
     T* direct_output = direct ? output : nullptr;
 
-    // Reuse the quantization index buffer for the low bands during synthesis.
+    // Reuse the decoded magnitude and sign storage for low bands.
     T* bands = reinterpret_cast<T*>(quant_index);
     T* reconstructed = config.ndims == 2
         ? idwt2d(data, scratch, bands, active_blocks, config, lxy, transform_scratch, thread_stride, direct_output)
@@ -789,6 +842,19 @@ static bool scalar_pwe(const T* input, const T* reconstructed, uint32_t begin, u
     }
     return true;
 }
+
+template <class T>
+uint32_t collect_segment(const T* input, const T* values, uint32_t n, double bound,
+                         uint32_t* indices, T* errors) noexcept {
+    uint32_t count = 0;
+    if (!collect_repairs(input, values, n, bound, indices, errors, &count) &&
+        !scalar_pwe(input, values, 0, n, bound, indices, errors, count))
+        return UINT32_MAX;
+    return count;
+}
+
+template uint32_t collect_segment(const float*, const float*, uint32_t, double, uint32_t*, float*) noexcept;
+template uint32_t collect_segment(const double*, const double*, uint32_t, double, uint32_t*, double*) noexcept;
 
 template <class T>
 uint32_t collect_pwe(const T* input, const T* reconstructed, uint32_t n, double bound,

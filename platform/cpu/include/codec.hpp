@@ -93,11 +93,17 @@ void decode_morton_stream(T*, const WaltzConfig&, uint32_t, T, const uint16_t*, 
 
 template <class T>
 T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const WaltzConfig& config, int lxy,
-          T* transform_scratch, size_t thread_stride, T* output = nullptr);
+          T* transform_scratch, size_t thread_stride, T* output = nullptr,
+          const T* reference = nullptr, double bound = 0, uint32_t* indices = nullptr, uint32_t* counts = nullptr);
 template <class T>
 T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, int block_depth,
           const WaltzConfig& config, int lxy, int lz, bool dyadic,
-          T* transform_scratch, size_t thread_stride, T* output = nullptr);
+          T* transform_scratch, size_t thread_stride, T* output = nullptr,
+          const T* reference = nullptr, double bound = 0, uint32_t* indices = nullptr, uint32_t* counts = nullptr);
+
+template <class T>
+uint32_t collect_segment(const T* input, const T* values, uint32_t n, double bound,
+                         uint32_t* indices, T* errors) noexcept;
 
 template <class T>
 uint32_t collect_pwe(const T* input, const T* reconstructed, uint32_t n, double bound,

@@ -730,7 +730,8 @@ __attribute__((noinline)) void itransform_y_band(const T* low_y, const T* high_y
 template <class T, bool Sparse>
 void idwt_xy(const T* data, const uint8_t* active_blocks, int block_depth, T* output, const T* low, T* thread_scratch,
              size_t stridey, size_t stridez, int nx, int ny, int nz,
-             int start_y, int start_z, bool reuse_y, const int* edges, bool* reuse_high_x) {
+             int start_y, int start_z, bool reuse_y, const int* edges, bool* reuse_high_x,
+             T* local, const T* reference, double bound, uint32_t* indices, uint32_t* counts) {
     (void)nz;
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     const int padded_x = (nx + 2 * simd_width - 1) / (2 * simd_width) * (2 * simd_width);
@@ -782,19 +783,26 @@ void idwt_xy(const T* data, const uint8_t* active_blocks, int block_depth, T* ou
 
     for (int y = 0; y < tiley && start_y + y < ny; ++y) {
         const T* low_x = x_buffer + y * padded_x;
-        T* dst_line = output + z_offset + (start_y + y) * stridey;
+        T* dst_line = reference ? local + y * stridey : output + z_offset + (start_y + y) * stridey;
         if (only_low_x) {
             itransform_x<T, true>(low_x, dst_line, nx, nullptr, edges);
         } else {
             itransform_x<T, false>(low_x, dst_line, nx, low_x + band_stride, edges);
         }
     }
+    if (reference) {
+        const size_t offset = z_offset + start_y * stridey;
+        const uint32_t length = min(tiley, ny - start_y) * nx;
+        counts[1 + size_t(start_z) * ((ny + tiley - 1) / tiley) + start_y / tiley] =
+            collect_segment(reference + offset, local, length, bound, indices + offset, output + offset);
+    }
 }
 
 template <class T, bool Sparse>
 void idwt_xyz(const T* data, const uint8_t* active_blocks, int block_depth, T* output, const T* low, T* thread_scratch,
               size_t stridey, size_t stridez, int nx, int ny, int nz,
-              int start_y, int start_z, bool reuse_y, const int* edges, bool* reuse_high_x) {
+              int start_y, int start_z, bool reuse_y, const int* edges, bool* reuse_high_x,
+             T* local, const T* reference, double bound, uint32_t* indices, uint32_t* counts) {
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     const int padded_x = (nx + 2 * simd_width - 1) / (2 * simd_width) * (2 * simd_width);
     size_t y_offsets[tiley + 8];
@@ -866,12 +874,18 @@ void idwt_xyz(const T* data, const uint8_t* active_blocks, int block_depth, T* o
             if (!init_y_state) {
                 for (int y = 0; y < tiley && start_y + y < ny; ++y) {
                     const T* low_x = x_buffer + y * buffery_stride;
-                    T* dst_line = output + (start_z + z) * stridez + (start_y + y) * stridey;
+                    T* dst_line = reference ? local + y * stridey : output + (start_z + z) * stridez + (start_y + y) * stridey;
                     if (only_low_x) {
                         itransform_x<T, true>(low_x, dst_line, nx, nullptr, nullptr);
                     } else {
                         itransform_x<T, false>(low_x, dst_line, nx, low_x + band_stride, nullptr);
                     }
+                }
+                if (reference) {
+                    const size_t offset = (start_z + z) * stridez + start_y * stridey;
+                    const uint32_t length = min(tiley, ny - start_y) * nx;
+                    counts[1 + size_t(start_z + z) * ((ny + tiley - 1) / tiley) + start_y / tiley] =
+                        collect_segment(reference + offset, local, length, bound, indices + offset, output + offset);
                 }
             }
         }
@@ -879,7 +893,8 @@ void idwt_xyz(const T* data, const uint8_t* active_blocks, int block_depth, T* o
 }
 
 template <class T, bool Inverse>
-void multilevel_z(const T* input, T* output, const WaltzConfig& config, int lz, T* transform_scratch) {
+void multilevel_z(const T* input, T* output, const WaltzConfig& config, int lz, T* transform_scratch,
+                  const T* reference = nullptr, double bound = 0, uint32_t* indices = nullptr, uint32_t* counts = nullptr) {
     constexpr int step_z = std::is_same_v<T, float> ? 16 : 8;
     constexpr int simd_width = sizeof(simdvec<T>) / sizeof(T);
     const size_t stridez = size_t(config.dimx) * config.dimy;
@@ -887,8 +902,9 @@ void multilevel_z(const T* input, T* output, const WaltzConfig& config, int lz, 
     const int num_batches = int((stridez - 1) / batch_width + 1);
     [[maybe_unused]] const int thread_count = min(omp_get_max_threads(), num_batches);
     const size_t low_cap = ((size_t(config.dimz) + 1) / 2) * batch_width;
-    const size_t thread_stride = WALTZ::align_bytes(2 * low_cap * sizeof(T), 64) / sizeof(T);
+    const size_t thread_stride = WALTZ::align_bytes((2 * low_cap + step_z * batch_width) * sizeof(T), 64) / sizeof(T);
 
+    if (reference) counts[0] = batch_width;
     int axis_sizes[6] = {int(config.dimz)};
     for (int i = 0; i < lz; ++i)
         axis_sizes[i + 1] = (axis_sizes[i] + 1) / 2;
@@ -926,6 +942,11 @@ void multilevel_z(const T* input, T* output, const WaltzConfig& config, int lz, 
                                             : next + size_t(z) * batch_width;
                     }
 
+                    const bool emit = reference && step + 1 == lz;
+                    if (emit) {
+                        for (int j = 0; j < count_z; ++j)
+                            out_slices[j] = thread_scratch + 2 * low_cap + j * batch_width;
+                    }
                     int x = 0;
                     auto load_z = [&](int j) {
                         simdvec<T> values;
@@ -960,6 +981,14 @@ void multilevel_z(const T* input, T* output, const WaltzConfig& config, int lz, 
                         lifting<T, Inverse>(step_z, load_z_tail, save_z_tail);
                         for (int j = 0; j < count_z; ++j)
                             store_partial(out_slices[j] + x, tail_values[j], width - x);
+                    }
+                    if (emit) {
+                        for (int j = 0; j < count_z; ++j) {
+                            const size_t offset = base + size_t(start_z + j) * stridez;
+                            counts[1 + size_t(start_z + j) * num_batches + batch] =
+                                collect_segment(reference + offset, out_slices[j], width, bound,
+                                                indices + offset, output + offset);
+                        }
                     }
                 }
                 std::swap(prior, next);
@@ -1001,7 +1030,7 @@ uint64_t transform_work_bytes(const WaltzConfig& config, bool dyadic, size_t& th
             ? ((tiley + 4) * inverse_x + 2 * simd_width) * tilez + tiley * inverse_x
             : (tiley + 4) * inverse_x + simd_width;
 
-        thread_stride = WALTZ::align_bytes(std::max(forward, inverse) * sizeof(T), 64) / sizeof(T);
+        thread_stride = WALTZ::align_bytes((std::max(forward, inverse) + tiley * padded_x) * sizeof(T), 64) / sizeof(T);
         const int gridy = (config.dimy - 1) / tiley + 1;
         const int gridz = (config.dimz - 1) / tile_depth + 1;
         const int thread_count = min(max_threads, gridy * gridz);
@@ -1013,7 +1042,7 @@ uint64_t transform_work_bytes(const WaltzConfig& config, bool dyadic, size_t& th
         const uint64_t stridez = uint64_t(config.dimx) * config.dimy;
         const uint64_t batch_width = min(stridez, (uint64_t(config.dimx) + simd_width - 1) / simd_width * simd_width);
         const uint64_t thread_count = min<uint64_t>(max_threads, (stridez - 1) / batch_width + 1);
-        const uint64_t z_bytes = WALTZ::align_bytes(2 * batch_width * ((uint64_t(config.dimz) + 1) / 2) * sizeof(T), 64);
+        const uint64_t z_bytes = WALTZ::align_bytes(batch_width * (2 * ((uint64_t(config.dimz) + 1) / 2) + (std::is_same_v<T, float> ? 16 : 8)) * sizeof(T), 64);
         bytes = std::max(bytes, thread_count * z_bytes);
     }
     return bytes;
@@ -1197,13 +1226,15 @@ void dwt3d(const T* input, T* data, T* scratch, T* bands, const WaltzConfig& con
 
 template <class T>
 T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const WaltzConfig& config, int lxy,
-          T* transform_scratch, size_t thread_stride, T* output) {
+          T* transform_scratch, size_t thread_stride, T* output,
+          const T* reference, double bound, uint32_t* indices, uint32_t* counts) {
     if (!output) output = scratch;
     if (!lxy) {
         std::memcpy(output, data, config.num * sizeof(T));
         return output;
     }
     const size_t stridey = config.dimx;
+    if (reference) counts[0] = tiley * stridey;
     const size_t stridez = stridey * config.dimy;
     const int gridy = (config.dimy - 1) / tiley + 1;
     [[maybe_unused]] const int thread_count = min(omp_get_max_threads(), gridy);
@@ -1225,7 +1256,8 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const Wal
 #pragma omp for schedule(static)
             for (int start_y = 0; start_y < ny; start_y += tiley) {
                 inverse(data, active_blocks, 1, level_output, low, thread_scratch, stridey, stridez,
-                        nx, ny, 1, start_y, 0, reuse_y, edges, &reuse_high_x);
+                        nx, ny, 1, start_y, 0, reuse_y, edges, &reuse_high_x,
+                        thread_scratch + thread_stride - tiley * stridey, level ? nullptr : reference, bound, indices, counts);
                 reuse_y = true;
             }
             low = level_output;
@@ -1237,7 +1269,8 @@ T* idwt2d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, const Wal
 template <class T>
 T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, int block_depth,
           const WaltzConfig& config, int lxy, int lz, bool dyadic,
-          T* transform_scratch, size_t thread_stride, T* output) {
+          T* transform_scratch, size_t thread_stride, T* output,
+          const T* reference, double bound, uint32_t* indices, uint32_t* counts) {
     const bool separate_z = !dyadic && lz;
     if (!output) output = (separate_z && lxy) ? data : scratch;
     if (!lxy) {
@@ -1246,6 +1279,7 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, int block
         return output;
     }
     const size_t stridey = config.dimx;
+    if (reference) counts[0] = tiley * stridey;
     const size_t stridez = stridey * config.dimy;
     const int tile_depth = dyadic ? tilez : 1;
     const int gridy = (config.dimy - 1) / tiley + 1;
@@ -1274,27 +1308,30 @@ T* idwt3d(T* data, T* scratch, T* bands, const uint8_t* active_blocks, int block
             for (int start_z = 0; start_z < nz; start_z += tile_depth) {
                 for (int start_y = 0; start_y < ny; start_y += tiley) {
                     inverse(data, active_blocks, block_depth, level_output, low, thread_scratch, stridey, stridez,
-                            nx, ny, nz, start_y, start_z, start_z == previous_z, edges, &reuse_high_x);
+                            nx, ny, nz, start_y, start_z, start_z == previous_z, edges, &reuse_high_x,
+                            thread_scratch + thread_stride - tiley * stridey,
+                            (level || separate_z) ? nullptr : reference, bound, indices, counts);
                     previous_z = start_z;
                 }
             }
             low = level_output;
         }
     }
-    if (separate_z) idwt_z(scratch, output, config, lz, transform_scratch);
+    if (separate_z)
+        multilevel_z<T, true>(scratch, output, config, lz, transform_scratch, reference, bound, indices, counts);
     return output;
 }
 
 template uint64_t transform_work_bytes<float>(const WaltzConfig&, bool, size_t&);
 template void dwt2d(const float*, float*, float*, const WaltzConfig&, int, float*, size_t);
 template void dwt3d(const float*, float*, float*, float*, const WaltzConfig&, int, int, bool, float*, size_t);
-template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*, size_t, float*);
-template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*, size_t, float*);
+template float* idwt2d(float*, float*, float*, const uint8_t*, const WaltzConfig&, int, float*, size_t, float*, const float*, double, uint32_t*, uint32_t*);
+template float* idwt3d(float*, float*, float*, const uint8_t*, int, const WaltzConfig&, int, int, bool, float*, size_t, float*, const float*, double, uint32_t*, uint32_t*);
 
 template uint64_t transform_work_bytes<double>(const WaltzConfig&, bool, size_t&);
 template void dwt2d(const double*, double*, double*, const WaltzConfig&, int, double*, size_t);
 template void dwt3d(const double*, double*, double*, double*, const WaltzConfig&, int, int, bool, double*, size_t);
-template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*, size_t, double*);
-template double* idwt3d(double*, double*, double*, const uint8_t*, int, const WaltzConfig&, int, int, bool, double*, size_t, double*);
+template double* idwt2d(double*, double*, double*, const uint8_t*, const WaltzConfig&, int, double*, size_t, double*, const double*, double, uint32_t*, uint32_t*);
+template double* idwt3d(double*, double*, double*, const uint8_t*, int, const WaltzConfig&, int, int, bool, double*, size_t, double*, const double*, double, uint32_t*, uint32_t*);
 
 } // namespace waltz_cpu_detail
